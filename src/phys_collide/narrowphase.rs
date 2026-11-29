@@ -12,7 +12,7 @@
 use glam::Vec4;
 
 use crate::base_math::{Transform, Vec4Ext};
-use crate::phys_shape::{Shape, SphereShape, to_mat3, to_vec4};
+use crate::phys_shape::{Shape, SphereShape};
 use crate::phys_types::ShapeType;
 
 use crate::phys_collide::epa;
@@ -102,8 +102,8 @@ fn sphere_sphere(
     transform_b: &Transform,
     tolerance: f32,
 ) -> Option<Manifold> {
-    let center_a = transform_point(transform_a, to_mat3(&transform_a.rotation), sphere_a.center);
-    let center_b = transform_point(transform_b, to_mat3(&transform_b.rotation), sphere_b.center);
+    let center_a = transform_point(transform_a, transform_a.rotation, sphere_a.center);
+    let center_b = transform_point(transform_b, transform_b.rotation, sphere_b.center);
     let delta = center_a - center_b;
     let center_distance = delta.length3();
     let normal = if center_distance > 1e-8 {
@@ -135,7 +135,7 @@ fn support_estimate(
     transform_b: &Transform,
     tolerance: f32,
 ) -> Option<Manifold> {
-    let center_direction = to_vec4(transform_a.translation) - to_vec4(transform_b.translation);
+    let center_direction = transform_a.translation - transform_b.translation;
     let normal = if center_direction.length3() > 1e-8 {
         center_direction.normalize_or_zero3()
     } else {
@@ -160,7 +160,7 @@ fn support_estimate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::{Quaternion, Vector4};
+    use crate::base_math::{Quat, Vec4};
     use crate::phys_shape::{BoxShape, CapsuleShape};
     use std::sync::Arc;
 
@@ -173,7 +173,7 @@ mod tests {
     }
 
     fn translation(x: f32, y: f32, z: f32) -> Transform {
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(x, y, z))
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(x, y, z))
     }
 
     #[test]

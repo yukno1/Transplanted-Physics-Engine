@@ -158,8 +158,7 @@ mod tests {
 
     #[test]
     fn cache_computes_once_and_invalidates_explicitly() {
-        let shape =
-            Arc::new(SphereShape::new(crate::base_math::Vec4::ZERO, 1.0)) as Arc<dyn Shape>;
+        let shape = Arc::new(SphereShape::new(crate::base_math::Vec4::ZERO, 1.0)) as Arc<dyn Shape>;
         let mut cache = ShapeMassCache::new();
         assert!(cache.is_empty());
         let first = cache

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use proton::body::BodyCinfo;
-use proton::math::{Quaternion, Transform, Vector4, Vec4, Vec4Ext};
+use proton::math::{Quat, Transform, Vec4, Vec4Ext};
 use proton::np_types::MotionType;
 use proton::shape::{BoxShape, MassConfig, MassDistribution, Shape};
 use proton::world::{World, WorldCinfo};
@@ -36,11 +36,11 @@ fn d2_distribution_from_shapes_matches_world_helper() {
     )) as Arc<dyn Shape>;
     let shapes = [
         (
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(1.0, 0.0, 0.0)),
+            Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(1.0, 0.0, 0.0)),
             Arc::clone(&shape),
         ),
         (
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(-1.0, 0.0, 0.0)),
+            Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(-1.0, 0.0, 0.0)),
             Arc::clone(&shape),
         ),
     ];

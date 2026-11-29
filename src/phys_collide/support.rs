@@ -2,15 +2,15 @@
 //!
 //! `Transform` stays legacy per the migration boundary convention
 //! (`docs/refactor-glam-plan.md` 步骤 2 惯例①)；本模块在边界把 rotation/translation
-//! 逐位转成 glam 后全程 glam 运算，公式与 legacy `Matrix3::mul_vec` /
-//! `Matrix3::rotate_inverse` / `Transform::transform_point` 逐位一致。
+//! 逐位转成 glam 后全程 glam 运算，公式与 legacy `Mat3::mul_vec` /
+//! `Mat3::rotate_inverse` / `Transform::transform_point` 逐位一致。
 
 use glam::{Mat3, Vec3, Vec4};
 
 use crate::base_math::{Mat3Ext, Transform, Vec4Ext};
-use crate::phys_shape::{Shape, to_mat3, to_vec4};
+use crate::phys_shape::Shape;
 
-/// legacy `Matrix3::rotate_inverse`（`matrix3.rs:133-135`）的 glam 版本：
+/// legacy `Mat3::rotate_inverse`（`matrix3.rs:133-135`）的 glam 版本：
 /// `xyz` 分量为各列与 `v` 的 `dot3`（固定加法顺序），`w` 恒为零。
 #[inline]
 pub(crate) fn inverse_rotate(rotation: Mat3, v: Vec4) -> Vec4 {
@@ -26,7 +26,7 @@ pub(crate) fn inverse_rotate(rotation: Mat3, v: Vec4) -> Vec4 {
 #[inline]
 pub(crate) fn transform_point(transform: &Transform, rotation: Mat3, point: Vec4) -> Vec4 {
     let rotated = rotation.mul_vec_sdk(Vec3::new(point.x, point.y, point.z));
-    Vec4::new(rotated.x, rotated.y, rotated.z, 0.0) + to_vec4(transform.translation)
+    Vec4::new(rotated.x, rotated.y, rotated.z, 0.0) + transform.translation
 }
 
 /// World-space support point of a convex shape in world direction `direction`.
@@ -37,7 +37,7 @@ pub(crate) fn world_support(
     transform: &Transform,
     direction: Vec4,
 ) -> Option<Vec4> {
-    let rotation = to_mat3(&transform.rotation);
+    let rotation = transform.rotation;
     let local_direction = inverse_rotate(rotation, direction);
     shape
         .support(local_direction)

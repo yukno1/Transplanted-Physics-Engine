@@ -18,10 +18,10 @@
 //! constraint groups and connectivity graph are not ported.
 
 use crate::base_math::{Quat, Transform, Vec4, Vec4Ext};
-use crate::phys_shape::{to_quat, to_vec4, to_vector4};
 use crate::phys_solver::JointImpulse;
 use crate::phys_types::{BodyId, ConstraintId, ConstraintIndex};
 
+use crate::base_math::{Mat3Ext, QuatExt};
 /// Ball-and-socket joint construction info (`hknpBallAndSocketConstraintData`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BallAndSocketCinfo {
@@ -300,13 +300,11 @@ impl FixedCinfo {
         Self {
             body_a,
             body_b,
-            pivot_a: to_vec4(transform_a.inverse_transform_point(to_vector4(pivot))),
-            pivot_b: to_vec4(transform_b.inverse_transform_point(to_vector4(pivot))),
-            relative_orientation: to_quat(
-                transform_a
-                    .rotation_quaternion()
-                    .inverse_mul(transform_b.rotation_quaternion()),
-            ),
+            pivot_a: transform_a.inverse_transform_point(pivot),
+            pivot_b: transform_b.inverse_transform_point(pivot),
+            relative_orientation: transform_a
+                .rotation_quaternion()
+                .inverse_mul_sdk(transform_b.rotation_quaternion()),
         }
     }
 }
@@ -664,15 +662,13 @@ impl PrismaticCinfo {
         Self {
             body_a,
             body_b,
-            pivot_a: to_vec4(transform_a.inverse_transform_point(to_vector4(pivot))),
-            pivot_b: to_vec4(transform_b.inverse_transform_point(to_vector4(pivot))),
-            axis_a: to_vec4(transform_a.rotation.rotate_inverse(to_vector4(axis))),
-            axis_b: to_vec4(transform_b.rotation.rotate_inverse(to_vector4(axis))),
-            relative_orientation: to_quat(
-                transform_a
-                    .rotation_quaternion()
-                    .inverse_mul(transform_b.rotation_quaternion()),
-            ),
+            pivot_a: transform_a.inverse_transform_point(pivot),
+            pivot_b: transform_b.inverse_transform_point(pivot),
+            axis_a: transform_a.rotation.rotate_inverse_sdk(axis),
+            axis_b: transform_b.rotation.rotate_inverse_sdk(axis),
+            relative_orientation: transform_a
+                .rotation_quaternion()
+                .inverse_mul_sdk(transform_b.rotation_quaternion()),
             min_translation: f32::NEG_INFINITY,
             max_translation: f32::INFINITY,
             motor: None,
@@ -808,8 +804,8 @@ impl SpringCinfo {
         transform_a: &Transform,
         transform_b: &Transform,
     ) -> Self {
-        let world_a = transform_a.transform_point(to_vector4(pivot_a));
-        let world_b = transform_b.transform_point(to_vector4(pivot_b));
+        let world_a = transform_a.transform_point(pivot_a);
+        let world_b = transform_b.transform_point(pivot_b);
         Self {
             body_a,
             body_b,
@@ -1140,16 +1136,13 @@ mod tests {
     #[test]
     fn fixed_cinfo_between_bodies_binds_current_pose() {
         // `Transform` 签名链保持 legacy，测试侧沿用 legacy 构造。
-        let transform_a = Transform::from_quaternion(
-            crate::base_math::Quaternion::IDENTITY,
-            crate::base_math::Vector4::ZERO,
+        let transform_a = Transform::from_quat(
+            crate::base_math::Quat::IDENTITY,
+            crate::base_math::Vec4::ZERO,
         );
-        let transform_b = Transform::from_quaternion(
-            crate::base_math::Quaternion::from_axis_angle(
-                crate::base_math::Vector4::UNIT_Z,
-                0.3,
-            ),
-            crate::base_math::Vector4::from_xyz(2.0, 0.0, 0.0),
+        let transform_b = Transform::from_quat(
+            crate::base_math::Quat::from_axis_angle_sdk(crate::base_math::Vec4::Z, 0.3),
+            crate::base_math::Vec4::from_xyz(2.0, 0.0, 0.0),
         );
         let cinfo = FixedCinfo::between_bodies(
             BodyId::new(1),
@@ -1161,21 +1154,16 @@ mod tests {
         // The shared world pivot maps into both local frames.
         assert!(
             transform_a
-                .transform_point(to_vector4(cinfo.pivot_a))
-                .all_equal3(crate::base_math::Vector4::from_xyz(1.0, 0.0, 0.0), 1e-5)
+                .transform_point(cinfo.pivot_a)
+                .all_equal3(crate::base_math::Vec4::from_xyz(1.0, 0.0, 0.0), 1e-5)
         );
         assert!(
             transform_b
-                .transform_point(to_vector4(cinfo.pivot_b))
-                .all_equal3(crate::base_math::Vector4::from_xyz(1.0, 0.0, 0.0), 1e-5)
+                .transform_point(cinfo.pivot_b)
+                .all_equal3(crate::base_math::Vec4::from_xyz(1.0, 0.0, 0.0), 1e-5)
         );
-        let expected = crate::phys_shape::to_quat(
-            crate::base_math::Quaternion::IDENTITY.inverse_mul(
-                crate::base_math::Quaternion::from_axis_angle(
-                    crate::base_math::Vector4::UNIT_Z,
-                    0.3,
-                ),
-            ),
+        let expected = crate::base_math::Quat::IDENTITY.inverse_mul_sdk(
+            crate::base_math::Quat::from_axis_angle_sdk(crate::base_math::Vec4::Z, 0.3),
         );
         let actual = cinfo.relative_orientation;
         assert!(

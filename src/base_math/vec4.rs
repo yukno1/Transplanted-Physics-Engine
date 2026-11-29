@@ -47,6 +47,16 @@ pub trait Vec4Ext: Sized {
     /// only `xyz` are divided, `w` is carried through unchanged
     /// (legacy `Vector4::normalize3`, `vector.rs:361-372`).
     fn normalize_or_zero3(self) -> Self;
+
+    /// Mutating `hkVector4f::normalize<3>`: zero vector becomes `ZERO`
+    /// (`w` included), matching legacy `Vector4::normalize3`.
+    fn normalize3(&mut self);
+
+    /// Non-mutating form of [`Vec4Ext::normalize3`].
+    fn normalized3(self) -> Self;
+
+    /// `hkVector4f::setInterpolate` — `v0 + (v1 - v0) * t`.
+    fn set_interpolate(&mut self, v0: Self, v1: Self, t: f32);
 }
 
 impl Vec4Ext for Vec4 {
@@ -100,6 +110,30 @@ impl Vec4Ext for Vec4 {
         } else {
             Self::new(self.x / length, self.y / length, self.z / length, self.w)
         }
+    }
+
+    #[inline]
+    fn normalize3(&mut self) {
+        let length = self.length3();
+        if length == 0.0 {
+            *self = Self::ZERO;
+        } else {
+            self.x /= length;
+            self.y /= length;
+            self.z /= length;
+        }
+    }
+
+    #[inline]
+    fn normalized3(mut self) -> Self {
+        self.normalize3();
+        self
+    }
+
+    #[inline]
+    fn set_interpolate(&mut self, v0: Self, v1: Self, t: f32) {
+        let d = v1 - v0;
+        *self = v0 + d * t;
     }
 }
 

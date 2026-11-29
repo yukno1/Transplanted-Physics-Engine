@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use glam::Vec3A;
 use proton::body::BodyCinfo;
-use proton::math::{Vec4, Vec4Ext, Vector4};
+use proton::math::{Vec4, Vec4Ext};
 use proton::np_types::MotionType;
 use proton::shape::{
     BoxShape, CapsuleShape, ConvexHullShape, HeightFieldShape, MeshShape, Shape, SphereShape,
@@ -58,9 +58,7 @@ fn np_box_shape_unit_test() {
     assert!(aabb.max.abs_diff_eq(Vec3A::new(1.0, 2.0, 3.0), 0.0));
     assert!((box_shape.volume().unwrap() - 48.0).abs() < 1e-5);
     assert_eq!(
-        box_shape
-            .support(Vec4::new(1.0, -1.0, 1.0, 0.0))
-            .unwrap(),
+        box_shape.support(Vec4::new(1.0, -1.0, 1.0, 0.0)).unwrap(),
         Vec4::from_xyz(1.0, -2.0, 3.0)
     );
 
@@ -84,7 +82,7 @@ fn assert_bounding_radius_contains_aabb(shape: &dyn Shape) {
     for x in [aabb.min.x, aabb.max.x] {
         for y in [aabb.min.y, aabb.max.y] {
             for z in [aabb.min.z, aabb.max.z] {
-                let corner = Vector4::from_xyz(x, y, z);
+                let corner = Vec4::from_xyz(x, y, z);
                 assert!(
                     corner.length3() <= radius + 1e-5,
                     "corner {:?} outside bounding radius {radius}",
@@ -211,11 +209,10 @@ fn np_many_bodies_test() {
     for index in 0..100 {
         let x = (index % 10) as f32 * 2.0;
         let z = (index / 10) as f32 * 2.0;
-        static_ids.push(
-            world.create_body(
+        static_ids
+            .push(world.create_body(
                 &BodyCinfo::new(sphere(0.5)).with_position(Vec4::from_xyz(x, 0.0, z)),
-            ),
-        );
+            ));
     }
     let mut dynamic_ids = Vec::new();
     for index in 0..10 {

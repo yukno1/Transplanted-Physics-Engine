@@ -7,7 +7,7 @@
 //! hot callers use [`Mat3Ext::mul_vec_sdk`]. Source line numbers in the docs
 //! refer to the legacy file before the glam migration.
 
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Vec3, Vec4};
 
 /// `hkMatrix3f` scalar-order helpers for [`Mat3`].
 pub trait Mat3Ext: Sized {
@@ -34,6 +34,20 @@ pub trait Mat3Ext: Sized {
     /// Mutable `hkMatrix3f::element(row, column)` accessor
     /// (legacy `Matrix3::set_element`, `matrix3.rs:98-101`).
     fn set_element_sdk(&mut self, row: usize, column: usize, value: f32);
+
+    /// `hkMatrix3f::set(c0, c1, c2)` from four-component columns (`w` ignored).
+    fn from_cols_sdk(c0: Vec4, c1: Vec4, c2: Vec4) -> Self;
+
+    /// `hkMatrix3f::multiplyVector` with a `Vec4` input (`w` ignored, output
+    /// `w = 0`).
+    fn mul_vec4_sdk(self, v: Vec4) -> Vec4;
+
+    /// `hkMatrix3f::rotate` with a `Vec4` input (`w` ignored, output `w = 0`).
+    fn rotate_sdk(self, v: Vec4) -> Vec4;
+
+    /// `hkMatrix3f::rotateInverse` with a `Vec4` input (`w` ignored, output
+    /// `w = 0`).
+    fn rotate_inverse_sdk(self, v: Vec4) -> Vec4;
 }
 
 impl Mat3Ext for Mat3 {
@@ -121,11 +135,33 @@ impl Mat3Ext for Mat3 {
             _ => axis.z = value,
         }
     }
+
+    #[inline]
+    fn from_cols_sdk(c0: Vec4, c1: Vec4, c2: Vec4) -> Self {
+        Self::from_cols(c0.truncate(), c1.truncate(), c2.truncate())
+    }
+
+    #[inline]
+    fn mul_vec4_sdk(self, v: Vec4) -> Vec4 {
+        self.mul_vec_sdk(v.truncate()).extend(0.0)
+    }
+
+    #[inline]
+    fn rotate_sdk(self, v: Vec4) -> Vec4 {
+        self.mul_vec4_sdk(v)
+    }
+
+    #[inline]
+    fn rotate_inverse_sdk(self, v: Vec4) -> Vec4 {
+        self.transpose().mul_vec_sdk(v.truncate()).extend(0.0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::base_math::*;
 
     fn approx(a: Mat3, b: Mat3) -> bool {
         a.x_axis.abs_diff_eq(b.x_axis, 1e-5)

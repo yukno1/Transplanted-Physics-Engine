@@ -208,7 +208,8 @@ impl PackedUnitVector4 {
             let fixed = signed + offset;
             components[index] = (fixed as f32 / UNIT_SCALE).clamp(-1.0, 1.0);
         }
-        let quaternion = Quat::from_xyzw(components[0], components[1], components[2], components[3]);
+        let quaternion =
+            Quat::from_xyzw(components[0], components[1], components[2], components[3]);
         if quaternion.length_squared() > 0.0 {
             quat_normalize(quaternion)
         } else {
@@ -448,8 +449,7 @@ mod tests {
         for axis in 0..3 {
             let expected = value.to_array()[axis];
             assert!(
-                (unpacked.to_array()[axis] - expected).abs()
-                    <= expected.abs() * 1.0e-4 + 1.0e-4,
+                (unpacked.to_array()[axis] - expected).abs() <= expected.abs() * 1.0e-4 + 1.0e-4,
                 "axis {axis}: {unpacked:?} vs {value:?}"
             );
         }

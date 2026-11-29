@@ -6,8 +6,8 @@
 
 use std::sync::Arc;
 
-use proton::body::BodyCinfo;
 use glam::Vec3;
+use proton::body::BodyCinfo;
 use proton::math::{Quat, Transform, Vec4, Vec4Ext};
 use proton::np_types::{BodyId, ConstraintId, MotionType};
 use proton::shape::{BoxShape, MeshShape, Shape, SphereShape};
@@ -16,6 +16,7 @@ use proton::world::{
     RagdollCinfo, SpringCinfo, World, WorldCinfo,
 };
 
+use proton::math::{Mat3Ext, QuatExt};
 fn sphere(radius: f32) -> Arc<dyn Shape> {
     Arc::new(SphereShape::new(Vec4::ZERO, radius)) as Arc<dyn Shape>
 }
@@ -48,10 +49,7 @@ fn ball_socket_pendulum_keeps_pivots_coincident() {
     let mut world = World::new(WorldCinfo::new().with_solver_settings(0.2, 0.0, 16));
     let anchor = Vec4::from_xyz(0.0, 10.0, 0.0);
     let anchor_body = world.create_body(&BodyCinfo::new(sphere(0.1)).with_position(anchor));
-    let bob = world.create_body(&dynamic_sphere(
-        0.5,
-        anchor + Vec4::from_xyz(2.0, 0.0, 0.0),
-    ));
+    let bob = world.create_body(&dynamic_sphere(0.5, anchor + Vec4::from_xyz(2.0, 0.0, 0.0)));
     let id = world.create_ball_socket_constraint(&BallAndSocketCinfo::new(
         anchor_body,
         bob,
@@ -60,14 +58,13 @@ fn ball_socket_pendulum_keeps_pivots_coincident() {
     ));
     assert!(id.is_valid());
 
-    let pivot = proton::math::Vector4::new(anchor.x, anchor.y, anchor.z, 0.0)
-        + proton::math::Vector4::UNIT_X;
+    let pivot = proton::math::Vec4::new(anchor.x, anchor.y, anchor.z, 0.0) + proton::math::Vec4::X;
     for _ in 0..240 {
         world.step(1.0 / 60.0);
         let pivot_b = world
             .body_transform(bob)
             .unwrap()
-            .transform_point(-proton::math::Vector4::UNIT_X);
+            .transform_point(-proton::math::Vec4::X);
         assert!((pivot_b - pivot).length3() < 0.4, "pivots drifted apart");
     }
 }
@@ -135,12 +132,8 @@ fn constraint_ids_survive_disable_and_destroy() {
     let mut world = World::new(WorldCinfo::new().with_gravity(Vec4::ZERO));
     let a = world.create_body(&dynamic_sphere(0.5, Vec4::ZERO));
     let b = world.create_body(&dynamic_sphere(0.5, Vec4::from_xyz(1.0, 0.0, 0.0)));
-    let id = world.create_ball_socket_constraint(&BallAndSocketCinfo::new(
-        a,
-        b,
-        Vec4::ZERO,
-        Vec4::ZERO,
-    ));
+    let id =
+        world.create_ball_socket_constraint(&BallAndSocketCinfo::new(a, b, Vec4::ZERO, Vec4::ZERO));
     assert_ne!(id, ConstraintId::INVALID);
     assert!(id.is_constraint_index());
 
@@ -153,12 +146,8 @@ fn constraint_ids_survive_disable_and_destroy() {
     assert_eq!(world.constraint_count(), 0);
 
     // Destroying a body removes its constraints.
-    let id = world.create_ball_socket_constraint(&BallAndSocketCinfo::new(
-        a,
-        b,
-        Vec4::ZERO,
-        Vec4::ZERO,
-    ));
+    let id =
+        world.create_ball_socket_constraint(&BallAndSocketCinfo::new(a, b, Vec4::ZERO, Vec4::ZERO));
     assert!(world.destroy_body(b));
     assert!(world.constraint(id).is_none());
     assert_eq!(world.constraint_count(), 0);
@@ -182,10 +171,7 @@ fn raycast_hits_rotated_boxes_deterministically() {
         let mut world = World::new(WorldCinfo::new().with_gravity(Vec4::ZERO));
         world.create_body(
             &BodyCinfo::new(box_shape(Vec4::splat(1.0)))
-                .with_orientation(Quat::from_axis_angle(
-                    Vec3::Z,
-                    core::f32::consts::FRAC_PI_4,
-                ))
+                .with_orientation(Quat::from_axis_angle(Vec3::Z, core::f32::consts::FRAC_PI_4))
                 .with_position(Vec4::from_xyz(0.0, 5.0, 0.0)),
         );
         world
@@ -201,11 +187,7 @@ fn raycast_hits_rotated_boxes_deterministically() {
     assert_eq!(hit_a, hit_b);
     let hit = hit_a.unwrap();
     assert!(hit.hit_fraction < 15.0);
-    assert!(
-        hit.normal.dot3(-Vec4::Y) < -0.7,
-        "normal {:?}",
-        hit.normal
-    );
+    assert!(hit.normal.dot3(-Vec4::Y) < -0.7, "normal {:?}", hit.normal);
 }
 
 #[test]
@@ -291,13 +273,13 @@ fn hinge_angle_of(world: &World, hub: BodyId, arm: BodyId) -> f32 {
         .body_transform(hub)
         .unwrap()
         .rotation
-        .rotate(proton::math::Vector4::UNIT_X);
+        .rotate_sdk(proton::math::Vec4::X);
     let twist_b = world
         .body_transform(arm)
         .unwrap()
         .rotation
-        .rotate(proton::math::Vector4::UNIT_X);
-    let sin = twist_a.cross(twist_b).dot3(proton::math::Vector4::UNIT_Z);
+        .rotate_sdk(proton::math::Vec4::X);
+    let sin = twist_a.cross3(twist_b).dot3(proton::math::Vec4::Z);
     sin.atan2(twist_a.dot3(twist_b))
 }
 
@@ -307,9 +289,9 @@ fn hinge_limits_stop_the_swing_at_the_bound() {
     // Start the arm rotated past the ±0.2 rad window.
     world.set_body_transform(
         arm,
-        proton::math::Transform::from_quaternion(
-            proton::math::Quaternion::from_axis_angle(proton::math::Vector4::UNIT_Z, 0.6),
-            proton::math::Vector4::from_xyz(2.0, 0.0, 0.0),
+        proton::math::Transform::from_quat(
+            proton::math::Quat::from_axis_angle_sdk(proton::math::Vec4::Z, 0.6),
+            proton::math::Vec4::from_xyz(2.0, 0.0, 0.0),
         ),
     );
     world.set_hinge_limits(id, Some(proton::world::HingeLimitsCinfo::new(-0.2, 0.2)));
@@ -373,9 +355,9 @@ fn hinge_limits_and_motor_are_bitwise_deterministic() {
         );
         world.set_body_transform(
             arm,
-            proton::math::Transform::from_quaternion(
-                proton::math::Quaternion::from_axis_angle(proton::math::Vector4::UNIT_Z, 0.5),
-                proton::math::Vector4::from_xyz(2.0, 0.0, 0.0),
+            proton::math::Transform::from_quat(
+                proton::math::Quat::from_axis_angle_sdk(proton::math::Vec4::Z, 0.5),
+                proton::math::Vec4::from_xyz(2.0, 0.0, 0.0),
             ),
         );
         for _ in 0..90 {
@@ -392,9 +374,9 @@ fn shape_cast_reaches_mesh_ground_and_ignores_the_caster() {
     let ground = world.create_body(&BodyCinfo::new(mesh_ground(10.0)));
     let caster = world.create_body(&dynamic_sphere(0.5, Vec4::from_xyz(0.0, 5.0, 0.0)));
     let query = sphere(0.5);
-    let start = Transform::from_quaternion(
-        proton::math::Quaternion::IDENTITY,
-        proton::math::Vector4::from_xyz(0.0, 5.0, 0.0),
+    let start = Transform::from_quat(
+        proton::math::Quat::IDENTITY,
+        proton::math::Vec4::from_xyz(0.0, 5.0, 0.0),
     );
 
     let hit = world
@@ -464,8 +446,8 @@ fn aabb_query_respects_the_filter() {
     let second = world.create_body(&dynamic_sphere(1.0, Vec4::from_xyz(1.5, 0.0, 0.0)));
     world.create_body(&dynamic_sphere(1.0, Vec4::from_xyz(20.0, 0.0, 0.0)));
     let aabb = proton::math::Aabb::from_center_half_extents(
-        proton::math::Vector4::ZERO,
-        proton::math::Vector4::splat(1.0),
+        proton::math::Vec4::ZERO,
+        proton::math::Vec4::splat(1.0),
     );
     assert_eq!(
         world.query_aabb(&aabb, &QueryFilter::default()),
@@ -515,13 +497,7 @@ fn spring_constraint_holds_the_distance() {
     let anchor = world
         .create_body(&BodyCinfo::new(sphere(0.5)).with_position(Vec4::from_xyz(0.0, 2.0, 0.0)));
     let bob = world.create_body(&dynamic_sphere(0.5, Vec4::ZERO));
-    world.create_spring_constraint(&SpringCinfo::new(
-        bob,
-        anchor,
-        Vec4::ZERO,
-        Vec4::ZERO,
-        1.0,
-    ));
+    world.create_spring_constraint(&SpringCinfo::new(bob, anchor, Vec4::ZERO, Vec4::ZERO, 1.0));
     for _ in 0..240 {
         world.step(1.0 / 60.0);
     }
@@ -574,9 +550,9 @@ fn ragdoll_cone_limit_holds_the_swing() {
     assert!(world.set_constraint_collisions_enabled(id, false));
     world.set_body_transform(
         child,
-        Transform::from_quaternion(
-            proton::math::Quaternion::from_axis_angle(proton::math::Vector4::UNIT_Z, 0.5),
-            proton::math::Vector4::ZERO,
+        Transform::from_quat(
+            proton::math::Quat::from_axis_angle_sdk(proton::math::Vec4::Z, 0.5),
+            proton::math::Vec4::ZERO,
         ),
     );
     for _ in 0..180 {
@@ -586,8 +562,8 @@ fn ragdoll_cone_limit_holds_the_swing() {
         .body_transform(child)
         .unwrap()
         .rotation
-        .rotate(proton::math::Vector4::UNIT_X);
-    let angle = twist.dot3(proton::math::Vector4::UNIT_X).clamp(-1.0, 1.0).acos();
+        .rotate_sdk(proton::math::Vec4::X);
+    let angle = twist.dot3(proton::math::Vec4::X).clamp(-1.0, 1.0).acos();
     assert!(angle < 0.35, "ragdoll swing {angle}");
 }
 
@@ -595,9 +571,8 @@ fn ragdoll_cone_limit_holds_the_swing() {
 fn joint_scene_is_bitwise_deterministic() {
     let build = || {
         let mut world = World::new(WorldCinfo::new().with_solver_settings(0.2, 0.0, 16));
-        let anchor = world.create_body(
-            &BodyCinfo::new(sphere(0.5)).with_position(Vec4::from_xyz(0.0, 6.0, 0.0)),
-        );
+        let anchor = world
+            .create_body(&BodyCinfo::new(sphere(0.5)).with_position(Vec4::from_xyz(0.0, 6.0, 0.0)));
         let link = world.create_body(&dynamic_sphere(0.5, Vec4::from_xyz(0.0, 4.0, 0.0)));
         let motion = world.body(link).unwrap().motion_id;
         world.motion_mut(motion).unwrap().inverse_inertia = Vec4::splat(0.5);
@@ -644,12 +619,8 @@ fn joint_collision_suppression_removes_contacts() {
     let mut world = World::new(WorldCinfo::new().with_gravity(Vec4::ZERO));
     let a = world.create_body(&dynamic_sphere(1.0, Vec4::ZERO));
     let b = world.create_body(&dynamic_sphere(1.0, Vec4::from_xyz(1.5, 0.0, 0.0)));
-    let id = world.create_ball_socket_constraint(&BallAndSocketCinfo::new(
-        a,
-        b,
-        Vec4::ZERO,
-        Vec4::ZERO,
-    ));
+    let id =
+        world.create_ball_socket_constraint(&BallAndSocketCinfo::new(a, b, Vec4::ZERO, Vec4::ZERO));
     assert!(!world.collect_contacts().is_empty());
     assert!(world.set_constraint_collisions_enabled(id, false));
     assert!(world.collect_contacts().is_empty());
@@ -662,12 +633,8 @@ fn invalid_joint_limits_are_rejected_for_wrong_types() {
     let mut world = World::new(WorldCinfo::new().with_gravity(Vec4::ZERO));
     let a = world.create_body(&dynamic_sphere(0.5, Vec4::ZERO));
     let b = world.create_body(&dynamic_sphere(0.5, Vec4::from_xyz(1.0, 0.0, 0.0)));
-    let id = world.create_ball_socket_constraint(&BallAndSocketCinfo::new(
-        a,
-        b,
-        Vec4::ZERO,
-        Vec4::ZERO,
-    ));
+    let id =
+        world.create_ball_socket_constraint(&BallAndSocketCinfo::new(a, b, Vec4::ZERO, Vec4::ZERO));
     assert!(!world.set_ragdoll_limits(id, 0.3, -0.1, 0.1));
     assert!(!world.set_prismatic_limits(id, -1.0, 1.0));
     assert!(!world.set_hinge_limits(id, None));

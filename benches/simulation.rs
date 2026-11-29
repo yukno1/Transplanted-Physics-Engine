@@ -13,14 +13,15 @@ use std::time::Instant;
 
 use proton::body::BodyCinfo;
 use proton::collide::{BodyAabb, BroadPhase, BroadPhaseConfig, closest_points, collide};
-use proton::math::{Aabb, Matrix3, Quaternion, Transform, Vector4};
+use proton::math::Vec4Ext;
+use proton::math::{Aabb, Mat3, Quat, Transform, Vec4};
 use proton::np_types::{BodyId, MotionType};
-use proton::math::{Vec4, Vec4Ext};
 use proton::shape::{BoxShape, Shape, SphereShape};
 use proton::solver::{ContactConstraint, Solver, SolverBody};
 use proton::thread::ThreadPool;
 use proton::world::{ExecutorKind, SchedulerConfig, World, WorldCinfo};
 
+use proton::math::Mat3Ext;
 fn main() {
     let quick = env::args().any(|argument| argument == "--quick");
 
@@ -103,8 +104,8 @@ fn benchmark_math_micro(iterations: u32) {
             counter = counter.wrapping_add(1);
             let jitter = (counter & 0xff) as f32 * 1e-4;
             (
-                black_box(Vector4::from_xyz(1.25 + jitter, -2.5, 0.75)),
-                black_box(Vector4::from_xyz(3.5 - jitter, 0.125, -4.0)),
+                black_box(Vec4::from_xyz(1.25 + jitter, -2.5, 0.75)),
+                black_box(Vec4::from_xyz(3.5 - jitter, 0.125, -4.0)),
             )
         }};
     }
@@ -156,16 +157,16 @@ fn benchmark_math_micro(iterations: u32) {
         format!("iterations={iterations}"),
     );
 
-    let matrix = black_box(Matrix3::from_cols(
-        Vector4::from_xyz(1.0, 0.25, -0.5),
-        Vector4::from_xyz(-0.25, 1.0, 0.125),
-        Vector4::from_xyz(0.5, -0.125, 1.0),
+    let matrix = black_box(Mat3::from_cols_sdk(
+        Vec4::from_xyz(1.0, 0.25, -0.5),
+        Vec4::from_xyz(-0.25, 1.0, 0.125),
+        Vec4::from_xyz(0.5, -0.125, 1.0),
     ));
     let elapsed = measure(iterations, || {
         let (lhs, _) = inputs!();
-        let q0 = Quaternion::new(lhs.x * 0.1, lhs.y * 0.1, lhs.z * 0.1, 0.9);
-        let q1 = Quaternion::new(-0.4, 0.5, 0.2, 0.8);
-        let result = q0.mul(black_box(q1));
+        let q0 = Quat::from_xyzw(lhs.x * 0.1, lhs.y * 0.1, lhs.z * 0.1, 0.9);
+        let q1 = Quat::from_xyzw(-0.4, 0.5, 0.2, 0.8);
+        let result = q0 * black_box(q1);
         black_box(result.w.to_bits() as usize)
     });
     report_us(
@@ -177,7 +178,7 @@ fn benchmark_math_micro(iterations: u32) {
 
     let elapsed = measure(iterations, || {
         let (lhs, _) = inputs!();
-        let result = matrix.mul_vec(lhs);
+        let result = matrix.mul_vec4_sdk(lhs);
         black_box(result.y.to_bits() as usize)
     });
     report_us(
@@ -189,7 +190,7 @@ fn benchmark_math_micro(iterations: u32) {
 
     let elapsed = measure(iterations, || {
         let (lhs, rhs) = inputs!();
-        let mut aabb = Aabb::new(Vector4::splat(-1.0), Vector4::splat(1.0));
+        let mut aabb = Aabb::new(Vec4::splat(-1.0), Vec4::splat(1.0));
         aabb.include_point(lhs);
         black_box(aabb.contains_point(rhs) as usize)
     });
@@ -209,8 +210,8 @@ fn benchmark_broadphase(count: usize, iterations: u32) {
             BodyAabb::new(
                 BodyId::new(index as u64 + 1),
                 Aabb::new(
-                    Vector4::from_xyz(x - 0.5, -0.5, z - 0.5),
-                    Vector4::from_xyz(x + 0.5, 0.5, z + 0.5),
+                    Vec4::from_xyz(x - 0.5, -0.5, z - 0.5),
+                    Vec4::from_xyz(x + 0.5, 0.5, z + 0.5),
                 ),
             )
         })
@@ -234,7 +235,7 @@ fn benchmark_broadphase(count: usize, iterations: u32) {
 fn benchmark_gjk(iterations: u32) {
     let shape = Arc::new(SphereShape::new(Vec4::ZERO, 1.0)) as Arc<dyn Shape>;
     let left = Transform::IDENTITY;
-    let right = Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(5.0, 0.0, 0.0));
+    let right = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(5.0, 0.0, 0.0));
     let elapsed = measure(iterations, || {
         let result = closest_points(shape.as_ref(), &left, shape.as_ref(), &right).unwrap();
         black_box(result.distance);
@@ -248,8 +249,7 @@ fn benchmark_gjk(iterations: u32) {
         String::from("separated"),
     );
 
-    let box_shape =
-        Arc::new(BoxShape::with_convex_radius(Vec4::splat(1.0), 0.0)) as Arc<dyn Shape>;
+    let box_shape = Arc::new(BoxShape::with_convex_radius(Vec4::splat(1.0), 0.0)) as Arc<dyn Shape>;
     let elapsed = measure(iterations, || {
         let result = closest_points(box_shape.as_ref(), &left, box_shape.as_ref(), &right).unwrap();
         black_box(result.distance);
@@ -267,7 +267,7 @@ fn benchmark_gjk(iterations: u32) {
 fn benchmark_narrowphase(iterations: u32) {
     let shape = Arc::new(BoxShape::with_convex_radius(Vec4::splat(1.0), 0.0)) as Arc<dyn Shape>;
     let left = Transform::IDENTITY;
-    let right = Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(1.5, 0.0, 0.0));
+    let right = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(1.5, 0.0, 0.0));
     let elapsed = measure(iterations, || {
         let manifold = collide(shape.as_ref(), &left, shape.as_ref(), &right).unwrap();
         black_box(manifold.points[0].distance);
@@ -323,9 +323,7 @@ fn build_fall_world(body_count: usize) -> World {
         Vec4::from_xyz(6.0, 0.5, 6.0),
         0.0,
     )) as Arc<dyn Shape>;
-    world.create_body(
-        &BodyCinfo::new(ground_shape).with_position(Vec4::from_xyz(0.0, -0.5, 0.0)),
-    );
+    world.create_body(&BodyCinfo::new(ground_shape).with_position(Vec4::from_xyz(0.0, -0.5, 0.0)));
     let sphere = Arc::new(SphereShape::new(Vec4::ZERO, 0.5)) as Arc<dyn Shape>;
     for index in 0..body_count {
         let x = (index % 16) as f32 * 0.7 - 5.0;
@@ -409,11 +407,8 @@ fn benchmark_world_stack(steps: usize) {
         Vec4::from_xyz(4.0, 0.5, 4.0),
         0.0,
     )) as Arc<dyn Shape>;
-    world.create_body(
-        &BodyCinfo::new(ground_shape).with_position(Vec4::from_xyz(0.0, -0.5, 0.0)),
-    );
-    let box_shape =
-        Arc::new(BoxShape::with_convex_radius(Vec4::splat(0.5), 0.0)) as Arc<dyn Shape>;
+    world.create_body(&BodyCinfo::new(ground_shape).with_position(Vec4::from_xyz(0.0, -0.5, 0.0)));
+    let box_shape = Arc::new(BoxShape::with_convex_radius(Vec4::splat(0.5), 0.0)) as Arc<dyn Shape>;
     for index in 0..10 {
         world.create_body(
             &BodyCinfo::new(Arc::clone(&box_shape))
@@ -443,9 +438,7 @@ fn benchmark_raycast_world(iterations: u32) {
         Vec4::from_xyz(6.0, 0.5, 6.0),
         0.0,
     )) as Arc<dyn Shape>;
-    world.create_body(
-        &BodyCinfo::new(ground_shape).with_position(Vec4::from_xyz(0.0, -0.5, 0.0)),
-    );
+    world.create_body(&BodyCinfo::new(ground_shape).with_position(Vec4::from_xyz(0.0, -0.5, 0.0)));
     let sphere = Arc::new(SphereShape::new(Vec4::ZERO, 0.5)) as Arc<dyn Shape>;
     for index in 0..16 {
         let x = (index % 4) as f32 * 1.5 - 2.5;
@@ -480,14 +473,9 @@ fn benchmark_shape_cast_world(iterations: u32) {
         Vec4::from_xyz(6.0, 0.5, 6.0),
         0.0,
     )) as Arc<dyn Shape>;
-    world.create_body(
-        &BodyCinfo::new(ground_shape).with_position(Vec4::from_xyz(0.0, -0.5, 0.0)),
-    );
+    world.create_body(&BodyCinfo::new(ground_shape).with_position(Vec4::from_xyz(0.0, -0.5, 0.0)));
     let query = Arc::new(SphereShape::new(Vec4::ZERO, 0.5)) as Arc<dyn Shape>;
-    let start = Transform::from_quaternion(
-        Quaternion::IDENTITY,
-        proton::math::Vector4::from_xyz(0.0, 5.0, 0.0),
-    );
+    let start = Transform::from_quat(Quat::IDENTITY, proton::math::Vec4::from_xyz(0.0, 5.0, 0.0));
     let filter = proton::world::QueryFilter::default();
     let mut hits = 0;
     let elapsed = measure(iterations, || {

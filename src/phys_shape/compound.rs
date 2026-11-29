@@ -19,6 +19,7 @@ use crate::phys_types::{CollisionDispatchType, ShapeFlags, ShapeType};
 use crate::phys_shape::mass::{MassPropertiesTree, mass_from_aabb};
 use crate::phys_shape::{MassConfig, MassError, MassProperties, MassQuality, Shape, aabb_union};
 
+use crate::base_math::Vec4Ext;
 /// One child of a [`CompoundShape`] (`hknpShapeInstance`).
 #[derive(Clone)]
 pub struct ShapeInstance {
@@ -172,12 +173,11 @@ impl Shape for CompoundShape {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::{Quaternion, Vector4};
     use crate::base_math::Vec4Ext;
+    use crate::base_math::{Quat, QuatExt, Vec4};
     use crate::phys_shape::{BoxShape, SphereShape};
     use core::f32::consts::FRAC_PI_2;
     use glam::Vec3A;
-    use glam::Vec4;
 
     #[test]
     fn empty_compound_is_empty() {
@@ -198,8 +198,8 @@ mod tests {
             ShapeInstance::new(Transform::IDENTITY, Arc::clone(&sphere)),
             ShapeInstance::new(
                 Transform::new(
-                    crate::base_math::Matrix3::IDENTITY,
-                    Vector4::from_xyz(5.0, 0.0, 0.0),
+                    crate::base_math::Mat3::IDENTITY,
+                    Vec4::from_xyz(5.0, 0.0, 0.0),
                 ),
                 Arc::clone(&box_shape),
             ),
@@ -244,9 +244,9 @@ mod tests {
             Vec4::from_xyz(2.0, 1.0, 1.0),
             0.0,
         )) as Arc<dyn Shape>;
-        let transform = Transform::from_quaternion(
-            Quaternion::from_axis_angle(Vector4::UNIT_Z, FRAC_PI_2),
-            Vector4::from_xyz(10.0, 0.0, 0.0),
+        let transform = Transform::from_quat(
+            Quat::from_axis_angle_sdk(Vec4::Z, FRAC_PI_2),
+            Vec4::from_xyz(10.0, 0.0, 0.0),
         );
         let compound = CompoundShape::new(vec![ShapeInstance::new(transform, box_shape)]);
         let aabb = compound.aabb();

@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
+use glam::Vec3;
 use proton::body::BodyCinfo;
 use proton::collide::{BodyAabb, BodyPair, BroadPhase, BroadPhaseConfig};
-use glam::Vec3;
-use proton::math::{Quat, Vector4, Vec4, Vec4Ext};
+use proton::math::{Quat, Vec4, Vec4Ext};
 use proton::np_types::{BodyId, MotionType};
 use proton::shape::{BoxShape, CapsuleShape, CylinderShape, Shape, SphereShape};
 use proton::world::{World, WorldCinfo};
@@ -225,15 +225,15 @@ fn s8_broadphase_is_deterministic_and_canonical() {
     let bodies = vec![
         BodyAabb::new(
             BodyId::new(5),
-            proton::math::Aabb::new(Vector4::ZERO, Vector4::splat(1.0)),
+            proton::math::Aabb::new(Vec4::ZERO, Vec4::splat(1.0)),
         ),
         BodyAabb::new(
             BodyId::new(3),
-            proton::math::Aabb::new(Vector4::from_xyz(0.2, 0.2, 0.2), Vector4::splat(1.2)),
+            proton::math::Aabb::new(Vec4::from_xyz(0.2, 0.2, 0.2), Vec4::splat(1.2)),
         ),
         BodyAabb::new(
             BodyId::new(9),
-            proton::math::Aabb::new(Vector4::from_xyz(10.0, 0.0, 0.0), Vector4::splat(11.0)),
+            proton::math::Aabb::new(Vec4::from_xyz(10.0, 0.0, 0.0), Vec4::splat(11.0)),
         ),
     ];
     let broadphase = BroadPhase::new(BroadPhaseConfig::default());
@@ -249,23 +249,17 @@ fn s9_transform_and_orientation_survive_step() {
     let body = world.create_body(
         &dynamic(BodyCinfo::new(sphere(1.0)))
             .with_position(Vec4::from_xyz(1.0, 2.0, 3.0))
-            .with_orientation(Quat::from_axis_angle(
-                Vec3::Z,
-                core::f32::consts::FRAC_PI_2,
-            )),
+            .with_orientation(Quat::from_axis_angle(Vec3::Z, core::f32::consts::FRAC_PI_2)),
     );
     world.step(1.0 / 60.0);
     let position = world.body_position(body).unwrap();
     assert!(position.all_equal3(Vec4::from_xyz(1.0, 2.0, 3.0), 1e-6));
     let body_ref = world.body(body).unwrap();
-    let mapped = body_ref
-        .transform
-        .transform_point(proton::math::Vector4::UNIT_X);
+    let mapped = body_ref.transform.transform_point(proton::math::Vec4::X);
     // 90° about Z maps the local +X axis to +Y, then the body translation
     // (1, 2, 3) is applied: (1, 3, 3).
     assert!(
-        mapped
-            .all_equal3(proton::math::Vector4::from_xyz(1.0, 3.0, 3.0), 1e-4),
+        mapped.all_equal3(proton::math::Vec4::from_xyz(1.0, 3.0, 3.0), 1e-4),
         "mapped {mapped:?}"
     );
 }

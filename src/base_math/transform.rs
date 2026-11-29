@@ -149,8 +149,8 @@ impl Default for Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Vec3;
     use core::f32::consts::FRAC_PI_2;
+    use glam::Vec3;
 
     const TOL: f32 = 1e-5;
 

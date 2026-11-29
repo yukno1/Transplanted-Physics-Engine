@@ -2,13 +2,15 @@
 
 use std::sync::Arc;
 
-use crate::base_math::{Transform, Vector4 as V4};
-use glam::Vec4 as G4;
+use crate::base_math::{Transform, Vec4 as V4};
 use crate::phys_body::BodyCinfo;
 use crate::phys_extensions::{TriggerEvent, TriggerObservation, TriggerStatus, TriggerTracker};
 use crate::phys_shape::{BoxShape, CompoundShape, Shape, ShapeInstance};
 use crate::phys_types::{BodyId, MotionType, ShapeKey};
 use crate::phys_world::{QueryFilter, World, WorldCinfo};
+use glam::Vec4 as G4;
+
+use crate::base_math::Vec4Ext;
 
 #[test]
 fn trigger_tracker_distinguishes_shape_keys_on_one_body() {
@@ -20,7 +22,7 @@ fn trigger_tracker_distinguishes_shape_keys_on_one_body() {
         body,
         shape_key: key,
         position: V4::from_xyz(x, 0.0, 0.0),
-        normal: V4::UNIT_Y,
+        normal: V4::Y,
     };
 
     assert_eq!(
@@ -70,10 +72,7 @@ fn compound_ray_hits_carry_distinct_shape_keys() {
     for x in [-2.0, 2.0] {
         let shape: Arc<dyn Shape> = Arc::new(BoxShape::with_convex_radius(G4::splat(0.5), 0.0));
         compound.add_child(ShapeInstance::new(
-            Transform::from_quaternion(
-                crate::base_math::Quaternion::IDENTITY,
-                V4::from_xyz(x, 0.0, 0.0),
-            ),
+            Transform::from_quat(crate::base_math::Quat::IDENTITY, V4::from_xyz(x, 0.0, 0.0)),
             shape,
         ));
     }

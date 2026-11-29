@@ -52,9 +52,9 @@
 
 use core::any::Any;
 
-use glam::{Mat3, Quat, Vec4};
+use glam::{Mat3, Vec4};
 
-use crate::base_math::{Aabb, Matrix3, Quaternion, Transform, Vector4, Vec4Ext};
+use crate::base_math::{Aabb, Mat3Ext, Transform, Vec4Ext};
 use crate::phys_types::{CollisionDispatchType, ShapeFlags, ShapeType};
 
 pub mod box_shape;
@@ -171,26 +171,26 @@ pub trait Shape: Send + Sync + core::fmt::Debug {
 pub fn transform_aabb(transform: &Transform, local: &Aabb) -> Aabb {
     let half = local.half_extents();
     let center = local.center();
-    let center = transform.transform_point(Vector4::from_xyz(center.x, center.y, center.z));
+    let center = transform.transform_point(Vec4::from_xyz(center.x, center.y, center.z));
 
     let rotation = &transform.rotation;
-    let extent_x = rotation.element(0, 0).abs() * half.x
-        + rotation.element(0, 1).abs() * half.y
-        + rotation.element(0, 2).abs() * half.z;
-    let extent_y = rotation.element(1, 0).abs() * half.x
-        + rotation.element(1, 1).abs() * half.y
-        + rotation.element(1, 2).abs() * half.z;
-    let extent_z = rotation.element(2, 0).abs() * half.x
-        + rotation.element(2, 1).abs() * half.y
-        + rotation.element(2, 2).abs() * half.z;
+    let extent_x = rotation.element_sdk(0, 0).abs() * half.x
+        + rotation.element_sdk(0, 1).abs() * half.y
+        + rotation.element_sdk(0, 2).abs() * half.z;
+    let extent_y = rotation.element_sdk(1, 0).abs() * half.x
+        + rotation.element_sdk(1, 1).abs() * half.y
+        + rotation.element_sdk(1, 2).abs() * half.z;
+    let extent_z = rotation.element_sdk(2, 0).abs() * half.x
+        + rotation.element_sdk(2, 1).abs() * half.y
+        + rotation.element_sdk(2, 2).abs() * half.z;
 
     Aabb::new(
-        Vector4::from_xyz(
+        Vec4::from_xyz(
             center.x - extent_x,
             center.y - extent_y,
             center.z - extent_z,
         ),
-        Vector4::from_xyz(
+        Vec4::from_xyz(
             center.x + extent_x,
             center.y + extent_y,
             center.z + extent_z,
@@ -232,55 +232,6 @@ pub(crate) fn aabb_union(a: &Aabb, b: &Aabb) -> Aabb {
     result
 }
 
-// 过渡期 legacy↔glam 逐位复制转换（`Shape` 构造签名在提交 ② 换 glam，
-// phys_body/phys_world 的对应迁移在步骤 3/5；全部转换随后删除）。
-
-/// legacy `Vector4` → glam `Vec4`.
-#[inline]
-pub(crate) fn to_vec4(value: Vector4) -> Vec4 {
-    Vec4::new(value.x, value.y, value.z, value.w)
-}
-
-/// glam `Vec4` → legacy `Vector4`.
-#[inline]
-pub(crate) fn to_vector4(value: Vec4) -> Vector4 {
-    Vector4::new(value.x, value.y, value.z, value.w)
-}
-
-/// legacy `Matrix3` → glam `Mat3`（列的 `w` 为填充位，恒为零）。
-#[inline]
-pub(crate) fn to_mat3(value: &Matrix3) -> Mat3 {
-    Mat3::from_cols(
-        glam::Vec3::new(value.col0.x, value.col0.y, value.col0.z),
-        glam::Vec3::new(value.col1.x, value.col1.y, value.col1.z),
-        glam::Vec3::new(value.col2.x, value.col2.y, value.col2.z),
-    )
-}
-
-/// glam `Mat3` → legacy `Matrix3`。
-// 过渡期保留：phys_extensions（步骤 6）迁移后整删。
-#[inline]
-#[allow(dead_code)]
-pub(crate) fn to_matrix3(value: Mat3) -> Matrix3 {
-    Matrix3::from_cols(
-        Vector4::from_xyz(value.x_axis.x, value.x_axis.y, value.x_axis.z),
-        Vector4::from_xyz(value.y_axis.x, value.y_axis.y, value.y_axis.z),
-        Vector4::from_xyz(value.z_axis.x, value.z_axis.y, value.z_axis.z),
-    )
-}
-
-/// glam `Quat` → legacy `Quaternion`。
-#[inline]
-pub(crate) fn to_quaternion(value: Quat) -> Quaternion {
-    Quaternion::new(value.x, value.y, value.z, value.w)
-}
-
-/// legacy `Quaternion` → glam `Quat`。
-#[inline]
-pub(crate) fn to_quat(value: Quaternion) -> Quat {
-    Quat::from_xyzw(value.x, value.y, value.z, value.w)
-}
-
 /// 外积矩阵（legacy `mass.rs::matrix_outer(a, b)`：列 `i` = `a * b[i]`，
 /// 分量逐位一致；`a` 的 `w` 为填充位恒零）。
 #[inline]
@@ -295,38 +246,7 @@ pub(crate) fn outer_product(a: Vec4, b: Vec4) -> Mat3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// glam↔legacy 四元数转换辅助的位级往返（glam_parity 门模式）。
-    #[test]
-    fn quat_conversion_helpers_are_bit_exact() {
-        let glam_value = Quat::from_xyzw(0.5, -0.5, 1.0e-8, 2.0);
-        let legacy_value = Quaternion::new(0.5, -0.5, 1.0e-8, 2.0);
-        let converted = to_quat(legacy_value);
-        assert_eq!(converted.x.to_bits(), glam_value.x.to_bits());
-        assert_eq!(converted.y.to_bits(), glam_value.y.to_bits());
-        assert_eq!(converted.z.to_bits(), glam_value.z.to_bits());
-        assert_eq!(converted.w.to_bits(), glam_value.w.to_bits());
-        let round = to_quaternion(glam_value);
-        for (a, b) in [
-            (round.x, legacy_value.x),
-            (round.y, legacy_value.y),
-            (round.z, legacy_value.z),
-            (round.w, legacy_value.w),
-        ] {
-            assert_eq!(a.to_bits(), b.to_bits());
-        }
-
-        let neg_zero = Quat::from_xyzw(-0.0, f32::NAN, f32::INFINITY, f32::from_bits(1));
-        let round_trip = to_quat(to_quaternion(neg_zero));
-        for (a, b) in [
-            (round_trip.x, neg_zero.x),
-            (round_trip.y, neg_zero.y),
-            (round_trip.z, neg_zero.z),
-            (round_trip.w, neg_zero.w),
-        ] {
-            assert_eq!(a.to_bits(), b.to_bits());
-        }
-    }
+    use crate::base_math::QuatExt;
 
     #[test]
     fn dispatch_and_flags_defaults() {
@@ -350,15 +270,15 @@ mod tests {
 
     #[test]
     fn transform_aabb_matches_rotated_box_extents() {
-        use crate::base_math::Quaternion;
+        use crate::base_math::Quat;
         use core::f32::consts::FRAC_PI_2;
 
         let local = Aabb::new(
-            Vector4::from_xyz(-1.0, -2.0, -3.0),
-            Vector4::from_xyz(1.0, 2.0, 3.0),
+            Vec4::from_xyz(-1.0, -2.0, -3.0),
+            Vec4::from_xyz(1.0, 2.0, 3.0),
         );
-        let rotation = Quaternion::from_axis_angle(Vector4::UNIT_Z, FRAC_PI_2);
-        let transform = Transform::from_quaternion(rotation, Vector4::from_xyz(5.0, 0.0, 0.0));
+        let rotation = Quat::from_axis_angle_sdk(Vec4::Z, FRAC_PI_2);
+        let transform = Transform::from_quat(rotation, Vec4::from_xyz(5.0, 0.0, 0.0));
         let world = transform_aabb(&transform, &local);
 
         // 90° about Z swaps the x/y extents (2, 1) and translates by +5.
@@ -373,8 +293,8 @@ mod tests {
     #[test]
     fn aabb_bounding_radius_uses_far_corner() {
         let aabb = Aabb::new(
-            Vector4::from_xyz(-1.0, -1.0, -1.0),
-            Vector4::from_xyz(2.0, 2.0, 2.0),
+            Vec4::from_xyz(-1.0, -1.0, -1.0),
+            Vec4::from_xyz(2.0, 2.0, 2.0),
         );
         let radius = aabb_bounding_radius(&aabb);
         assert!((radius - (12.0f32).sqrt()).abs() < 1e-6);

@@ -13,8 +13,7 @@
 //! both linear and angular motion directly (there is no world-level
 //! `applyBodyImpulseAt`).
 
-use crate::base_math::{Transform, Vec4Ext, Vector4};
-use crate::phys_shape::{to_vec4, to_vector4};
+use crate::base_math::{Transform, Vec4, Vec4Ext};
 use crate::phys_types::{BodyId, CollisionFlags};
 use crate::phys_world::{QueryFilter, World};
 
@@ -99,7 +98,7 @@ pub struct PenetrationInput {
     /// Root penetration depth threshold; negative means require real penetration.
     pub root_penetration_tolerance: f32,
     /// World-space resolution direction, or target position with `RESOLVE_TOWARD_POSITION`.
-    pub resolution_vector: Vector4,
+    pub resolution_vector: Vec4,
     /// Target separating speed along the penetration normal.
     pub max_resolution_speed: f32,
     /// Root backface-ray length when `resolution_vector` is a direction.
@@ -113,7 +112,7 @@ impl Default for PenetrationInput {
             mode_flags: ResolveMode::DEFAULT,
             query_filter: QueryFilter::default(),
             root_penetration_tolerance: -0.015,
-            resolution_vector: Vector4::ZERO,
+            resolution_vector: Vec4::ZERO,
             max_resolution_speed: 1.5,
             max_resolution_distance: 2.0,
         }
@@ -123,7 +122,7 @@ impl Default for PenetrationInput {
 impl PenetrationInput {
     /// Override the resolution direction (expected to be unit length).
     #[must_use]
-    pub fn with_resolution_vector(mut self, direction: Vector4) -> Self {
+    pub fn with_resolution_vector(mut self, direction: Vec4) -> Self {
         self.resolution_vector = direction;
         self
     }
@@ -149,7 +148,7 @@ pub struct HierarchyNode {
     /// Parent node index, `ROOT`, `NO_PARENT` or `EXCLUDED`.
     pub parent_index: i32,
     /// Current world position of the bone segment.
-    pub position: Vector4,
+    pub position: Vec4,
     /// Associated body, if any.
     pub body: Option<BodyId>,
 }
@@ -249,9 +248,9 @@ pub struct Penetration {
     /// Body that was hit by the query.
     pub penetrated_body: BodyId,
     /// World-space penetration point.
-    pub point: Vector4,
+    pub point: Vec4,
     /// World-space separating direction, pointing out of the obstacle.
-    pub normal: Vector4,
+    pub normal: Vec4,
 }
 
 /// `DetectionOutput` with per-node status flags.
@@ -283,17 +282,17 @@ impl DetectionOutput {
 ///
 /// Returns zero when the bodies already separate at or above the target speed.
 pub fn corrective_impulse(
-    body_point_velocity: Vector4,
-    collider_point_velocity: Vector4,
-    direction: Vector4,
+    body_point_velocity: Vec4,
+    collider_point_velocity: Vec4,
+    direction: Vec4,
     max_resolution_speed: f32,
-) -> Vector4 {
+) -> Vec4 {
     let separating = body_point_velocity - collider_point_velocity;
     let velocity_diff = max_resolution_speed - separating.dot3(direction);
     if velocity_diff > 0.0 {
         direction * velocity_diff
     } else {
-        Vector4::ZERO
+        Vec4::ZERO
     }
 }
 
@@ -361,8 +360,8 @@ fn detect_root(
                 output.root_penetration = Some(Penetration {
                     penetrating_node: ROOT as usize,
                     penetrated_body: hit.body,
-                    point: to_vector4(hit.point_on_query),
-                    normal: to_vector4(hit.normal),
+                    point: hit.point_on_query,
+                    normal: hit.normal,
                 });
             }
         }
@@ -387,13 +386,13 @@ fn detect_root(
     if length <= 1e-6 {
         return;
     }
-    if let Some(hit) = world.raycast_filtered(to_vec4(start), to_vec4(direction), length, &filter) {
+    if let Some(hit) = world.raycast_filtered(start, direction, length, &filter) {
         output.has_root_penetration = true;
         output.root_penetration = Some(Penetration {
             penetrating_node: ROOT as usize,
             penetrated_body: hit.body,
-            point: to_vector4(hit.position),
-            normal: to_vector4(hit.normal),
+            point: hit.position,
+            normal: hit.normal,
         });
     }
 }
@@ -420,35 +419,32 @@ fn detect_hierarchy(
         if let Some(body) = node.body {
             filter = filter.with_ignore_body(body);
         }
-        if let Some(hit) = world.raycast_filtered(
-            to_vec4(parent.position),
-            to_vec4(direction),
-            direction.length3(),
-            &filter,
-        ) {
+        if let Some(hit) =
+            world.raycast_filtered(parent.position, direction, direction.length3(), &filter)
+        {
             output.penetrations.push(Penetration {
                 penetrating_node: parent_index,
                 penetrated_body: hit.body,
-                point: to_vector4(hit.position),
-                normal: to_vector4(hit.normal),
+                point: hit.position,
+                normal: hit.normal,
             });
             output.body_status[parent_index].insert(PenetrationStatus::RAY);
         }
     }
 }
 
-fn point_velocity(world: &World, body: BodyId, point: Vector4) -> Vector4 {
+fn point_velocity(world: &World, body: BodyId, point: Vec4) -> Vec4 {
     let Some(body) = world.body(body) else {
-        return Vector4::ZERO;
+        return Vec4::ZERO;
     };
     let Some(motion) = world.motion(body.motion_id) else {
-        return Vector4::ZERO;
+        return Vec4::ZERO;
     };
-    let arm = crate::phys_shape::to_vec4(point) - motion.position;
-    crate::phys_shape::to_vector4(motion.linear_velocity + motion.angular_velocity.cross3(arm))
+    let arm = point - motion.position;
+    motion.linear_velocity + motion.angular_velocity.cross3(arm)
 }
 
-fn apply_impulse_at(world: &mut World, body: BodyId, impulse: Vector4, point: Vector4) {
+fn apply_impulse_at(world: &mut World, body: BodyId, impulse: Vec4, point: Vec4) {
     use crate::base_math::{QuatExt, Vec4, Vec4Ext};
     let Some(motion_id) = world.body(body).map(|body| body.motion_id) else {
         return;
@@ -459,8 +455,6 @@ fn apply_impulse_at(world: &mut World, body: BodyId, impulse: Vector4, point: Ve
     if motion.mass <= 0.0 || !motion.mass.is_finite() {
         return;
     }
-    let impulse = crate::phys_shape::to_vec4(impulse);
-    let point = crate::phys_shape::to_vec4(point);
     motion.linear_velocity += impulse * (1.0 / motion.mass);
     let torque = (point - motion.position).cross3(impulse);
     let local_torque = motion.orientation.rotate_inverse_sdk(torque);
@@ -478,9 +472,9 @@ fn apply_corrective_impulse(
     input: &PenetrationInput,
     body: BodyId,
     collider: BodyId,
-    point: Vector4,
-    direction: Vector4,
-    additional: Vector4,
+    point: Vec4,
+    direction: Vec4,
+    additional: Vec4,
 ) {
     let mut normal = direction;
     if normal.length3() > 1e-6 {
@@ -580,8 +574,7 @@ pub fn detect_and_resolve_penetration(
                 } else {
                     hierarchy.total_mass(world)
                 };
-                let gravity_cancellation =
-                    crate::phys_shape::to_vector4(world.gravity() * (-total_mass * delta_time));
+                let gravity_cancellation = world.gravity() * (-total_mass * delta_time);
                 apply_corrective_impulse(
                     world,
                     input,
@@ -615,7 +608,7 @@ pub fn detect_and_resolve_penetration(
                 penetration.penetrated_body,
                 penetration.point,
                 penetration.normal,
-                Vector4::ZERO,
+                Vec4::ZERO,
             );
         }
     }
@@ -630,7 +623,7 @@ mod tests {
     fn node(parent_index: i32) -> HierarchyNode {
         HierarchyNode {
             parent_index,
-            position: Vector4::ZERO,
+            position: Vec4::ZERO,
             body: None,
         }
     }
@@ -672,14 +665,14 @@ mod tests {
 
     #[test]
     fn corrective_impulse_targets_separating_speed() {
-        let up = Vector4::UNIT_Y;
-        let moving_in = Vector4::from_xyz(0.0, -2.0, 0.0);
-        let impulse = corrective_impulse(moving_in, Vector4::ZERO, up, 1.5);
+        let up = Vec4::Y;
+        let moving_in = Vec4::from_xyz(0.0, -2.0, 0.0);
+        let impulse = corrective_impulse(moving_in, Vec4::ZERO, up, 1.5);
         assert!((impulse.y - 3.5).abs() < 1e-6);
-        let separating_fast = Vector4::from_xyz(0.0, 4.0, 0.0);
+        let separating_fast = Vec4::from_xyz(0.0, 4.0, 0.0);
         assert_eq!(
-            corrective_impulse(separating_fast, Vector4::ZERO, up, 1.5),
-            Vector4::ZERO
+            corrective_impulse(separating_fast, Vec4::ZERO, up, 1.5),
+            Vec4::ZERO
         );
     }
 }

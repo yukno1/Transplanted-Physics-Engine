@@ -367,10 +367,7 @@ mod tests {
 
     #[test]
     fn empty_triangle_mesh_has_no_bvh() {
-        let mesh = MeshShape::new(
-            vec![Vec4::ZERO, Vec4::from_xyz(1.0, 1.0, 1.0)],
-            Vec::new(),
-        );
+        let mesh = MeshShape::new(vec![Vec4::ZERO, Vec4::from_xyz(1.0, 1.0, 1.0)], Vec::new());
         assert!(mesh.bvh_nodes().is_empty());
         assert_eq!(mesh.triangle_order().len(), 0);
     }

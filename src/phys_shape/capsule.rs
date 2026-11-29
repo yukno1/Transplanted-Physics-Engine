@@ -121,9 +121,7 @@ impl Shape for CapsuleShape {
         let perpendicular = cylinder_mass * (3.0 * radius_squared + length * length) / 12.0
             + cap_mass * (0.4 * radius_squared + 0.25 * length * length);
 
-        let axis = self
-            .axis()
-            .unwrap_or_else(|| Vec4::new(1.0, 0.0, 0.0, 0.0));
+        let axis = self.axis().unwrap_or_else(|| Vec4::new(1.0, 0.0, 0.0, 0.0));
         let reference = if axis.x.abs() < 0.9 {
             Vec4::new(1.0, 0.0, 0.0, 0.0)
         } else {

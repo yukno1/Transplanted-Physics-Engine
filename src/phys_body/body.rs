@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use crate::base_math::QuatExt;
 use crate::base_math::{Aabb, Mat3, Quat, Transform, Vec4};
-use crate::phys_shape::{
-    MassConfig, MassProperties, Shape, to_mat3, to_quaternion, to_vec4, to_vector4,
-};
+use crate::phys_shape::{MassConfig, MassProperties, Shape};
 use crate::phys_types::{
     BodyId, BodyIndex, BodyQualityId, CollisionFlags, MaterialId, MotionId, MotionPropertiesId,
     MotionType,
@@ -121,8 +119,8 @@ impl BodyCinfo {
     /// Set both position and orientation from a transform.
     #[must_use]
     pub fn with_transform(mut self, transform: Transform) -> Self {
-        self.position = to_vec4(transform.translation);
-        self.orientation = Quat::from_matrix_sdk(to_mat3(&transform.rotation));
+        self.position = transform.translation;
+        self.orientation = Quat::from_matrix_sdk(transform.rotation);
         self
     }
 

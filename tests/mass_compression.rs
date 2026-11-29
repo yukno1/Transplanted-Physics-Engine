@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use glam::Vec3;
-use proton::math::{Mat3, Quaternion, Quat, Vec4, Vec4Ext, Vector4};
+use proton::math::{Mat3, Quat, Vec4, Vec4Ext};
 use proton::shape::{
     CompoundShape, CompressedMassProperties, MassConfig, MassError, MassProperties, MassQuality,
     Shape, ShapeInstance, SphereShape,
@@ -51,9 +51,9 @@ fn c3_high_quality_compound_is_deterministic() {
     let children = (0..6)
         .map(|index| {
             ShapeInstance::new(
-                proton::math::Transform::from_quaternion(
-                    Quaternion::IDENTITY,
-                    Vector4::from_xyz(index as f32, 0.0, 0.0),
+                proton::math::Transform::from_quat(
+                    Quat::IDENTITY,
+                    Vec4::from_xyz(index as f32, 0.0, 0.0),
                 ),
                 Arc::clone(&sphere),
             )

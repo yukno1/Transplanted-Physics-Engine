@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use proton::body::BodyCinfo;
-use proton::math::{Quaternion, Transform, Vector4, Vec4, Vec4Ext};
+use proton::math::{Quat, Transform, Vec4, Vec4Ext};
 use proton::np_types::{BodyId, ConstraintId, MotionType};
 use proton::shape::{Shape, SphereShape};
 use proton::world::{
     HingeCinfo, HingeLimitsCinfo, JointType, SixDofCinfo, SixDofLimitsCinfo, World, WorldCinfo,
 };
 
+use proton::math::QuatExt;
 fn body(world: &mut World, position: Vec4) -> BodyId {
     let shape = Arc::new(SphereShape::new(Vec4::ZERO, 0.2)) as Arc<dyn Shape>;
     world.create_body(
@@ -92,7 +93,7 @@ fn j2_six_dof_limits_distance_and_angles() {
 
     world.set_body_transform(
         child,
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 1.4, 0.0)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 1.4, 0.0)),
     );
     world.step(1.0 / 60.0);
     let velocity = world.body_linear_velocity(child).unwrap();
@@ -118,16 +119,16 @@ fn j3_new_joint_families_are_bit_deterministic() {
         let (_, dof_child, dof_id) = six_dof(&mut world);
         world.set_body_transform(
             hinge_child,
-            Transform::from_quaternion(
-                Quaternion::from_axis_angle(Vector4::UNIT_Y, 0.5),
-                Vector4::from_xyz(1.0, 0.0, 0.0),
+            Transform::from_quat(
+                Quat::from_axis_angle_sdk(Vec4::Y, 0.5),
+                Vec4::from_xyz(1.0, 0.0, 0.0),
             ),
         );
         world.set_body_transform(
             dof_child,
-            Transform::from_quaternion(
-                Quaternion::from_axis_angle(Vector4::UNIT_Z, 0.3),
-                Vector4::from_xyz(0.0, 1.0, 0.0),
+            Transform::from_quat(
+                Quat::from_axis_angle_sdk(Vec4::Z, 0.3),
+                Vec4::from_xyz(0.0, 1.0, 0.0),
             ),
         );
         world.set_limited_hinge_limits(hinge_id, Some(HingeLimitsCinfo::new(-0.2, 0.2)));

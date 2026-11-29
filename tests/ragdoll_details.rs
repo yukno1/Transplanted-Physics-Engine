@@ -7,7 +7,7 @@ use proton::body::BodyCinfo;
 use proton::extensions::{
     EaseConstraintsAction, LimitSnapshot, Ragdoll, RagdollData, RagdollLimits,
 };
-use proton::math::{Mat3Ext, Quaternion, Transform, Vector4, Vec4, Vec4Ext};
+use proton::math::{Mat3Ext, Quat, Transform, Vec4, Vec4Ext};
 use proton::np_types::{BodyId, MotionType};
 use proton::shape::{Shape, SphereShape};
 use proton::world::{
@@ -15,6 +15,7 @@ use proton::world::{
     WorldJoint,
 };
 
+use proton::math::QuatExt;
 fn body(world: &mut World, position: Vec4, mass: f32) -> BodyId {
     let shape = Arc::new(SphereShape::new(Vec4::ZERO, 0.2)) as Arc<dyn Shape>;
     let id = world.create_body(
@@ -40,7 +41,7 @@ fn d1_plane_angle_limits_are_configurable_and_default_off() {
             "b",
             Some(0),
             Some(b),
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(1.0, 0.0, 0.0)),
+            Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(1.0, 0.0, 0.0)),
         );
         data.bones[1].limits = RagdollLimits::default().with_plane_limits(-0.025, 0.025);
         let ragdoll = Ragdoll::create(&mut world, &data).expect("ragdoll");
@@ -92,7 +93,7 @@ fn d2_six_dof_per_axis_modes_push_back_and_are_settable() {
     let id = world.create_6dof_constraint(&info);
     world.set_body_transform(
         b,
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 0.4, 0.3)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 0.4, 0.3)),
     );
     world.step(1.0 / 60.0);
     let velocity = world.body_linear_velocity(b).unwrap();
@@ -201,7 +202,7 @@ fn plane_ragdoll(world: &mut World) -> (Vec<proton::np_types::ConstraintId>, Bod
         "b",
         Some(0),
         Some(b),
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(1.0, 0.0, 0.0)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(1.0, 0.0, 0.0)),
     );
     data.bones[1].limits = RagdollLimits::default().with_plane_limits(-0.025, 0.025);
     let ragdoll = Ragdoll::create(world, &data).expect("ragdoll");
@@ -216,9 +217,9 @@ fn d5_plane_angle_limits_are_saved_loosened_and_restored() {
     let id = ids[0];
     world.set_body_transform(
         child,
-        Transform::from_quaternion(
-            Quaternion::from_axis_angle(Vector4::UNIT_Y, 0.6),
-            Vector4::from_xyz(1.0, 0.0, 0.0),
+        Transform::from_quat(
+            Quat::from_axis_angle_sdk(Vec4::Y, 0.6),
+            Vec4::from_xyz(1.0, 0.0, 0.0),
         ),
     );
     let mut action = EaseConstraintsAction::new(&world, &[id]);
@@ -261,7 +262,7 @@ fn d6_six_dof_axis_limits_are_saved_loosened_and_restored() {
     ));
     world.set_body_transform(
         b,
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 0.4, 0.3)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 0.4, 0.3)),
     );
     let mut action = EaseConstraintsAction::new(&world, &[id]);
     let LimitSnapshot::SixDof(saved) = action.saved()[0] else {

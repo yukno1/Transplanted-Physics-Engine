@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use proton::body::BodyCinfo;
 use proton::extensions::{Ragdoll, RagdollData, RagdollError};
-use proton::math::{Quaternion, Transform, Vector4, Vec4, Vec4Ext};
+use proton::math::{Quat, Transform, Vec4, Vec4Ext};
 use proton::np_types::{BodyId, MotionType};
 use proton::shape::{BoxShape, Shape};
 use proton::world::{JointType, World, WorldCinfo};
@@ -41,21 +41,19 @@ fn three_bone_chain(world: &mut World) -> (Ragdoll, [BodyId; 3]) {
         "spine",
         Some(0),
         Some(ids[1]),
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 1.0, 0.0)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 1.0, 0.0)),
     );
     data.add_bone(
         "head",
         Some(1),
         Some(ids[2]),
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 1.0, 0.0)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 1.0, 0.0)),
     );
     (Ragdoll::create(world, &data).expect("ragdoll"), ids)
 }
 
 fn target_pose() -> [Transform; 3] {
-    let offset = |x: f32, y: f32| {
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(x, y, 0.0))
-    };
+    let offset = |x: f32, y: f32| Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(x, y, 0.0));
     // Parent-relative poses: the head ends up at (2, 2).
     [offset(2.0, 0.0), offset(0.0, 1.0), offset(0.0, 1.0)]
 }

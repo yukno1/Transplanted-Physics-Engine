@@ -45,10 +45,10 @@
 
 use std::sync::Arc;
 
-use crate::base_math::{Quaternion, Transform, Vec4, Vec4Ext, Vector4};
+use crate::base_math::{Quat, Transform, Vec4, Vec4Ext};
 use crate::phys_body::{Body, BodyCinfo};
 use crate::phys_collide::{closest_points as gjk_closest_points, collide as collide_manifold};
-use crate::phys_shape::{Shape, to_vec4, to_vector4};
+use crate::phys_shape::Shape;
 use crate::phys_types::{BodyId, CollisionFlags, MotionType, ShapeKey};
 use crate::phys_world::{QueryFilter, ShapeCastHitInfo, World};
 
@@ -79,13 +79,13 @@ const RECOVERY_TAU: f32 = 0.4;
 const REAL_MAX: f32 = f32::MAX;
 
 /// Plane vector from a unit normal and a signed distance.
-fn plane_vec(normal: Vector4, distance: f32) -> Vector4 {
-    Vector4::new(normal.x, normal.y, normal.z, distance)
+fn plane_vec(normal: Vec4, distance: f32) -> Vec4 {
+    Vec4::new(normal.x, normal.y, normal.z, distance)
 }
 
 /// The `xyz` part of a vector with `w = 0`.
-fn xyz(v: Vector4) -> Vector4 {
-    Vector4::new(v.x, v.y, v.z, 0.0)
+fn xyz(v: Vec4) -> Vec4 {
+    Vec4::new(v.x, v.y, v.z, 0.0)
 }
 
 /// One contact in the proxy's self-maintained manifold
@@ -93,9 +93,9 @@ fn xyz(v: Vector4) -> Vector4 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Contact {
     /// Contact point on the hit body (world space).
-    pub position: Vector4,
+    pub position: Vec4,
     /// Separating direction from the hit body towards the proxy (unit).
-    pub normal: Vector4,
+    pub normal: Vec4,
     /// The hit body.
     pub body: BodyId,
     /// Fraction of the cast displacement at which the contact was picked up
@@ -118,17 +118,17 @@ pub struct DeferredInteraction {
     /// Body receiving the impulse.
     pub body: BodyId,
     /// Vector impulse to apply.
-    pub impulse: Vector4,
+    pub impulse: Vec4,
     /// Point of application (diagnostic; the linear-only port applies at COM).
-    pub impulse_position: Vector4,
+    pub impulse_position: Vec4,
 }
 
 impl Contact {
     /// Build a contact from a closest-points result
     /// (`Contact::set(closestPointsQueryResult, keepDistance)`).
     fn from_closest_points(
-        position: Vector4,
-        normal: Vector4,
+        position: Vec4,
+        normal: Vec4,
         body: BodyId,
         distance: f32,
         keep_distance: f32,
@@ -146,7 +146,7 @@ impl Contact {
 
     /// Build a contact from a shape-cast result
     /// (`Contact::set(shapeCastQueryResult, castPath, keepDistance)`).
-    fn from_shape_cast(hit: ShapeCastHitInfo, cast_path: Vector4, keep_distance: f32) -> Self {
+    fn from_shape_cast(hit: ShapeCastHitInfo, cast_path: Vec4, keep_distance: f32) -> Self {
         let cast_length = cast_path.length3();
         let fraction = if cast_length > SIMD_EPSILON {
             hit.distance / cast_length
@@ -155,10 +155,10 @@ impl Contact {
         };
         // Distance travelled normal to the contact plane until the hit
         // (the cast path is assumed to include the cast length).
-        let distance = -fraction * cast_path.dot3(to_vector4(hit.normal));
+        let distance = -fraction * cast_path.dot3(hit.normal);
         Self {
-            position: to_vector4(hit.position),
-            normal: to_vector4(hit.normal),
+            position: hit.position,
+            normal: hit.normal,
             body: hit.body,
             fraction,
             distance,
@@ -173,11 +173,11 @@ impl Contact {
 #[derive(Clone)]
 pub struct CharacterProxyCinfo {
     /// Initial world-space position.
-    pub position: Vector4,
+    pub position: Vec4,
     /// Initial world-space orientation.
-    pub orientation: Quaternion,
+    pub orientation: Quat,
     /// Initial world-space velocity.
-    pub velocity: Vector4,
+    pub velocity: Vec4,
     /// Default dynamic friction for touched surfaces (1.0 clips momentum
     /// against the surface normal, 0.0 keeps it).
     pub dynamic_friction: f32,
@@ -186,7 +186,7 @@ pub struct CharacterProxyCinfo {
     /// Distance above `keep_distance` within which points join the manifold.
     pub keep_contact_tolerance: f32,
     /// Up direction (normalized copy; generally opposite the gravity).
-    pub up: Vector4,
+    pub up: Vec4,
     /// Character collision shape.
     pub shape: Arc<dyn Shape>,
     /// Query-side collision filter info for all proxy queries.
@@ -219,13 +219,13 @@ impl CharacterProxyCinfo {
     /// Cinfo with the original defaults, requiring the character shape.
     pub fn new(shape: Arc<dyn Shape>) -> Self {
         Self {
-            position: Vector4::ZERO,
-            orientation: Quaternion::IDENTITY,
-            velocity: Vector4::ZERO,
+            position: Vec4::ZERO,
+            orientation: Quat::IDENTITY,
+            velocity: Vec4::ZERO,
             dynamic_friction: 1.0,
             static_friction: 0.0,
             keep_contact_tolerance: 0.1,
-            up: Vector4::UNIT_Y,
+            up: Vec4::Y,
             shape,
             collision_filter_info: 0,
             keep_distance: 0.05,
@@ -241,19 +241,19 @@ impl CharacterProxyCinfo {
     }
 
     /// Set the initial position.
-    pub fn with_position(mut self, position: Vector4) -> Self {
+    pub fn with_position(mut self, position: Vec4) -> Self {
         self.position = position;
         self
     }
 
     /// Set the initial velocity.
-    pub fn with_velocity(mut self, velocity: Vector4) -> Self {
+    pub fn with_velocity(mut self, velocity: Vec4) -> Self {
         self.velocity = velocity;
         self
     }
 
     /// Set the up direction (normalized).
-    pub fn with_up(mut self, up: Vector4) -> Self {
+    pub fn with_up(mut self, up: Vec4) -> Self {
         self.up = up.normalized3();
         self
     }
@@ -294,9 +294,9 @@ impl CharacterProxyCinfo {
 pub struct CharacterProxy {
     shape: Arc<dyn Shape>,
     transform: Transform,
-    velocity: Vector4,
+    velocity: Vec4,
     manifold: Vec<Contact>,
-    up: Vector4,
+    up: Vec4,
     max_slope_cosine: f32,
     keep_distance: f32,
     keep_contact_tolerance: f32,
@@ -310,8 +310,8 @@ pub struct CharacterProxy {
     max_cast_iterations: usize,
     refresh_manifold_in_check_support: bool,
     collision_filter_info: u32,
-    last_displacement: Vector4,
-    last_velocity: Vector4,
+    last_displacement: Vec4,
+    last_velocity: Vec4,
     last_inv_delta_time: f32,
     listeners: Vec<(u64, Box<dyn CharacterProxyListener>)>,
     next_listener_id: u64,
@@ -336,7 +336,7 @@ impl CharacterProxy {
         );
         Self {
             shape: info.shape.clone(),
-            transform: Transform::from_quaternion(info.orientation, info.position),
+            transform: Transform::from_quat(info.orientation, info.position),
             velocity: info.velocity,
             manifold: Vec::new(),
             up: info.up.normalized3(),
@@ -353,8 +353,8 @@ impl CharacterProxy {
             max_cast_iterations: info.max_cast_iterations,
             refresh_manifold_in_check_support: info.refresh_manifold_in_check_support,
             collision_filter_info: info.collision_filter_info,
-            last_displacement: Vector4::ZERO,
-            last_velocity: Vector4::ZERO,
+            last_displacement: Vec4::ZERO,
+            last_velocity: Vec4::ZERO,
             last_inv_delta_time: 0.0,
             listeners: Vec::new(),
             next_listener_id: 0,
@@ -372,12 +372,12 @@ impl CharacterProxy {
     }
 
     /// World-space position.
-    pub fn position(&self) -> Vector4 {
+    pub fn position(&self) -> Vec4 {
         self.transform.translation
     }
 
     /// Set the world-space position.
-    pub fn set_position(&mut self, position: Vector4) {
+    pub fn set_position(&mut self, position: Vec4) {
         self.transform.translation = position;
     }
 
@@ -392,12 +392,12 @@ impl CharacterProxy {
     }
 
     /// Linear velocity of the proxy.
-    pub fn linear_velocity(&self) -> Vector4 {
+    pub fn linear_velocity(&self) -> Vec4 {
         self.velocity
     }
 
     /// Set the linear velocity of the proxy.
-    pub fn set_linear_velocity(&mut self, velocity: Vector4) {
+    pub fn set_linear_velocity(&mut self, velocity: Vec4) {
         self.velocity = velocity;
     }
 
@@ -438,10 +438,7 @@ impl CharacterProxy {
                 .body_linear_velocity(interaction.body)
                 .unwrap_or(Vec4::ZERO);
             let _ = world
-                .set_body_linear_velocity(
-                    interaction.body,
-                    current + to_vec4(xyz(interaction.impulse)),
-                );
+                .set_body_linear_velocity(interaction.body, current + xyz(interaction.impulse));
             let _ = world.wake_body(interaction.body);
         }
         self.deferred_interactions.clear();
@@ -451,7 +448,7 @@ impl CharacterProxy {
     }
 
     /// Up direction.
-    pub fn up(&self) -> Vector4 {
+    pub fn up(&self) -> Vec4 {
         self.up
     }
 
@@ -616,7 +613,7 @@ impl CharacterProxy {
 
     /// Shift the proxy and its manifold contacts by `offset`
     /// (`hknpCharacterProxy::shift`).
-    pub fn shift(&mut self, offset: Vector4) {
+    pub fn shift(&mut self, offset: Vec4) {
         self.transform.translation += offset;
         for contact in &mut self.manifold {
             contact.position += offset;
@@ -700,8 +697,8 @@ impl CharacterProxy {
                     if let Some(point) = manifold.points.first() {
                         if point.distance <= tolerance {
                             contacts.push(Contact::from_closest_points(
-                                to_vector4(point.position),
-                                to_vector4(manifold.normal),
+                                point.position,
+                                manifold.normal,
                                 body.id,
                                 point.distance,
                                 self.keep_distance,
@@ -713,8 +710,8 @@ impl CharacterProxy {
             }
             if result.distance <= tolerance {
                 contacts.push(Contact::from_closest_points(
-                    to_vector4(result.point_b),
-                    to_vector4(result.normal),
+                    result.point_b,
+                    result.normal,
                     body.id,
                     result.distance,
                     self.keep_distance,
@@ -726,20 +723,18 @@ impl CharacterProxy {
 
     /// Point velocity of the contacted body at the contact point
     /// (`hknpMotion::getPointVelocity`; static bodies report zero).
-    fn contact_point_velocity(&self, world: &World, contact: &Contact) -> Vector4 {
+    fn contact_point_velocity(&self, world: &World, contact: &Contact) -> Vec4 {
         let Some(body) = world.body(contact.body) else {
-            return Vector4::ZERO;
+            return Vec4::ZERO;
         };
         let Some(motion) = world.motion(body.motion_id) else {
-            return Vector4::ZERO;
+            return Vec4::ZERO;
         };
         if motion.motion_type == MotionType::Static {
-            return Vector4::ZERO;
+            return Vec4::ZERO;
         }
-        let arm = crate::phys_shape::to_vec4(contact.position) - motion.position;
-        crate::phys_shape::to_vector4(
-            motion.linear_velocity + motion.angular_velocity.cross3(arm),
-        )
+        let arm = contact.position - motion.position;
+        motion.linear_velocity + motion.angular_velocity.cross3(arm)
     }
 
     /// Similarity metric for two contacts (`compareContacts`); closer to zero
@@ -865,8 +860,8 @@ impl CharacterProxy {
         // constraint enforces that separation.
         let mut constraint = SurfaceConstraint {
             plane: plane_vec(contact.normal, contact.distance - self.keep_distance),
-            velocity: Vector4::ZERO,
-            angular_velocity: Vector4::ZERO,
+            velocity: Vec4::ZERO,
+            angular_velocity: Vec4::ZERO,
             static_friction: self.static_friction,
             dynamic_friction: self.dynamic_friction,
             extra_up_static_friction: 0.0,
@@ -966,7 +961,7 @@ impl CharacterProxy {
     pub fn check_support(
         &mut self,
         world: &World,
-        direction: Vector4,
+        direction: Vec4,
         _delta_time: f32,
     ) -> SurfaceInfo {
         if self.refresh_manifold_in_check_support {
@@ -985,15 +980,15 @@ impl CharacterProxy {
         let mut constraints = self.create_constraints_from_manifold(world, 0.0);
 
         // Static geometry query: strip velocities, remember them for output.
-        let stored_velocities: Vec<Vector4> = constraints.iter().map(|c| c.velocity).collect();
+        let stored_velocities: Vec<Vec4> = constraints.iter().map(|c| c.velocity).collect();
         for constraint in &mut constraints {
-            constraint.velocity = Vector4::ZERO;
+            constraint.velocity = Vec4::ZERO;
         }
 
         let input = SimplexSolverInput {
-            position: Vector4::ZERO,
+            position: Vec4::ZERO,
             velocity: direction,
-            max_surface_velocity: Vector4::splat(self.max_character_speed_for_solver),
+            max_surface_velocity: Vec4::splat(self.max_character_speed_for_solver),
             up: self.up,
             delta_time: 1.0 / 60.0,
             min_delta_time: 1.0 / 60.0,
@@ -1096,7 +1091,7 @@ impl CharacterProxy {
             delta_time > REAL_EPSILON,
             "Integration with delta time must be larger than HK_REAL_EPSILON"
         );
-        let mut new_velocity = Vector4::ZERO;
+        let mut new_velocity = Vec4::ZERO;
 
         // Choose the first cast direction: reuse the previous displacement
         // when the velocity did not change, otherwise guess from the current
@@ -1136,7 +1131,7 @@ impl CharacterProxy {
                     .cast_shape(
                         self.shape.as_ref(),
                         &self.transform,
-                        to_vec4(cast_path * (1.0 / cast_length)),
+                        cast_path * (1.0 / cast_length),
                         cast_length,
                         &filter,
                     )
@@ -1163,9 +1158,9 @@ impl CharacterProxy {
                     0.5 * self.keep_distance / velocity_length2.sqrt()
                 };
                 let input = SimplexSolverInput {
-                    position: Vector4::ZERO,
+                    position: Vec4::ZERO,
                     velocity: self.velocity,
-                    max_surface_velocity: Vector4::new(
+                    max_surface_velocity: Vec4::new(
                         self.max_character_speed_for_solver,
                         self.max_character_speed_for_solver,
                         self.max_character_speed_for_solver,
@@ -1197,7 +1192,7 @@ impl CharacterProxy {
                 let recast_hit = world.cast_shape(
                     self.shape.as_ref(),
                     &self.transform,
-                    to_vec4(new_displacement * (1.0 / recast_length)),
+                    new_displacement * (1.0 / recast_length),
                     recast_length,
                     &filter,
                 );
@@ -1288,7 +1283,7 @@ impl CharacterProxy {
             // (`m_characterMass` term).
             if self.character_mass > 0.0 {
                 let char_vel_down = world.gravity() * delta_time;
-                let mut rel_vel_n = char_vel_down.dot3(to_vec4(contact.normal));
+                let mut rel_vel_n = char_vel_down.dot3(contact.normal);
                 if projected_velocity < 0.0 {
                     rel_vel_n -= projected_velocity;
                 }
@@ -1328,10 +1323,7 @@ impl CharacterProxy {
                         .body_linear_velocity(contact.body)
                         .unwrap_or(Vec4::ZERO);
                     let _ = world
-                        .set_body_linear_velocity(
-                            contact.body,
-                            current + to_vec4(xyz(deferred.impulse)),
-                        );
+                        .set_body_linear_velocity(contact.body, current + xyz(deferred.impulse));
                     let _ = world.wake_body(contact.body);
                 }
             }
@@ -1342,7 +1334,7 @@ impl CharacterProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::Vector4 as V4;
+    use crate::base_math::Vec4 as V4;
     use crate::base_math::Vec4Ext;
     use crate::phys_shape::{BoxShape, SphereShape};
     use crate::phys_world::WorldCinfo;

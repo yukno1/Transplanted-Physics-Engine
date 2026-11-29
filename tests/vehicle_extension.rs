@@ -11,7 +11,7 @@ use std::sync::Arc;
 use proton::body::BodyCinfo;
 use proton::extensions::vehicle::{DriverInput, VehicleInstance, VehicleSetup, WheelSetup};
 use proton::extensions::world_hash::hash_world;
-use proton::math::{Vector4, Vec4, Vec4Ext};
+use proton::math::{Vec4, Vec4Ext};
 use proton::np_types::{BodyId, MotionType};
 use proton::shape::{BoxShape, Shape};
 use proton::world::{World, WorldCinfo};
@@ -51,7 +51,7 @@ fn raycast_vehicle(world: &mut World) -> (BodyId, VehicleInstance) {
     motion.inverse_inertia = Vec4::from_xyz(0.006, 0.005, 0.02);
     let mut setup = VehicleSetup::new(chassis).with_brake_torques(1200.0, 1200.0);
     for (x, z) in [(-0.5, -1.1), (0.5, -1.1), (-0.5, 1.1), (0.5, 1.1)] {
-        let mut wheel = WheelSetup::new(Vector4::from_xyz(x, -0.25, z), 0.3)
+        let mut wheel = WheelSetup::new(Vec4::from_xyz(x, -0.25, z), 0.3)
             .with_suspension_rest_length(0.35)
             .with_spring_strength(30.0)
             .with_damping(4.0, 5.0)

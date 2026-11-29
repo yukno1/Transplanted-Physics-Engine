@@ -183,7 +183,7 @@ fn add_pair(pairs: &mut Vec<BodyPair>, bodies: &[BodyAabb], first: u32, second: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::Vec4;
+    use crate::base_math::{Vec4, Vec4Ext};
 
     fn aabb(min: f32, max: f32) -> Aabb {
         Aabb::new(Vec4::from_xyz(min, min, min), Vec4::from_xyz(max, max, max))

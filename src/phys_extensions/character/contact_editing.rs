@@ -10,8 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use crate::base_math::{Vec4Ext, Vector4};
-use crate::phys_shape::{to_vec4, to_vector4};
+use crate::base_math::{Vec4, Vec4Ext};
 use crate::phys_types::BodyId;
 use crate::phys_world::{
     ContactEditAction, ContactModifier, EditableContact, PostCollideEvent, SolverDataHook,
@@ -88,11 +87,11 @@ impl CharacterContactBridge {
             } else {
                 contact.body_a
             },
-            position: to_vector4(contact.position),
+            position: contact.position,
             normal: if character_is_a {
-                to_vector4(contact.normal)
+                contact.normal
             } else {
-                -to_vector4(contact.normal)
+                -contact.normal
             },
             distance: -contact.penetration,
         }
@@ -120,11 +119,11 @@ impl CharacterContactBridge {
                     } else {
                         event.body_a
                     },
-                    position: to_vector4(point.position),
+                    position: point.position,
                     normal: if character_is_a {
-                        to_vector4(point.normal)
+                        point.normal
                     } else {
-                        -to_vector4(point.normal)
+                        -point.normal
                     },
                     distance: -point.penetration,
                 })
@@ -135,8 +134,8 @@ impl CharacterContactBridge {
                 step_count: event.step_count,
                 phase: CharacterMonitorPhase::PostCollide,
                 body: character,
-                position: points.first().map_or(Vector4::ZERO, |point| point.position),
-                linear_velocity: Vector4::ZERO,
+                position: points.first().map_or(Vec4::ZERO, |point| point.position),
+                linear_velocity: Vec4::ZERO,
                 contact_count: points.len(),
             });
         }
@@ -162,9 +161,9 @@ impl ContactModifier for CharacterContactBridge {
             }
             contact.penetration = (-point.distance).max(0.0);
             let mapped = if character_is_a {
-                to_vec4(point.normal)
+                point.normal
             } else {
-                -to_vec4(point.normal)
+                -point.normal
             };
             if mapped.length3() > 1e-10 {
                 contact.normal = mapped.normalize_or_zero3();

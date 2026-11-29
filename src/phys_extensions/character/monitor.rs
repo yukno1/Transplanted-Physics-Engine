@@ -7,7 +7,7 @@
 //! socket or rendering backend is involved, and no private controller object
 //! is passed to callbacks.
 
-use crate::base_math::Vector4;
+use crate::base_math::Vec4;
 use crate::phys_types::BodyId;
 
 /// Phase in which a monitor snapshot is produced.
@@ -33,9 +33,9 @@ pub struct CharacterMonitorEvent {
     /// Character body id (zero for a standalone proxy without a world body).
     pub body: BodyId,
     /// World position at the snapshot point.
-    pub position: Vector4,
+    pub position: Vec4,
     /// Linear velocity at the snapshot point.
-    pub linear_velocity: Vector4,
+    pub linear_velocity: Vec4,
     /// Number of visible contacts at the snapshot point.
     pub contact_count: usize,
 }

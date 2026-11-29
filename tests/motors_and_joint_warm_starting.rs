@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use proton::body::BodyCinfo;
-use proton::math::{Quaternion, Transform, Vec4, Vec4Ext};
+use proton::math::{Quat, Transform, Vec4, Vec4Ext};
 use proton::np_types::{BodyId, ConstraintId, MotionType};
 use proton::shape::{Shape, SphereShape};
 use proton::world::{
@@ -15,6 +15,7 @@ use proton::world::{
     PrismaticSpringMotorCinfo, World, WorldCinfo,
 };
 
+use proton::math::{Mat3Ext, QuatExt};
 fn sphere(radius: f32) -> Arc<dyn Shape> {
     Arc::new(SphereShape::new(Vec4::ZERO, radius)) as Arc<dyn Shape>
 }
@@ -50,9 +51,9 @@ fn hinged_arm(world: &mut World) -> (BodyId, BodyId, ConstraintId) {
 fn current_hinge_angle(world: &World, hub: BodyId, arm: BodyId) -> f32 {
     let transform_a = world.body_transform(hub).unwrap();
     let transform_b = world.body_transform(arm).unwrap();
-    let reference_a = transform_a.rotation.rotate(proton::math::Vector4::UNIT_X);
-    let reference_b = transform_b.rotation.rotate(proton::math::Vector4::UNIT_X);
-    let sin = reference_a.cross(reference_b).dot3(proton::math::Vector4::UNIT_Z);
+    let reference_a = transform_a.rotation.rotate_sdk(proton::math::Vec4::X);
+    let reference_b = transform_b.rotation.rotate_sdk(proton::math::Vec4::X);
+    let sin = reference_a.cross3(reference_b).dot3(proton::math::Vec4::Z);
     let cos = reference_a.dot3(reference_b);
     sin.atan2(cos)
 }
@@ -90,9 +91,9 @@ fn hinge_spring_motor_pulls_the_arm_to_the_rest_angle() {
     // Start the arm half a radian away from the rest angle.
     world.set_body_transform(
         arm,
-        Transform::from_quaternion(
-            Quaternion::from_axis_angle(proton::math::Vector4::UNIT_Z, 1.0),
-            proton::math::Vector4::from_xyz(2.0, 0.0, 0.0),
+        Transform::from_quat(
+            Quat::from_axis_angle_sdk(proton::math::Vec4::Z, 1.0),
+            proton::math::Vec4::from_xyz(2.0, 0.0, 0.0),
         ),
     );
     world.set_hinge_motor(
@@ -176,10 +177,7 @@ fn prismatic_position_motor_and_spring_motor_drive_the_slider() {
     );
     world.set_body_transform(
         slider,
-        Transform::from_quaternion(
-            Quaternion::IDENTITY,
-            proton::math::Vector4::from_xyz(0.5, 0.0, 0.0),
-        ),
+        Transform::from_quat(Quat::IDENTITY, proton::math::Vec4::from_xyz(0.5, 0.0, 0.0)),
     );
     for _ in 0..240 {
         world.step(1.0 / 60.0);
@@ -204,9 +202,9 @@ fn motorized_scenes_are_bitwise_deterministic() {
         );
         world.set_body_transform(
             arm,
-            Transform::from_quaternion(
-                Quaternion::from_axis_angle(proton::math::Vector4::UNIT_Z, 0.3),
-                proton::math::Vector4::from_xyz(2.0, 0.0, 0.0),
+            Transform::from_quat(
+                Quat::from_axis_angle_sdk(proton::math::Vec4::Z, 0.3),
+                proton::math::Vec4::from_xyz(2.0, 0.0, 0.0),
             ),
         );
         for _ in 0..120 {

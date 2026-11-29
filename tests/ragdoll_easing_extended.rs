@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use proton::body::BodyCinfo;
 use proton::extensions::{EaseConstraintsAction, LimitSnapshot, Ragdoll, RagdollData};
-use proton::math::{Quaternion, Transform, Vector4, Vec4, Vec4Ext};
+use proton::math::{Quat, Transform, Vec4, Vec4Ext};
 use proton::np_types::{BodyId, ConstraintId, MotionType};
 use proton::shape::{Shape, SphereShape};
 use proton::world::{
     HingeCinfo, HingeLimitsCinfo, SixDofAxisMode, SixDofCinfo, SixDofLimitsCinfo, World, WorldCinfo,
 };
 
+use proton::math::QuatExt;
 fn body(world: &mut World, position: Vec4) -> BodyId {
     let shape = Arc::new(SphereShape::new(Vec4::ZERO, 0.2)) as Arc<dyn Shape>;
     world.create_body(
@@ -76,9 +77,9 @@ fn e4_limited_hinge_loosens_violated_bound_and_restores_exactly() {
     let original = hinge_limits(&world, id);
     world.set_body_transform(
         child,
-        Transform::from_quaternion(
-            Quaternion::from_axis_angle(Vector4::UNIT_Y, 0.6),
-            Vector4::from_xyz(1.0, 0.0, 0.0),
+        Transform::from_quat(
+            Quat::from_axis_angle_sdk(Vec4::Y, 0.6),
+            Vec4::from_xyz(1.0, 0.0, 0.0),
         ),
     );
     let mut action = EaseConstraintsAction::new(&world, &[id]);
@@ -97,9 +98,9 @@ fn e5_six_dof_saves_loosens_and_eases_back() {
     let original = six_dof_limits(&world, id);
     world.set_body_transform(
         child,
-        Transform::from_quaternion(
-            Quaternion::from_axis_angle(Vector4::UNIT_Z, 0.6),
-            Vector4::from_xyz(0.0, 1.0, 0.0),
+        Transform::from_quat(
+            Quat::from_axis_angle_sdk(Vec4::Z, 0.6),
+            Vec4::from_xyz(0.0, 1.0, 0.0),
         ),
     );
     let mut action = EaseConstraintsAction::new(&world, &[id]);
@@ -145,7 +146,7 @@ fn e6_mixed_families_keep_snapshot_order() {
         "b",
         Some(0),
         Some(b),
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(1.0, 0.0, 0.0)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(1.0, 0.0, 0.0)),
     );
     let ragdoll = Ragdoll::create(&mut world, &data).expect("ragdoll");
     let ragdoll_id = ragdoll.constraints()[1].expect("ragdoll joint");

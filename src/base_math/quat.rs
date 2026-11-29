@@ -23,6 +23,22 @@ pub trait QuatExt: Sized {
 
     /// Build the rotation matrix of this quaternion (`Mat3::from_quat`).
     fn to_matrix_sdk(self) -> Mat3;
+
+    /// `hkQuaternionf::setAxisAngle` with a `Vec4` axis (`w` ignored, not
+    /// normalized), preserving the legacy `0.5 * angle` scalar order.
+    fn from_axis_angle_sdk(axis: Vec4, angle: f32) -> Self;
+
+    /// Imaginary part as `Vec4` (`w = 0`).
+    fn imag_sdk(self) -> Vec4;
+
+    /// Rotation angle (`hkQuaternionf::getAngle`).
+    fn angle_sdk(self) -> f32;
+
+    /// `setMulInverse`: `self * inverse(other)`.
+    fn mul_inverse_sdk(self, other: Self) -> Self;
+
+    /// `setInverseMul`: `inverse(self) * other`.
+    fn inverse_mul_sdk(self, other: Self) -> Self;
 }
 
 /// Hamilton product (`Quat * Quat`).
@@ -64,11 +80,40 @@ impl QuatExt for Quat {
     fn to_matrix_sdk(self) -> Mat3 {
         Mat3::from_quat(self)
     }
+
+    #[inline]
+    fn from_axis_angle_sdk(axis: Vec4, angle: f32) -> Self {
+        let (sin, cos) = (0.5 * angle).sin_cos();
+        let imag = axis * sin;
+        Self::from_xyzw(imag.x, imag.y, imag.z, cos)
+    }
+
+    #[inline]
+    fn imag_sdk(self) -> Vec4 {
+        Vec4::new(self.x, self.y, self.z, 0.0)
+    }
+
+    #[inline]
+    fn angle_sdk(self) -> f32 {
+        2.0 * self.w.abs().min(1.0).acos()
+    }
+
+    #[inline]
+    fn mul_inverse_sdk(self, other: Self) -> Self {
+        self * other.inverse()
+    }
+
+    #[inline]
+    fn inverse_mul_sdk(self, other: Self) -> Self {
+        self.inverse() * other
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::base_math::*;
     use core::f32::consts::FRAC_PI_2;
 
     #[test]
@@ -115,7 +160,10 @@ mod tests {
         );
         let back = Quat::from_matrix_sdk(q.to_matrix_sdk());
         // `q` and `-q` represent the same rotation; compare their action.
-        assert!(back.mul_vec3(glam::Vec3::Y).abs_diff_eq(q.mul_vec3(glam::Vec3::Y), 1e-5));
+        assert!(
+            back.mul_vec3(glam::Vec3::Y)
+                .abs_diff_eq(q.mul_vec3(glam::Vec3::Y), 1e-5)
+        );
     }
 
     #[test]

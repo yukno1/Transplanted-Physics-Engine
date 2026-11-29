@@ -17,7 +17,9 @@ use glam::{Mat3, Quat, Vec4};
 use crate::base_math::{Aabb, Vec4Ext};
 use crate::phys_types::{CollisionDispatchType, ShapeFlags, ShapeType};
 
-use crate::phys_shape::{DEFAULT_CONVEX_RADIUS, MassConfig, MassError, MassProperties, Shape, unit_direction};
+use crate::phys_shape::{
+    DEFAULT_CONVEX_RADIUS, MassConfig, MassError, MassProperties, Shape, unit_direction,
+};
 
 /// Oriented box in the local frame (`hknpBoxShape`).
 #[derive(Clone, Copy, Debug, PartialEq)]

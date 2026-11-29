@@ -51,7 +51,7 @@
 //!
 //! use proton::body::BodyCinfo;
 //! use proton::extensions::vehicle::{DriverInput, VehicleInstance, VehicleSetup, WheelSetup};
-//! use proton::math::Vector4;
+//! use proton::math::Vec4;
 //! use proton::math::{Vec4, Vec4Ext};
 //! use proton::np_types::MotionType;
 //! use proton::shape::{BoxShape, Shape};
@@ -74,7 +74,7 @@
 //!
 //! let mut setup = VehicleSetup::new(chassis);
 //! for (x, z) in [(-0.5, -0.8), (0.5, -0.8), (-0.5, 0.8), (0.5, 0.8)] {
-//!     setup.wheels.push(WheelSetup::new(Vector4::from_xyz(x, -0.25, z), 0.3));
+//!     setup.wheels.push(WheelSetup::new(Vec4::from_xyz(x, -0.25, z), 0.3));
 //! }
 //! let mut vehicle = VehicleInstance::new(setup).unwrap();
 //!
@@ -85,9 +85,8 @@
 //! }
 //! ```
 
-use crate::base_math::{QuatExt, Vec4, Vec4Ext, Vector4};
+use crate::base_math::{QuatExt, Vec4, Vec4Ext};
 use crate::phys_body::Motion;
-use crate::phys_shape::{to_vec4, to_vector4};
 use crate::phys_types::BodyId;
 use crate::phys_world::{QueryFilter, World};
 
@@ -166,14 +165,14 @@ impl Default for DriverInput {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WheelSetup {
     /// Suspension hardpoint on the chassis (chassis local space).
-    pub hardpoint: Vector4,
+    pub hardpoint: Vec4,
     /// Suspension travel direction pointing *down* from the hardpoint
     /// (chassis local space; normalized on construction). Default `(0, -1, 0)`.
-    pub suspension_direction: Vector4,
+    pub suspension_direction: Vec4,
     /// Wheel axle direction (chassis local space; normalized on
     /// construction). Default `(1, 0, 0)`. The forward driving direction is
     /// `suspension_direction × axle`.
-    pub axle: Vector4,
+    pub axle: Vec4,
     /// Fraction of the main steering angle applied to this wheel
     /// (`0` = no steering).
     pub steering_angle_fraction: f32,
@@ -201,11 +200,11 @@ impl WheelSetup {
     /// Wheel at `hardpoint` with `wheel_radius`, pointing straight down
     /// (`suspension_direction = -Y`, `axle = +X`), un-steered, with default
     /// friction and no torque share.
-    pub fn new(hardpoint: Vector4, wheel_radius: f32) -> Self {
+    pub fn new(hardpoint: Vec4, wheel_radius: f32) -> Self {
         Self {
             hardpoint,
-            suspension_direction: Vector4::from_xyz(0.0, -1.0, 0.0),
-            axle: Vector4::from_xyz(1.0, 0.0, 0.0),
+            suspension_direction: Vec4::from_xyz(0.0, -1.0, 0.0),
+            axle: Vec4::from_xyz(1.0, 0.0, 0.0),
             steering_angle_fraction: 0.0,
             wheel_radius,
             suspension_rest_length: 0.4,
@@ -220,14 +219,14 @@ impl WheelSetup {
 
     /// Set the suspension direction (chassis local, non-zero).
     #[must_use]
-    pub fn with_suspension_direction(mut self, direction: Vector4) -> Self {
+    pub fn with_suspension_direction(mut self, direction: Vec4) -> Self {
         self.suspension_direction = direction;
         self
     }
 
     /// Set the axle direction (chassis local, non-zero).
     #[must_use]
-    pub fn with_axle(mut self, axle: Vector4) -> Self {
+    pub fn with_axle(mut self, axle: Vec4) -> Self {
         self.axle = axle;
         self
     }
@@ -290,13 +289,13 @@ impl WheelSetup {
         if length > 1e-10 {
             copy.suspension_direction *= 1.0 / length;
         } else {
-            copy.suspension_direction = Vector4::from_xyz(0.0, -1.0, 0.0);
+            copy.suspension_direction = Vec4::from_xyz(0.0, -1.0, 0.0);
         }
         let length = copy.axle.length3();
         if length > 1e-10 {
             copy.axle *= 1.0 / length;
         } else {
-            copy.axle = Vector4::from_xyz(1.0, 0.0, 0.0);
+            copy.axle = Vec4::from_xyz(1.0, 0.0, 0.0);
         }
         copy
     }
@@ -381,9 +380,9 @@ pub struct WheelState {
     /// Ground body the ray hit (`None` = no contact this step).
     pub contact_body: Option<BodyId>,
     /// Contact point (world space, `ZERO` without contact).
-    pub contact_point: Vector4,
+    pub contact_point: Vec4,
     /// Ground normal at the contact (world space, points towards the chassis).
-    pub contact_normal: Vector4,
+    pub contact_normal: Vec4,
     /// Current suspension length (from the ray-cast fraction).
     pub suspension_length: f32,
     /// Suspension closing speed in the SDK convention: negative while the
@@ -392,7 +391,7 @@ pub struct WheelState {
     /// Suspension force computed this step (positive = pushing the chassis up).
     pub suspension_force: f32,
     /// Wheel forward driving direction (world space).
-    pub forward_dir: Vector4,
+    pub forward_dir: Vec4,
     /// Steer angle applied this step (radians).
     pub steer_angle: f32,
     /// Ideal no-slip wheel spin (rad/s) used for the transmission RPM.
@@ -407,12 +406,12 @@ impl WheelState {
     fn empty() -> Self {
         Self {
             contact_body: None,
-            contact_point: Vector4::ZERO,
-            contact_normal: Vector4::ZERO,
+            contact_point: Vec4::ZERO,
+            contact_normal: Vec4::ZERO,
             suspension_length: 0.0,
             closing_speed: 0.0,
             suspension_force: 0.0,
-            forward_dir: Vector4::ZERO,
+            forward_dir: Vec4::ZERO,
             steer_angle: 0.0,
             spin_velocity: 0.0,
             forward_impulse: 0.0,
@@ -579,26 +578,14 @@ impl VehicleInstance {
 
         // -- updateBeforeCollisionDetection + ray-cast wheel collide --------
         let filter = QueryFilter::default().with_ignore_body(self.setup.chassis);
-        let mut contacts: Vec<Option<(BodyId, Vector4, Vector4, f32)>> =
+        let mut contacts: Vec<Option<(BodyId, Vec4, Vec4, f32)>> =
             Vec::with_capacity(self.wheels.len());
         for wheel in &self.wheels {
             let hardpoint_ws = chassis_transform.transform_point(wheel.hardpoint);
             let dir_ws = chassis_transform.transform_vector(wheel.suspension_direction);
             let ray_length = wheel.suspension_rest_length + wheel.wheel_radius;
-            let hit = world.raycast_filtered(
-                crate::phys_shape::to_vec4(hardpoint_ws),
-                crate::phys_shape::to_vec4(dir_ws),
-                ray_length,
-                &filter,
-            );
-            contacts.push(hit.map(|hit| {
-                (
-                    hit.body,
-                    crate::phys_shape::to_vector4(hit.position),
-                    crate::phys_shape::to_vector4(hit.normal),
-                    hit.hit_fraction,
-                )
-            }));
+            let hit = world.raycast_filtered(hardpoint_ws, dir_ws, ray_length, &filter);
+            contacts.push(hit.map(|hit| (hit.body, hit.position, hit.normal, hit.hit_fraction)));
         }
 
         // -- updateWheels: contact outputs, steering, closing speed, spin ---
@@ -630,22 +617,17 @@ impl VehicleInstance {
             let axle_ws = chassis_transform.transform_vector(wheel.axle);
             let steered_axle = if steer_angle != 0.0 {
                 use crate::base_math::{Quat, QuatExt};
-                to_vector4(
-                    Quat::from_axis_angle(
-                        glam::Vec3::new(dir_ws.x, dir_ws.y, dir_ws.z),
-                        steer_angle,
-                    )
-                    .rotate_sdk(to_vec4(axle_ws)),
-                )
+                Quat::from_axis_angle(glam::Vec3::new(dir_ws.x, dir_ws.y, dir_ws.z), steer_angle)
+                    .rotate_sdk(axle_ws)
             } else {
                 axle_ws
             };
-            let forward = dir_ws.cross(steered_axle);
+            let forward = dir_ws.cross3(steered_axle);
             let forward_length = forward.length3();
             state.forward_dir = if forward_length > 1e-10 {
                 forward * (1.0 / forward_length)
             } else {
-                Vector4::ZERO
+                Vec4::ZERO
             };
 
             if state.contact_body.is_some() {
@@ -658,7 +640,7 @@ impl VehicleInstance {
                 // forward direction divided by the wheel radius.
                 let ground_velocity = match state.contact_body {
                     Some(hit_body) => ground_velocity_at(world, hit_body, state.contact_point),
-                    None => Vector4::ZERO,
+                    None => Vec4::ZERO,
                 };
                 let rolling = velocity - ground_velocity;
                 state.spin_velocity = if wheel.wheel_radius > 0.0 {
@@ -719,7 +701,7 @@ impl VehicleInstance {
                 state.side_impulse = 0.0;
                 continue;
             };
-            if state.forward_dir == Vector4::ZERO {
+            if state.forward_dir == Vec4::ZERO {
                 continue;
             }
             let ground_velocity = ground_velocity_at(world, hit_body, state.contact_point);
@@ -890,35 +872,33 @@ pub fn calc_engine(engine: &EngineSetup, transmission_rpm: f32, throttle: f32) -
 }
 
 /// Velocity of a body at a world-space point (`v + ω × r`).
-fn velocity_at(motion: &Motion, point: Vector4) -> Vector4 {
-    let r = to_vec4(point) - motion.position;
-    to_vector4(motion.linear_velocity + motion.angular_velocity.cross3(r))
+fn velocity_at(motion: &Motion, point: Vec4) -> Vec4 {
+    let r = point - motion.position;
+    motion.linear_velocity + motion.angular_velocity.cross3(r)
 }
 
 /// Ground body velocity at `point` (`ZERO` for static bodies).
-fn ground_velocity_at(world: &World, body: BodyId, point: Vector4) -> Vector4 {
+fn ground_velocity_at(world: &World, body: BodyId, point: Vec4) -> Vec4 {
     let Some(body) = world.body(body) else {
-        return Vector4::ZERO;
+        return Vec4::ZERO;
     };
     if body.is_static() {
-        return Vector4::ZERO;
+        return Vec4::ZERO;
     }
     match world.motion(body.motion_id) {
         Some(motion) => velocity_at(motion, point),
-        None => Vector4::ZERO,
+        None => Vec4::ZERO,
     }
 }
 
 /// Effective mass of a body along `dir` at `point`
 /// (`1 / (invMass + (I⁻¹(r×d) × r)·d)` using the diagonal inverse inertia in
 /// motion space).
-fn effective_mass(motion: &Motion, point: Vector4, dir: Vector4) -> f32 {
+fn effective_mass(motion: &Motion, point: Vec4, dir: Vec4) -> f32 {
     let inverse_mass = motion.inverse_mass();
     if inverse_mass == 0.0 {
         return 0.0;
     }
-    let point = to_vec4(point);
-    let dir = to_vec4(dir);
     let r = point - motion.position;
     let rxn = r.cross3(dir);
     let tau_motion = motion.orientation.rotate_inverse_sdk(rxn);
@@ -935,7 +915,7 @@ fn effective_mass(motion: &Motion, point: Vector4, dir: Vector4) -> f32 {
 
 /// Impulse applied at `point` to the body's motion, then written back through
 /// the world (linear + angular velocity, auto wake).
-fn apply_impulse_to_body(world: &mut World, body: BodyId, point: Vector4, impulse: Vector4) {
+fn apply_impulse_to_body(world: &mut World, body: BodyId, point: Vec4, impulse: Vec4) {
     // Copy the motion and id first so the immutable borrow is released before
     // the velocity write-back below.
     let Some(body_ref) = world.body(body) else {
@@ -948,8 +928,6 @@ fn apply_impulse_to_body(world: &mut World, body: BodyId, point: Vector4, impuls
     if motion.inverse_mass() == 0.0 {
         return;
     }
-    let point = to_vec4(point);
-    let impulse = to_vec4(impulse);
     let r = point - motion.position;
     let torque = r.cross3(impulse);
     let tau_motion = motion.orientation.rotate_inverse_sdk(torque);
@@ -1066,14 +1044,14 @@ mod tests {
             2.0,
         );
         motion.inverse_inertia = Vec4::ZERO;
-        let mass = effective_mass(&motion, Vector4::UNIT_X, Vector4::UNIT_Y);
+        let mass = effective_mass(&motion, Vec4::X, Vec4::Y);
         assert!((mass - 2.0).abs() < 1e-5);
     }
 
     #[test]
     fn effective_mass_is_zero_for_static_motion() {
         let motion = Motion::static_motion();
-        let mass = effective_mass(&motion, Vector4::UNIT_X, Vector4::UNIT_Y);
+        let mass = effective_mass(&motion, Vec4::X, Vec4::Y);
         assert_eq!(mass, 0.0);
     }
 
@@ -1091,7 +1069,7 @@ mod tests {
         let mut setup = VehicleSetup::new(chassis);
         setup
             .wheels
-            .push(WheelSetup::new(Vector4::ZERO, 0.3).with_torque_ratio(1.0));
+            .push(WheelSetup::new(Vec4::ZERO, 0.3).with_torque_ratio(1.0));
         let mut vehicle = VehicleInstance::new(setup).unwrap();
 
         // Spin 200 rad/s × gear0 ratio 3 → 5729 rpm > upshift 5500 → gear 1.

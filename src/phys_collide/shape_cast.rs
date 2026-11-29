@@ -36,10 +36,8 @@
 
 use glam::Vec4;
 
-use crate::base_math::{Aabb, Transform, Vector4, Vec4Ext};
-use crate::phys_shape::{
-    CompoundShape, HeightFieldShape, MeshShape, Shape, TriangleShape, to_vec4, to_vector4,
-};
+use crate::base_math::{Aabb, Transform, Vec4Ext};
+use crate::phys_shape::{CompoundShape, HeightFieldShape, MeshShape, Shape, TriangleShape};
 use crate::phys_types::{ShapeKey, ShapeType};
 
 use crate::phys_collide::gjk::closest_points;
@@ -77,14 +75,13 @@ pub fn shape_cast(
     query_transform: &Transform,
     target_shape: &dyn Shape,
     target_transform: &Transform,
-    direction: Vector4,
+    direction: Vec4,
     max_distance: f32,
     tolerance: f32,
 ) -> Option<ShapeCastHit> {
     if !query_shape.is_convex() {
         return None;
     }
-    let direction = to_vec4(direction);
     let direction_length = direction.length3();
     if direction_length <= 1e-10 || max_distance <= 0.0 {
         return None;
@@ -194,15 +191,13 @@ fn cast_convex(
         if !advance.is_finite() || advance <= 0.0 {
             return None;
         }
-        let traveled =
-            to_vector4(to_vec4(pose.translation) + direction * advance);
-        if (to_vec4(traveled) - to_vec4(query_transform.translation)).length3() > max_distance {
+        let traveled = pose.translation + direction * advance;
+        if (traveled - query_transform.translation).length3() > max_distance {
             return None;
         }
         pose.translation = traveled;
         let result = closest_points(query_shape, &pose, target_shape, target_transform)?;
-        let traveled_distance =
-            (to_vec4(pose.translation) - to_vec4(query_transform.translation)).length3();
+        let traveled_distance = (pose.translation - query_transform.translation).length3();
         if result.intersects {
             let normal = unit_or(result.normal, -direction);
             return Some(contact_hit(
@@ -283,7 +278,7 @@ fn swept_aabb(
     let mut swept = query_shape.calc_aabb(query_transform);
     let end = Transform::new(
         query_transform.rotation,
-        to_vector4(to_vec4(query_transform.translation) + direction * max_distance),
+        query_transform.translation + direction * max_distance,
     );
     swept.include_aabb(&query_shape.calc_aabb(&end));
     swept
@@ -414,8 +409,7 @@ fn cast_height_field(
             let p01 = heightfield.vertex(x, z + 1);
             let p11 = heightfield.vertex(x + 1, z + 1);
             for (points, sub) in [([p00, p10, p11], 0usize), ([p00, p11, p01], 1usize)] {
-                let leaf =
-                    TriangleShape::with_convex_radius(points[0], points[1], points[2], 0.0);
+                let leaf = TriangleShape::with_convex_radius(points[0], points[1], points[2], 0.0);
                 let key = leaf_key::height_field(z, x, sub);
                 let Some(hit) = cast_convex(
                     query_shape,
@@ -493,7 +487,7 @@ fn cast_compound(
 /// Compose a parent world transform with a child local transform.
 fn compose_transform(parent: &Transform, child: &Transform) -> Transform {
     Transform::new(
-        parent.rotation.mul_mat(&child.rotation),
+        parent.rotation * child.rotation,
         parent.transform_point(child.translation),
     )
 }
@@ -501,10 +495,10 @@ fn compose_transform(parent: &Transform, child: &Transform) -> Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::Quaternion;
+    use crate::base_math::Quat;
     use crate::base_math::Vec4Ext;
-    use glam::Vec4;
     use crate::phys_shape::{BoxShape, SphereShape};
+    use glam::Vec4;
     use std::sync::Arc;
 
     fn sphere(radius: f32) -> Arc<dyn Shape> {
@@ -518,17 +512,15 @@ mod tests {
     #[test]
     fn sphere_cast_into_ground_reports_contact_distance() {
         let query = sphere(0.5);
-        let start =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 5.0, 0.0));
+        let start = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 5.0, 0.0));
         let ground = box_shape(Vec4::from_xyz(5.0, 0.5, 5.0));
-        let ground_transform =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, -0.5, 0.0));
+        let ground_transform = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, -0.5, 0.0));
         let hit = shape_cast(
             query.as_ref(),
             &start,
             ground.as_ref(),
             &ground_transform,
-            -Vector4::UNIT_Y,
+            -Vec4::Y,
             10.0,
             DEFAULT_SHAPE_CAST_TOLERANCE,
         )
@@ -554,18 +546,16 @@ mod tests {
     #[test]
     fn cast_miss_beyond_range_is_none() {
         let query = sphere(0.5);
-        let start =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 5.0, 0.0));
+        let start = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 5.0, 0.0));
         let ground = box_shape(Vec4::from_xyz(5.0, 0.5, 5.0));
-        let ground_transform =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, -0.5, 0.0));
+        let ground_transform = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, -0.5, 0.0));
         assert!(
             shape_cast(
                 query.as_ref(),
                 &start,
                 ground.as_ref(),
                 &ground_transform,
-                -Vector4::UNIT_Y,
+                -Vec4::Y,
                 3.0,
                 DEFAULT_SHAPE_CAST_TOLERANCE,
             )
@@ -576,14 +566,14 @@ mod tests {
     #[test]
     fn cast_starting_inside_reports_penetration() {
         let query = sphere(1.0);
-        let start = Transform::from_quaternion(Quaternion::IDENTITY, Vector4::ZERO);
+        let start = Transform::from_quat(Quat::IDENTITY, Vec4::ZERO);
         let target = sphere(1.0);
         let hit = shape_cast(
             query.as_ref(),
             &start,
             target.as_ref(),
             &Transform::IDENTITY,
-            Vector4::UNIT_Y,
+            Vec4::Y,
             10.0,
             DEFAULT_SHAPE_CAST_TOLERANCE,
         )
@@ -595,18 +585,16 @@ mod tests {
     #[test]
     fn cast_parallel_to_surface_misses() {
         let query = sphere(0.5);
-        let start =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 5.0, 0.0));
+        let start = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 5.0, 0.0));
         let wall = box_shape(Vec4::from_xyz(0.5, 5.0, 5.0));
-        let wall_transform =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(3.0, 0.0, 0.0));
+        let wall_transform = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(3.0, 0.0, 0.0));
         assert!(
             shape_cast(
                 query.as_ref(),
                 &start,
                 wall.as_ref(),
                 &wall_transform,
-                Vector4::UNIT_Z,
+                Vec4::Z,
                 10.0,
                 DEFAULT_SHAPE_CAST_TOLERANCE,
             )
@@ -630,14 +618,13 @@ mod tests {
             ],
             vec![[0, 1, 2]],
         )) as Arc<dyn Shape>;
-        let start =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 5.0, 0.0));
+        let start = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 5.0, 0.0));
         let hit = shape_cast(
             query.as_ref(),
             &start,
             mesh.as_ref(),
             &Transform::IDENTITY,
-            -Vector4::UNIT_Y,
+            -Vec4::Y,
             10.0,
             DEFAULT_SHAPE_CAST_TOLERANCE,
         )
@@ -648,11 +635,7 @@ mod tests {
             "fraction {}",
             hit.fraction
         );
-        assert!(
-            hit.normal.dot3(Vec4::Y) > 0.9,
-            "normal {:?}",
-            hit.normal
-        );
+        assert!(hit.normal.dot3(Vec4::Y) > 0.9, "normal {:?}", hit.normal);
     }
 
     #[test]
@@ -669,15 +652,14 @@ mod tests {
             vec![[0, 1, 2], [0, 2, 3]],
         )) as Arc<dyn Shape>;
         let query = sphere(0.25);
-        let start =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 3.0, 0.0));
+        let start = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 3.0, 0.0));
         assert!(
             shape_cast(
                 query.as_ref(),
                 &start,
                 mesh.as_ref(),
                 &Transform::IDENTITY,
-                -Vector4::UNIT_Y,
+                -Vec4::Y,
                 1.0,
                 DEFAULT_SHAPE_CAST_TOLERANCE,
             )
@@ -688,7 +670,7 @@ mod tests {
             &start,
             mesh.as_ref(),
             &Transform::IDENTITY,
-            -Vector4::UNIT_Y,
+            -Vec4::Y,
             10.0,
             DEFAULT_SHAPE_CAST_TOLERANCE,
         )
@@ -706,14 +688,13 @@ mod tests {
             HeightFieldShape::new(3, 3, Vec4::ONE, vec![0.0; 9]).expect("valid height field"),
         ) as Arc<dyn Shape>;
         let query = sphere(1.0);
-        let start =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(1.0, 5.0, 1.0));
+        let start = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(1.0, 5.0, 1.0));
         let hit = shape_cast(
             query.as_ref(),
             &start,
             heightfield.as_ref(),
             &Transform::IDENTITY,
-            -Vector4::UNIT_Y,
+            -Vec4::Y,
             10.0,
             DEFAULT_SHAPE_CAST_TOLERANCE,
         )
@@ -730,23 +711,22 @@ mod tests {
         use crate::phys_shape::{CompoundShape, ShapeInstance};
         let compound = Arc::new(CompoundShape::new(vec![
             ShapeInstance::new(
-                Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(-3.0, 0.0, 0.0)),
+                Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(-3.0, 0.0, 0.0)),
                 sphere(1.0),
             ),
             ShapeInstance::new(
-                Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(3.0, 0.0, 0.0)),
+                Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(3.0, 0.0, 0.0)),
                 sphere(1.0),
             ),
         ])) as Arc<dyn Shape>;
         let query = sphere(0.5);
-        let start =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(-3.0, 5.0, 0.0));
+        let start = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(-3.0, 5.0, 0.0));
         let hit = shape_cast(
             query.as_ref(),
             &start,
             compound.as_ref(),
             &Transform::IDENTITY,
-            -Vector4::UNIT_Y,
+            -Vec4::Y,
             10.0,
             DEFAULT_SHAPE_CAST_TOLERANCE,
         )
@@ -776,7 +756,7 @@ mod tests {
                 &Transform::IDENTITY,
                 target.as_ref(),
                 &Transform::IDENTITY,
-                Vector4::UNIT_Y,
+                Vec4::Y,
                 10.0,
                 DEFAULT_SHAPE_CAST_TOLERANCE,
             )
@@ -788,16 +768,14 @@ mod tests {
     fn casts_are_deterministic() {
         let query = sphere(0.5);
         let ground = box_shape(Vec4::from_xyz(5.0, 0.5, 5.0));
-        let start =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 5.0, 0.0));
-        let ground_transform =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, -0.5, 0.0));
+        let start = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 5.0, 0.0));
+        let ground_transform = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, -0.5, 0.0));
         let first = shape_cast(
             query.as_ref(),
             &start,
             ground.as_ref(),
             &ground_transform,
-            -Vector4::UNIT_Y,
+            -Vec4::Y,
             10.0,
             1e-3,
         );
@@ -806,7 +784,7 @@ mod tests {
             &start,
             ground.as_ref(),
             &ground_transform,
-            -Vector4::UNIT_Y,
+            -Vec4::Y,
             10.0,
             1e-3,
         );

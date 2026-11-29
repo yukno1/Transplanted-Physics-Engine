@@ -10,7 +10,7 @@ use proton::extensions::{
     Ragdoll, RagdollController, RagdollControllerCinfo, RagdollData, RagdollMotorParams,
     RagdollState,
 };
-use proton::math::{Quaternion, Transform, Vector4, Vec4, Vec4Ext};
+use proton::math::{Quat, Transform, Vec4, Vec4Ext};
 use proton::np_types::{BodyId, MotionType};
 use proton::shape::{BoxShape, Shape};
 use proton::world::{World, WorldCinfo};
@@ -42,15 +42,15 @@ fn chain(world: &mut World) -> (Ragdoll, [BodyId; 2]) {
         "spine",
         Some(0),
         Some(ids[1]),
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 1.0, 0.0)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 1.0, 0.0)),
     );
     (Ragdoll::create(world, &data).expect("ragdoll"), ids)
 }
 
 fn target_pose() -> [Transform; 2] {
     [
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(2.0, 0.0, 0.0)),
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 1.0, 0.0)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(2.0, 0.0, 0.0)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 1.0, 0.0)),
     ]
 }
 
@@ -94,7 +94,7 @@ fn s2_powered_state_drives_with_blended_motor_parameters() {
     let (ragdoll, ids) = chain(&mut world);
     let target = [
         Transform::IDENTITY,
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 2.0, 0.0)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 2.0, 0.0)),
     ];
     let dt = 1.0 / 60.0;
     let mut controller = RagdollController::new(

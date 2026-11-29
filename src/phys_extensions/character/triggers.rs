@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::base_math::{Aabb, Vector4};
+use crate::base_math::{Aabb, Vec4};
 use crate::phys_types::{BodyId, ShapeKey};
 use crate::phys_world::{QueryFilter, World};
 
@@ -53,15 +53,15 @@ pub struct TriggerObservation {
     /// Leaf shape key.
     pub shape_key: ShapeKey,
     /// Observed contact position (used to detect `Updated`).
-    pub position: Vector4,
+    pub position: Vec4,
     /// Observed contact normal (used to detect `Updated`).
-    pub normal: Vector4,
+    pub normal: Vec4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct OverlapState {
-    position: Vector4,
-    normal: Vector4,
+    position: Vec4,
+    normal: Vec4,
 }
 
 /// Per-frame trigger overlap tracker (`hknpCharacterProxy` subset).
@@ -150,7 +150,7 @@ impl TriggerTracker {
     pub fn update(
         &mut self,
         world: &World,
-        position: Vector4,
+        position: Vec4,
         radius: f32,
         filter: &QueryFilter,
     ) -> Vec<TriggerEvent> {
@@ -172,7 +172,7 @@ impl TriggerTracker {
                 body,
                 shape_key: ShapeKey::INVALID,
                 position,
-                normal: Vector4::ZERO,
+                normal: Vec4::ZERO,
             });
         }
         self.update_observations(&observations)
@@ -218,14 +218,14 @@ mod tests {
             TriggerObservation {
                 body,
                 shape_key: a,
-                position: Vector4::ZERO,
-                normal: Vector4::UNIT_Y,
+                position: Vec4::ZERO,
+                normal: Vec4::Y,
             },
             TriggerObservation {
                 body,
                 shape_key: b,
-                position: Vector4::ZERO,
-                normal: Vector4::UNIT_Y,
+                position: Vec4::ZERO,
+                normal: Vec4::Y,
             },
         ]);
         assert_eq!(first.len(), 2);
@@ -238,14 +238,14 @@ mod tests {
             TriggerObservation {
                 body,
                 shape_key: a,
-                position: Vector4::UNIT_X,
-                normal: Vector4::UNIT_Y,
+                position: Vec4::X,
+                normal: Vec4::Y,
             },
             TriggerObservation {
                 body,
                 shape_key: b,
-                position: Vector4::ZERO,
-                normal: Vector4::UNIT_Y,
+                position: Vec4::ZERO,
+                normal: Vec4::Y,
             },
         ]);
         assert_eq!(changed.len(), 1);

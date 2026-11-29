@@ -11,11 +11,11 @@
 //! use integer counters, so the output is deterministic across runs and thread
 //! counts.
 
-use crate::base_math::{Quaternion, Vec4Ext, Vector4};
-use crate::phys_shape::{to_vec4, to_vector4};
+use crate::base_math::{Quat, Vec4, Vec4Ext};
 use crate::phys_types::BodyId;
 use crate::phys_world::{QueryFilter, World};
 
+use crate::base_math::QuatExt;
 const INPUT_DIRECTION_COUNT: usize = 8;
 const DIRECTION_STEP: f32 = core::f32::consts::PI * 0.25;
 const INPUT_DOT_THRESHOLD: f32 = -0.1;
@@ -60,7 +60,7 @@ impl Default for CharacterParam {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayCastingCharacterCinfo {
     /// Character forward direction (used as the first cast direction).
-    pub forward: Vector4,
+    pub forward: Vec4,
     /// Character height used for cast offsets and support tolerance.
     pub body_height: f32,
     /// Character width used for horizontal offsets and bump casts.
@@ -78,7 +78,7 @@ pub struct RayCastingCharacterCinfo {
 impl RayCastingCharacterCinfo {
     /// Construct with SDK-neutral query settings.
     pub fn new(
-        forward: Vector4,
+        forward: Vec4,
         body_height: f32,
         body_width: f32,
         max_step_height: f32,
@@ -106,11 +106,11 @@ impl RayCastingCharacterCinfo {
 
 #[derive(Clone, Copy)]
 struct CastSpec {
-    start: Vector4,
-    end: Vector4,
+    start: Vec4,
+    end: Vec4,
 }
 
-fn unit(direction: Vector4) -> Option<Vector4> {
+fn unit(direction: Vec4) -> Option<Vec4> {
     let length = direction.length3();
     if length > 1e-10 {
         Some(direction * (1.0 / length))
@@ -119,16 +119,16 @@ fn unit(direction: Vector4) -> Option<Vector4> {
     }
 }
 
-fn input_directions(up: Vector4, forward: Vector4) -> Vec<Vector4> {
-    let rotation = Quaternion::from_axis_angle(up, DIRECTION_STEP);
+fn input_directions(up: Vec4, forward: Vec4) -> Vec<Vec4> {
+    let rotation = Quat::from_axis_angle_sdk(up, DIRECTION_STEP);
     let mut directions = Vec::with_capacity(INPUT_DIRECTION_COUNT);
-    let mut current = unit(forward).unwrap_or(up.cross(Vector4::UNIT_X));
+    let mut current = unit(forward).unwrap_or(up.cross3(Vec4::X));
     if unit(current).is_none() {
-        current = Vector4::UNIT_X;
+        current = Vec4::X;
     }
     for index in 0..INPUT_DIRECTION_COUNT {
         if index > 0 {
-            current = rotation.rotate(current);
+            current = rotation.rotate_sdk(current);
         }
         current = unit(current).unwrap_or(current);
         directions.push(current);
@@ -137,10 +137,10 @@ fn input_directions(up: Vector4, forward: Vector4) -> Vec<Vector4> {
 }
 
 fn cast_specs(
-    position: Vector4,
-    up: Vector4,
-    directions: &[Vector4],
-    user_input: Vector4,
+    position: Vec4,
+    up: Vec4,
+    directions: &[Vec4],
+    user_input: Vec4,
     half_width: f32,
     max_cast_distance: f32,
 ) -> Vec<CastSpec> {
@@ -174,7 +174,7 @@ fn perform_vertical_casts(
     world: &World,
     body_id: BodyId,
     specs: &[CastSpec],
-    up: Vector4,
+    up: Vec4,
     info: &RayCastingCharacterCinfo,
     filter: &QueryFilter,
 ) -> CastSummary {
@@ -184,15 +184,14 @@ fn perform_vertical_casts(
 
     for spec in specs {
         let cast_length = (spec.end - spec.start).length3();
-        let Some(hit) = world.raycast_filtered(to_vec4(spec.start), -to_vec4(up), cast_length, filter)
-        else {
+        let Some(hit) = world.raycast_filtered(spec.start, -up, cast_length, filter) else {
             continue;
         };
         let distance = hit.hit_fraction;
         if distance < min_distance {
             min_distance = distance;
         }
-        if hit.normal.dot3(to_vec4(up)) < info.max_slope.cos() {
+        if hit.normal.dot3(up) < info.max_slope.cos() {
             max_slope_misses += 1;
         }
         diffs.push(info.max_step_height + 0.5 * info.body_height - distance);
@@ -203,7 +202,7 @@ fn perform_vertical_casts(
             if let Some(hit) = world.cast_shape(
                 body.shape.as_ref(),
                 &body.transform,
-                -to_vec4(up),
+                -up,
                 3.0 * info.max_step_height,
                 filter,
             ) {
@@ -271,9 +270,9 @@ fn calculate_potential_diffs(diffs: &[f32]) -> PotentialDiffs {
 
 fn bump_factor(
     world: &World,
-    position: Vector4,
-    up: Vector4,
-    user_input: Vector4,
+    position: Vec4,
+    up: Vec4,
+    user_input: Vec4,
     info: &RayCastingCharacterCinfo,
     filter: &QueryFilter,
 ) -> f32 {
@@ -286,7 +285,7 @@ fn bump_factor(
         return 1.0;
     };
     if world
-        .raycast_filtered(to_vec4(start), to_vec4(direction), half_width, filter)
+        .raycast_filtered(start, direction, half_width, filter)
         .is_some()
     {
         info.bump_factor
@@ -303,14 +302,14 @@ pub fn get_character_params(
     world: &World,
     body_id: BodyId,
     info: &RayCastingCharacterCinfo,
-    user_input: Vector4,
+    user_input: Vec4,
 ) -> CharacterParam {
     let mut param = CharacterParam::default();
     let Some(body) = world.body(body_id) else {
         return param;
     };
     let position = body.transform.translation;
-    let up = unit(to_vector4(-world.gravity())).unwrap_or(Vector4::UNIT_Y);
+    let up = unit(-world.gravity()).unwrap_or(Vec4::Y);
     let filter = info.query_filter.with_ignore_body(body_id);
 
     let directions = input_directions(up, info.forward);
@@ -355,7 +354,7 @@ pub fn get_character_params(
 pub fn shape_cast_from_body(
     world: &World,
     body_id: BodyId,
-    direction: Vector4,
+    direction: Vec4,
     max_distance: f32,
     filter: &QueryFilter,
 ) -> Option<crate::phys_world::ShapeCastHitInfo> {
@@ -363,7 +362,7 @@ pub fn shape_cast_from_body(
     world.cast_shape(
         body.shape.as_ref(),
         &body.transform,
-        to_vec4(direction),
+        direction,
         max_distance,
         &filter.with_ignore_body(body_id),
     )
@@ -372,11 +371,11 @@ pub fn shape_cast_from_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base_math::Vec4Ext;
     use crate::phys_body::BodyCinfo;
     use crate::phys_shape::{BoxShape, Shape, SphereShape};
     use crate::phys_types::MotionType;
     use crate::phys_world::WorldCinfo;
-    use crate::base_math::Vec4Ext;
     use glam::Vec4;
     use std::sync::Arc;
 
@@ -385,8 +384,7 @@ mod tests {
     }
 
     fn scene(height: f32) -> (World, BodyId) {
-        let mut world =
-            World::new(WorldCinfo::new().with_gravity(Vec4::from_xyz(0.0, -9.81, 0.0)));
+        let mut world = World::new(WorldCinfo::new().with_gravity(Vec4::from_xyz(0.0, -9.81, 0.0)));
         world.create_body(
             &BodyCinfo::new(box_shape(Vec4::from_xyz(10.0, 0.5, 10.0)))
                 .with_position(Vec4::from_xyz(0.0, height - 0.5, 0.0)),
@@ -403,8 +401,8 @@ mod tests {
     #[test]
     fn flat_ground_reports_support_and_zero_displacement() {
         let (world, body) = scene(0.0);
-        let info = RayCastingCharacterCinfo::new(Vector4::UNIT_X, 1.0, 1.0, 0.5, 1.0, 0.5);
-        let param = get_character_params(&world, body, &info, Vector4::ZERO);
+        let info = RayCastingCharacterCinfo::new(Vec4::X, 1.0, 1.0, 0.5, 1.0, 0.5);
+        let param = get_character_params(&world, body, &info, Vec4::ZERO);
         assert!(param.has_support);
         assert!(param.can_climb);
         // Flat ground at centre distance halfHeight yields diff = maxStepHeight.
@@ -419,8 +417,8 @@ mod tests {
             &BodyCinfo::new(box_shape(Vec4::from_xyz(1.0, 0.2, 1.0)))
                 .with_position(Vec4::from_xyz(2.0, -0.2, 0.0)),
         );
-        let info = RayCastingCharacterCinfo::new(Vector4::UNIT_X, 1.0, 1.0, 0.5, 1.0, 0.5);
-        let param = get_character_params(&world, body, &info, Vector4::UNIT_X);
+        let info = RayCastingCharacterCinfo::new(Vec4::X, 1.0, 1.0, 0.5, 1.0, 0.5);
+        let param = get_character_params(&world, body, &info, Vec4::X);
         assert!(param.has_support);
         assert!(param.can_climb);
     }
@@ -428,9 +426,9 @@ mod tests {
     #[test]
     fn invalid_body_returns_neutral_parameters() {
         let (world, _) = scene(0.0);
-        let info = RayCastingCharacterCinfo::new(Vector4::UNIT_X, 1.0, 1.0, 0.5, 1.0, 0.5);
+        let info = RayCastingCharacterCinfo::new(Vec4::X, 1.0, 1.0, 0.5, 1.0, 0.5);
         assert_eq!(
-            get_character_params(&world, BodyId::INVALID, &info, Vector4::ZERO),
+            get_character_params(&world, BodyId::INVALID, &info, Vec4::ZERO),
             CharacterParam::default()
         );
     }

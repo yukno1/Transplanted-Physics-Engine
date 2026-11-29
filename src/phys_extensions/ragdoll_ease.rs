@@ -15,14 +15,14 @@
 //! uses an explicit conservative widening of the saved scalar limits, which
 //! is documented as a Rust-side subset rather than a direct translation.
 
-use crate::base_math::{Quaternion, Vec4Ext, Vector4};
-use crate::phys_shape::{to_vec4, to_vector4};
+use crate::base_math::{Quat, Vec4, Vec4Ext};
 use crate::phys_types::{BodyId, ConstraintId};
 use crate::phys_world::{
     HingeCinfo, HingeLimitsCinfo, RagdollCinfo, SixDofAxisMode, SixDofCinfo, SixDofLimitsCinfo,
     World, WorldJoint, six_dof_constraint_frame_axes,
 };
 
+use crate::base_math::{Mat3Ext, QuatExt};
 /// SDK `smallTolerance` used when widening limits.
 pub const SMALL_TOLERANCE: f32 = 0.01;
 /// Default `hknpRagdollState::Cinfo::m_constraintEasingDurationSeconds`.
@@ -396,27 +396,23 @@ fn six_dof_info(world: &World, id: ConstraintId) -> Option<SixDofCinfo> {
     }
 }
 
-fn unit(direction: Vector4) -> Vector4 {
+fn unit(direction: Vec4) -> Vec4 {
     let length = direction.length3();
     if length > 1e-10 {
         direction * (1.0 / length)
     } else {
-        Vector4::UNIT_X
+        Vec4::X
     }
 }
 
 /// Project `reference` onto the plane perpendicular to `axis`, with the
 /// same deterministic fallback as the world's hinge construction.
-fn perpendicular_reference(axis: Vector4, reference: Vector4) -> Vector4 {
+fn perpendicular_reference(axis: Vec4, reference: Vec4) -> Vec4 {
     let component = reference - axis * reference.dot3(axis);
     if component.length3() > 1e-10 {
         return unit(component);
     }
-    unit(axis.cross(if axis.x.abs() < 0.9 {
-        Vector4::UNIT_X
-    } else {
-        Vector4::UNIT_Y
-    }))
+    unit(axis.cross3(if axis.x.abs() < 0.9 { Vec4::X } else { Vec4::Y }))
 }
 
 /// Signed hinge angle of B relative to A (`hknpHinge` reference-axis
@@ -427,27 +423,27 @@ fn hinge_angle(world: &World, info: &HingeCinfo) -> f32 {
     };
     let transform_a = body_a.transform;
     let transform_b = body_b.transform;
-    let axis_a = unit(transform_a.rotation.rotate(to_vector4(info.axis_a)));
-    let axis_b = unit(transform_b.rotation.rotate(to_vector4(info.axis_b)));
+    let axis_a = unit(transform_a.rotation.rotate_sdk(info.axis_a));
+    let axis_b = unit(transform_b.rotation.rotate_sdk(info.axis_b));
     let reference_a = perpendicular_reference(
         axis_a,
-        transform_a.rotation.rotate(to_vector4(info.reference_axis_a)),
+        transform_a.rotation.rotate_sdk(info.reference_axis_a),
     );
     let reference_b = perpendicular_reference(
         axis_b,
-        transform_b.rotation.rotate(to_vector4(info.reference_axis_b)),
+        transform_b.rotation.rotate_sdk(info.reference_axis_b),
     );
-    let tangential = |reference: Vector4, axis: Vector4| {
+    let tangential = |reference: Vec4, axis: Vec4| {
         let component = reference - axis * reference.dot3(axis);
         if component.length3() > 1e-10 {
             unit(component)
         } else {
-            Vector4::ZERO
+            Vec4::ZERO
         }
     };
     let a = tangential(reference_a, axis_a);
     let b = tangential(reference_b, axis_b);
-    a.cross(b).dot3(axis_a).atan2(a.dot3(b))
+    a.cross3(b).dot3(axis_a).atan2(a.dot3(b))
 }
 
 /// Current twist, swing0, swing1 and pivot distance of a 6DOF joint. The
@@ -459,25 +455,21 @@ fn six_dof_state(world: &World, info: &SixDofCinfo) -> (f32, f32, f32, f32) {
     };
     let transform_a = body_a.transform;
     let transform_b = body_b.transform;
-    let twist_a = to_vec4(unit(transform_a.rotation.rotate(to_vector4(info.twist_axis_a))));
-    let twist_b = to_vec4(unit(transform_b.rotation.rotate(to_vector4(info.twist_axis_b))));
-    let frame_axes = six_dof_constraint_frame_axes(
-        twist_a,
-        to_vec4(transform_a.rotation.rotate(to_vector4(info.plane_axis_a))),
-    );
+    let twist_a = unit(transform_a.rotation.rotate_sdk(info.twist_axis_a));
+    let twist_b = unit(transform_b.rotation.rotate_sdk(info.twist_axis_b));
+    let frame_axes =
+        six_dof_constraint_frame_axes(twist_a, transform_a.rotation.rotate_sdk(info.plane_axis_a));
     let u = frame_axes[1];
     let v = frame_axes[2];
     let error = twist_a.cross3(twist_b);
     let plane_a = frame_axes[1];
-    let plane_b = to_vec4(perpendicular_reference(
-        to_vector4(twist_a),
-        transform_b.rotation.rotate(to_vector4(info.plane_axis_b)),
-    ));
+    let plane_b =
+        perpendicular_reference(twist_a, transform_b.rotation.rotate_sdk(info.plane_axis_b));
     let twist = twist_a
         .dot3(plane_a.cross3(plane_b))
         .atan2(plane_a.dot3(plane_b));
-    let pivot_a = transform_a.transform_point(to_vector4(info.pivot_a));
-    let pivot_b = transform_b.transform_point(to_vector4(info.pivot_b));
+    let pivot_a = transform_a.transform_point(info.pivot_a);
+    let pivot_b = transform_b.transform_point(info.pivot_b);
     (
         twist,
         error.dot3(u),
@@ -494,15 +486,11 @@ fn six_dof_axis_state(world: &World, info: &SixDofCinfo) -> [f32; 3] {
     };
     let transform_a = body_a.transform;
     let transform_b = body_b.transform;
-    let twist = to_vec4(unit(transform_a.rotation.rotate(to_vector4(info.twist_axis_a))));
-    let frame_axes = six_dof_constraint_frame_axes(
-        twist,
-        to_vec4(transform_a.rotation.rotate(to_vector4(info.plane_axis_a))),
-    );
-    let delta = to_vec4(
-        transform_a.transform_point(to_vector4(info.pivot_a))
-            - transform_b.transform_point(to_vector4(info.pivot_b)),
-    );
+    let twist = unit(transform_a.rotation.rotate_sdk(info.twist_axis_a));
+    let frame_axes =
+        six_dof_constraint_frame_axes(twist, transform_a.rotation.rotate_sdk(info.plane_axis_a));
+    let delta =
+        transform_a.transform_point(info.pivot_a) - transform_b.transform_point(info.pivot_b);
     [
         delta.dot3(frame_axes[0]),
         delta.dot3(frame_axes[1]),
@@ -516,16 +504,16 @@ fn ragdoll_plane_angle(world: &World, info: &RagdollCinfo) -> f32 {
     let (Some(body_a), Some(body_b)) = (world.body(info.body_a), world.body(info.body_b)) else {
         return 0.0;
     };
-    let twist_a = unit(body_a.transform.rotation.rotate(to_vector4(info.twist_axis_a)));
-    let plane_b = unit(body_b.transform.rotation.rotate(to_vector4(info.plane_axis_b)));
+    let twist_a = unit(body_a.transform.rotation.rotate_sdk(info.twist_axis_a));
+    let plane_b = unit(body_b.transform.rotation.rotate_sdk(info.plane_axis_b));
     core::f32::consts::FRAC_PI_2 - twist_a.dot3(plane_b).clamp(-1.0, 1.0).acos()
 }
 
-fn rotation(world: &World, body: BodyId) -> Quaternion {
+fn rotation(world: &World, body: BodyId) -> Quat {
     world
         .body(body)
         .map(|body| body.transform.rotation_quaternion())
-        .unwrap_or(Quaternion::IDENTITY)
+        .unwrap_or(Quat::IDENTITY)
 }
 
 /// Current cone angle and twist angle of a ragdoll joint, as seen from its
@@ -533,20 +521,20 @@ fn rotation(world: &World, body: BodyId) -> Quaternion {
 fn current_angles(world: &World, info: &RagdollCinfo) -> (f32, f32) {
     let rotation_a = rotation(world, info.body_a);
     let rotation_b = rotation(world, info.body_b);
-    let twist_a = rotation_a.rotate(to_vector4(info.twist_axis_a)).normalized3();
-    let twist_b = rotation_b.rotate(to_vector4(info.twist_axis_b)).normalized3();
+    let twist_a = rotation_a.rotate_sdk(info.twist_axis_a).normalized3();
+    let twist_b = rotation_b.rotate_sdk(info.twist_axis_b).normalized3();
     let cone = twist_a.dot3(twist_b).clamp(-1.0, 1.0).acos();
 
-    let plane_a = rotation_a.rotate(to_vector4(info.plane_axis_a)).normalized3();
-    let plane_b = rotation_b.rotate(to_vector4(info.plane_axis_b)).normalized3();
+    let plane_a = rotation_a.rotate_sdk(info.plane_axis_a).normalized3();
+    let plane_b = rotation_b.rotate_sdk(info.plane_axis_b).normalized3();
     let axis_sum = twist_a + twist_b;
     let axis = if axis_sum.length3() > 1e-16 {
         axis_sum.normalized3()
     } else {
         twist_a
     };
-    let c1 = axis.cross(plane_b);
-    let c2 = c1.cross(axis);
+    let c1 = axis.cross3(plane_b);
+    let c2 = c1.cross3(axis);
     let twist = c2.dot3(plane_a).atan2(c1.dot3(plane_a));
     let center = (info.twist_min + info.twist_max) * 0.5;
     let mut twist = twist;
@@ -566,8 +554,7 @@ pub fn lerp(current: f32, original: f32, weight: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::{Quaternion, Transform, Vec4Ext, Vector4};
-    use glam::Vec4;
+    use crate::base_math::{Quat, Transform, Vec4, Vec4Ext};
     use crate::phys_body::BodyCinfo;
     use crate::phys_extensions::ragdoll::{Ragdoll, RagdollData};
     use crate::phys_shape::{Shape, SphereShape};
@@ -601,7 +588,7 @@ mod tests {
             "b",
             Some(0),
             Some(b),
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(1.0, 0.0, 0.0)),
+            Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(1.0, 0.0, 0.0)),
         );
         let ragdoll = Ragdoll::create(&mut world, &data).unwrap();
         let ids: Vec<_> = ragdoll.constraints().iter().flatten().copied().collect();
@@ -630,9 +617,9 @@ mod tests {
         let mut action = EaseConstraintsAction::new(&world, &ids);
         assert_eq!(action.saved().len(), 1);
 
-        let rotated = Transform::from_quaternion(
-            Quaternion::from_axis_angle(Vector4::UNIT_Z, core::f32::consts::FRAC_PI_3),
-            Vector4::from_xyz(1.0, 0.0, 0.0),
+        let rotated = Transform::from_quat(
+            Quat::from_axis_angle_sdk(Vec4::Z, core::f32::consts::FRAC_PI_3),
+            Vec4::from_xyz(1.0, 0.0, 0.0),
         );
         world.set_body_transform(child, rotated);
         action.loosen(&mut world);
@@ -654,9 +641,9 @@ mod tests {
         let mut action = EaseConstraintsAction::new(&world, &ids);
         world.set_body_transform(
             child,
-            Transform::from_quaternion(
-                Quaternion::from_axis_angle(Vector4::UNIT_Z, core::f32::consts::FRAC_PI_3),
-                Vector4::from_xyz(1.0, 0.0, 0.0),
+            Transform::from_quat(
+                Quat::from_axis_angle_sdk(Vec4::Z, core::f32::consts::FRAC_PI_3),
+                Vec4::from_xyz(1.0, 0.0, 0.0),
             ),
         );
         action.loosen(&mut world);

@@ -1,18 +1,20 @@
 # 重构计划：数学层迁移至 glam
 
-> 状态：执行中
+> 注：§1–§5 为迁移前/迁移中基线盘点，最终状态以本文件头为准。
+
+> 状态：✅ 完成（2026-11-29）
 > - **Phase 0（基线与死代码清理）：✅ 完成（2026-11-25）** — 删除五常量、零引用方法及自测试；全量测试迁移前基线全绿（lib 638 + 集成 ~190）
-> - **Phase 1（确定性策略）：✅ 决策定案（2026-11-25）** — golden trace 外部基准被阻塞（`phase9-test-matrix.md` §5），采用**方案 B**（glam 类型为主体 + SDK 语义扩展 trait `Vec4Ext`/`QuatExt`/`Mat3Ext`）；确定性由 `tests/glam_parity.rs` 位级回归门 + `tests/determinism.rs` 同运行逐位比对保证
+> - **Phase 1（确定性策略）：✅ 决策定案（2026-11-25）** — golden trace 外部基准被阻塞（`phase9-test-matrix.md` §5），选定**方案 B**（glam 类型为主体 + SDK 语义扩展 trait）；落地时 `quat.rs` 改为委托 glam 原生四元数运算，`Vec4Ext`/`Mat3Ext` 仅保留标量顺序与缺失语义薄封装；确定性由重写后的 `tests/glam_parity.rs`（标量公式期望，不依赖旧类型）+ `tests/determinism.rs` 同运行逐位比对保证
 > - **Phase 2（过渡层）：✅ 完成（2026-11-25）** — `base_math` 改为 glam re-export + 扩展 trait；整删 `qtransform.rs`/`qstransform.rs`/`half.rs`/`simd.rs`；`Aabb` 字段换 `Vec3A`、`PreciseTransform` 换 `Mat3`/`Vec4`（double-float 逻辑逐行保留）；`world.rs` 大世界路径换 `DVec4`；新增 `tests/glam_parity.rs` 位级回归门（含 glam SIMD `min` NaN 语义差异的显式覆盖）
->   - 实施备注：Phase 2 原文写的"过渡期类型别名 `pub type Vector4 = Vec4`"**未落地**——实际采用"双轨并存"（旧自实现 struct 与 glam 类型并存于 `base_math`，供 phys_* 与 glam_parity 对照），后续按模块迁移后整删旧文件，等价且更利于逐模块回滚。
+>   - 实施备注：Phase 2 原文写的"过渡期类型别名 `pub type Vector4 = Vec4`"**未落地**；迁移中曾用旧自实现 struct 与 glam 类型双轨并存以便逐模块回滚，Phase 3 完成后旧文件（`vector.rs`/`quaternion.rs`/`matrix3.rs`）与 `simd_parity.rs` 已全部删除，不保留任何别名。
 > - **Phase 3 步骤 3：✅ 完成（2026-11-26）** — `phys_body` 全模块迁移 glam：`Motion`/`BodyCinfo`/`RigidBody` 字段与签名换 `Vec4`/`Quat`/`Mat3`；删除 §2.3 `inverse_inertia_diagonal_matrix`（调用点改 `Mat3::from_diagonal`），`world_inverse_inertia_from_mass_properties` 直接返回 glam `Mat3`（去除 `to_matrix3` 回转）；`integrate` 的 `from_axis_angle` 经核实与 SDK 标量公式位级一致（`0.5·angle` 与 `angle·0.5` IEEE 等价、`sin/cos` 乘轴同序）。边界偏差：①`Transform` 签名链保持 legacy（`Body::transform()`/`set_transform`、`world_inverse_inertia_from_mass_properties` 入参在边界逐位转换，沿用步骤 2 惯例①）；②外部窄边界：`phys_world/world.rs`（`set_body_inverse_inertia(_world)`/`set_body_linear_velocity` 等公共 API 保持 legacy 签名内部转换；`SolverBody`/`MassSummary`/`BodySnapshot` 构造点转换；新增 `body_inverse_inertia_world`/`motion_inverse_inertia_world` 辅助消除三处对角重建重复）、`convert.rs`（去 `to_vector4`/`to_quaternion` 包装）、`phys_extensions`（`vehicle.rs` 的 `velocity_at`/`effective_mass`/`apply_impulse_to_body` 与轮胎转向切 `Vec4Ext::cross3/dot3`+`QuatExt::rotate_sdk`/`rotate_inverse_sdk`；`character/proxy.rs`、`rigid_body.rs`、`ragdoll_penetration.rs` 读取点）；③`CharacterProxyCinfo`/`CharacterRigidBodyCinfo`/`WheelSetup::new` 等 phys_extensions 公共 API 仍 legacy（步骤 6）；④tests/benches 全部构造点机械替换完成。风险 #2 核查：无任何派生 `Default` 的结构体含 `orientation` 字段、无 `Quaternion::ZERO`/`default()` 依赖点，构造均显式 `Quat::IDENTITY`——审计通过，无需增补。`Vec4Ext` 增补 `all_equal3`（xyz-only 容差比较，legacy `Vector4::all_equal3` 移植），glam_parity 已补覆盖。验证：cargo test 全绿（lib 630 + 集成 + doctest 30）、clippy 零警告。
 > - **Phase 3 步骤 2：✅ 完成（2026-11-25）** — `phys_shape` 全模块迁移 glam：`Shape::support` 换 `Vec4`；`MassProperties` 字段换 `Vec4`/`Mat3`/`Quat`；`mass/` 子树（cache/compressed/distribution/eigen）随迁；删除 §2.3 手写矩阵辅助（`matrix_diagonal`/`outer`/`add`/`sub`/`scale`/`trace`）；形状构造签名换 `Vec4`（Sphere/Box/Capsule/Cylinder/Triangle/ConvexHull），删除 convex_hull 过渡期转换与 `to_glam_points`/`from_glam_vertices`；`convert.rs` 迁移（`as_vector`→`Vec4`、`as_quaternion`→`Quat`、`:211` 字面量改 `Quat::from_xyzw`）。`Vec4Ext`/`Mat3Ext`/`QuatExt` 增补 `mul_mat_sdk`/`element_sdk`/`set_element_sdk`/`to_matrix_sdk`，glam_parity 已补位级覆盖（quat_normalize/to_matrix_sdk/mul_mat_sdk+element）。边界偏差：①`Transform` 签名链（`calc_aabb`/`ShapeInstance`/`transform_aabb`/`mass_from_aabb` 的 Aabb 参数）保持 legacy → phys_extensions 零改动；②外部窄边界转换：`phys_collide/support.rs`、`query.rs`（raycast/refine_normal 读 glam 字段转 legacy）、`narrowphase.rs`、`shape_cast.rs`、`phys_body/motion.rs`、`phys_world/{world,signals}.rs`、`mesh.rs`/`height_field.rs` 内部 Triangle 构造（Mesh/HeightField 容器字段仍 legacy）；③`phys_collide`/`phys_world`/`phys_extensions`/`phys_body` 内测试构造点机械替换完成；`WheelSetup::new` 等 phys_extensions 公共 API 仍 legacy（步骤 4）。验证：cargo test 全绿（lib 630 + 集成 + doctest 30）、clippy 零警告。
 > - **Phase 3 步骤 5：✅ 完成（2026-11-26）** — `phys_solver` 与 `phys_world` 全模块迁移 glam：solver.rs/constraint.rs 字段与签名换 `Vec4`/`Mat3`（dot3/length3/cross3/normalize_or_zero3 全走 `Vec4Ext`）；删除 §2.3 `solver.rs::diagonal_inverse_inertia`（调用点改 `Mat3::from_diagonal`），`inverse_inertia_is_diagonal` 合并复用 `phys_body` 版本；`phys_world` 输出 POD 字段直换 glam（`MassSummary`/`MassSignal` 系列/`RayCastHit`/`ShapeCastHitInfo`/`ClosestPointHit`/`ClosestPointsHit`/`EditableContact`/`ContactKey`/`PreparedContactPoint`/`BodySnapshot` 等）；拆除 `phys_shape::to_*` 全部 phys_world 内调用点（`MassSummary::from_properties`、`set_body_inverse_inertia(_world)`、查询构造、SolverBody/写回路径直用 glam），`phys_world/constraint.rs` 与 `tasks.rs` 的 legacy `Transform` 边界经 `to_vector4`/`to_vec4` 逐位转换；world.rs 沉淀 `transform_point_glam`/`inverse_transform_point_glam`/`rotate_glam` 局部辅助（列乘与 dot3 标量顺序逐位不变）；`orientation_error_vector` 保持 legacy `Quaternion` SDK 运算顺序、返回 glam；`phys_shape` 增补 `to_quat`（legacy→glam，与 `to_quaternion` 对称，已补 glam_parity 位级往返用例）。边界偏差：①`Transform` 签名链保持 legacy（`set_body_transform`/`shift_origin`/`world_snapshot`/`leaf_key`/物理查询入口边界转换）；②`phys_collide` 公共查询 API 签名保持 legacy，`phys_world/query.rs` 入口 `to_vector4` 转换（步骤 6/4 期间拆除）；③`phys_extensions` 全部读取/写回点补临时 `to_vector4`/`to_vec4` 边界转换（`contact_editing`/`proxy`/`rigid_body`/`ray_casting`/`ragdoll{,_controller,_ease,_penetration}`/`vehicle`，步骤 6 拆除），phys_extensions 公共 API 仍 legacy；④`phys_world/query.rs` `swept_aabb` 与 phys_extensions/vehicle 轮胎 raycast 的 Transform/legacy 数学边界保留转换；⑤tests/benches（constraints_and_queries/wheel/motors/islands/sleeping/determinism/query_precision/mass_*/ragdoll_*/simulation_scenarios/large_world/hkx_scene_loading/convex_hull）与模块内测试构造点机械替换完成（Transform/Matrix3/Quaternion legacy 边界保留）。验证：cargo test 全绿（lib 631 + 集成全过 + doctest 30）、clippy --all-targets 零警告。
 > - **Phase 3 步骤 4：✅ 完成（2026-11-26）** — `phys_collide` 全模块迁移 glam（含用户扩展范围）：`ContactPoint.position`/`Manifold.normal`、`RayHit.position/normal`、`ShapeCastHit.position/normal/point_on_query`、`GjkResult` 全字段直换 `Vec4`；gjk.rs/epa.rs 热点（simplex/投影/barycentric/四面体 Cramer）与 query.rs（raycast 全 dispatch + BVH 遍历 + Möller–Trumbore）、shape_cast.rs（conservative advancement + mesh/heightfield/compound 扫描）内部全 glam SIMD 运算；删除 support.rs 过渡期转换与 mesh.rs/height_field.rs 容器字段过渡转换（顶点/缩放/`scale()`/`vertex()` 直换 `Vec4`）。`Vec4Ext` 增补 `length3`（`length_squared3().sqrt()`），glam_parity 已补位级覆盖。边界偏差：①公共查询 API 签名保持 legacy（`raycast`/`point_distance`/`leaf_key_at_local_point`/`shape_cast`/`ray_aabb` 在入口转 `Vec4`，新增 `ray_aabb_intervals` glam 内部版供 BVH/高度场遍历热路径使用；`Aabb::new/from_point/include_point` 等 legacy 边界不变）；②`Transform` 签名链保持 legacy，`Transform::transform_point`/`inverse_transform_point`/`Matrix3::mul_vec`/`rotate_inverse` 的 glam 逐位等价辅助沉淀于 `support.rs`（`transform_point`/`inverse_rotate`）与 `query.rs`（`rotate_vec`/`transform_point_glam`/`inverse_transform_point`，列展开与 dot3 标量顺序不变）；③下游窄边界：`convert.rs`（mesh/heightfield 构造直用 glam，删 `to_vector4` 包装）、`phys_world/query.rs`（`RayCastHit`/`ShapeCastHitInfo`/`ClosestPointHit`/`ClosestPointsHit` 输出 POD 保持 legacy、边界 `to_vector4`）、`phys_world/world.rs`（`EditableContact` 构造与 leaf-key 反算）、`phys_extensions/character/{proxy,rigid_body}.rs`（`Contact`/`ContactPointInfo` 输出 POD 保持 legacy）、`phys_solver` 零改动（步骤 5 全迁）；④tests/benches 与模块内测试构造点机械替换完成。验证：cargo test 全绿（lib 630 + 集成全过 + doctest 30）、clippy 零警告。
-> - **Phase 3-5：执行中** — 旧自实现类型（`vector.rs`/`quaternion.rs`/`matrix3.rs`/`transform.rs`/`Vector4d`）过渡期保留，待逐模块批量替换
+> - **Phase 3 步骤 6/7 + Phase 4/5：✅ 完成（2026-11-29）** — `phys_extensions`（vehicle/ragdoll/character 全子树）、tests/ 与 benches 全量迁至 glam；删除 `phys_shape::to_vec4/to_vector4/to_mat3/to_matrix3/to_quaternion/to_quat` 全部过渡包装及调用点；`base_math` 最终仅保留 glam re-export、三个扩展 trait、`Transform`/`Aabb`/`PreciseTransform`；`tests/glam_parity.rs` 重写为标量公式期望；验证：`cargo check --all-targets`、`cargo test --all-targets`（lib 604 + 集成全过）、`cargo clippy --all-targets -- -D warnings` 全绿。外部 C++ golden trace 逐位基准仍受 `phase9-test-matrix.md` §5 阻塞，当前由 `tests/determinism.rs` 的同运行 golden 覆盖。
 > - **Phase 3 步骤 1：✅ 完成（2026-11-25）** — `base_geometry`（`weld.rs`/`convex_hull.rs`）整体迁移 `Vec4`+`Vec4Ext`，删除两处局部 `point()` 包装；`Vec4Ext` 增补 `cross3`/`length_squared3`（glam `Vec4` 无 `cross`，且 hull 为 `dot3`/`cross` 热点），glam_parity 已补位级覆盖。偏差：①`base_serialize` 经盘点零依赖数学类型，直接标记完成；②`convert.rs` 延后至步骤 2-3（`as_vector`/`as_transform` 输出直接喂给未迁移的 phys_* 构造签名，单独迁移会破坏类型兼容）；③`phys_shape/convex_hull.rs` 因 `Shape` trait 与 `MassProperties` 仍为 legacy 类型，本步仅在 `build_convex_hull` 调用边界做逐位复制转换（`to_glam_points`/`from_glam_vertices`，步骤 2 全迁时删除），公开 API 保持 legacy；④`tests/convex_hull_from_points.rs` 焊接用例改 `Vec4`。验证：cargo test 全绿（lib 630 + 集成全绿）、clippy 零警告。
 > 依据：2026-11 全库盘点（base_math 实现细节 + 12 类型全库使用统计）
-> 目标：取消自实现数学类型，主体类型直换 `glam 0.34.3`（已在 `Cargo.toml` 声明但未使用），仅保留 glam 无对应物的最小残留。
+> 目标：取消自实现数学类型，主体类型直换 `glam 0.34.3`（已作为唯一外部依赖使用），仅保留 glam 无对应物的最小残留。
 
 ## 1. 现状盘点
 
@@ -139,20 +141,20 @@ Vector4/Vector4d ~94 个、Quaternion ~24 个、Matrix3 ~20 个、Transform ~11 
 | 3 | `phys_body` | ✅ 完成（2026-11-26，见文件头；对角惯性辅助删除、风险 #2 Default 语义审计通过、`Vec4Ext::all_equal3` 增补） |
 | 4 | `phys_collide`（gjk / epa / query / shape_cast / broadphase） | ✅ 完成（2026-11-26，见文件头；含 `Manifold`/`RayHit`/`ShapeCastHit` 输出类型与 mesh/height_field 容器字段的扩展范围） |
 | 5 | `phys_solver`、`phys_world` | ✅ 完成（2026-11-26，见文件头；`Vector4d→DVec4` 已在 Phase 2 就绪、`PreciseTransform` 仅剩 1 个消费点） |
-| 6 | `phys_extensions`（vehicle / ragdoll） | 下一步；纯机械替换为主，需拆除步骤 5 的临时边界转换 |
-| 7 | `tests/`、`benches/` | 构造函数风格，机械替换；过渡期别名兜底 |
+| 6 | `phys_extensions`（vehicle / ragdoll） | ✅ 完成（2026-11-29，见文件头；含 character 全子树，公共 API 与内部字段全换 glam，边界转换全拆） |
+| 7 | `tests/`、`benches/` | ✅ 完成（2026-11-29，见文件头；无别名兜底，`glam_parity` 改为标量公式期望） |
 
-### Phase 4 — 收尾清理（约 0.5 天）
+### Phase 4 — 收尾清理（约 0.5 天）✅ 完成（2026-11-29）
 
-- 删除 `base_math` 全部临时别名与残留文件；最终 `base_math` 仅含：glam re-export、`Vec4Ext` / `QuatExt` / `Mat3Ext`、`Aabb`、`PreciseTransform`。
-- 明确 `Vec4` w 位约定（若热点保留 `Vec4` 则文档化；改 `Vec3A` 处 w 逻辑自然消失）。
-- `cargo clippy` / `cargo doc` 检查；更新 `README.md` 与 `Cargo.toml` 注释（"零外部依赖"表述已过时）。
+- 删除 `base_math` 全部临时别名与残留文件；最终 `base_math` 仅含：glam re-export、`Vec4Ext` / `QuatExt` / `Mat3Ext`、`Transform`、`Aabb`、`PreciseTransform`。
+- `Vec4` w 位约定：建模为填充位（`Vec4Ext::from_xyz`/`cross3` 写 0，`normalize_or_zero3` 透传）；character 求解器显式用 `w` 存平面常数，已在模块文档中说明。
+- `cargo clippy --all-targets -- -D warnings` 零警告；`README.md` 与 `Cargo.toml` 注释已更新。
 
-### Phase 5 — 验证（约 1 天）
+### Phase 5 — 验证（约 1 天）✅ 完成（2026-11-29，外部 golden 除外）
 
-1. 全量测试 + bench 前后性能对比（glam SSE2/自动向量化应持平或更好；重点确认 `dot3`、mask、Aabb 热点）。
-2. golden trace 逐位比对。
-3. glam_parity 测试全绿后移除其依赖的旧实现代码路径。
+1. `cargo check --all-targets`、`cargo test --all-targets`（含 doctest）全绿；`cargo bench --no-run` 通过。
+2. `tests/determinism.rs` 的同运行 golden trace 全绿；外部 C++ golden trace 逐位比对仍受 `phase9-test-matrix.md` §5 阻塞。
+3. `tests/glam_parity.rs` 已去除对旧实现类型的依赖，保留标量公式位级回归门；旧实现代码路径已删除。
 
 ## 4. 风险清单
 

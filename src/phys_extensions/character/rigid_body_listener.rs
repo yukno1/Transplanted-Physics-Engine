@@ -5,7 +5,7 @@
 //! local, copyable contact summary and a pre-solve row view instead. VDB
 //! streams are replaced by the local [`super::monitor`] callback.
 
-use crate::base_math::Vector4;
+use crate::base_math::Vec4;
 use crate::phys_types::BodyId;
 use crate::phys_world::SolverDataView;
 
@@ -17,9 +17,9 @@ pub struct ContactPointInfo {
     /// Other body.
     pub body: BodyId,
     /// Contact position in world space.
-    pub position: Vector4,
+    pub position: Vec4,
     /// Normal from the other body towards the character.
-    pub normal: Vector4,
+    pub normal: Vec4,
     /// Signed separation (negative when penetrating).
     pub distance: f32,
 }
@@ -30,9 +30,9 @@ pub struct CharacterRigidBodyState {
     /// Character body id.
     pub body: BodyId,
     /// World position.
-    pub position: Vector4,
+    pub position: Vec4,
     /// Linear velocity.
-    pub velocity: Vector4,
+    pub velocity: Vec4,
     /// Whether the most recent support check found a walkable surface.
     pub supported: bool,
 }

@@ -3,13 +3,15 @@
 use std::f32::consts::FRAC_PI_4;
 use std::sync::Arc;
 
-use proton::body::BodyCinfo;
 use glam::Vec3;
-use proton::math::{Mat3, Mat3Ext, Quaternion, Transform, Vec4, Vec4Ext, Vector4};
+use proton::body::BodyCinfo;
+use proton::math::{Mat3, Mat3Ext, Quat, Transform, Vec4, Vec4Ext};
 use proton::np_types::MotionType;
 use proton::shape::mass::{MassConfig, MassError};
 use proton::shape::{BoxShape, CompoundShape, Shape, ShapeInstance, ShapeMassCache, SphereShape};
 use proton::world::{World, WorldCinfo};
+
+use proton::math::QuatExt;
 
 #[test]
 fn analytic_primitives_resolve_density_and_explicit_mass() {
@@ -19,9 +21,7 @@ fn analytic_primitives_resolve_density_and_explicit_mass() {
         .unwrap();
     assert!((properties.mass - 8.0 / 3.0 * std::f32::consts::PI).abs() < 1e-5);
     assert_eq!(properties.center_of_mass, Vec4::ZERO);
-    assert!(
-        (properties.inertia_tensor.element_sdk(0, 0) - 0.8 * properties.volume).abs() < 1e-5
-    );
+    assert!((properties.inertia_tensor.element_sdk(0, 0) - 0.8 * properties.volume).abs() < 1e-5);
 
     let box_shape = BoxShape::with_convex_radius(Vec4::from_xyz(1.0, 2.0, 3.0), 0.0);
     let mut explicit = box_shape
@@ -40,10 +40,7 @@ fn compound_aggregation_preserves_off_diagonal_terms() {
         Vec4::from_xyz(1.0, 2.0, 3.0),
         0.0,
     )) as Arc<dyn Shape>;
-    let rotation = Transform::from_quaternion(
-        Quaternion::from_axis_angle(Vector4::UNIT_Y, FRAC_PI_4),
-        Vector4::ZERO,
-    );
+    let rotation = Transform::from_quat(Quat::from_axis_angle_sdk(Vec4::Y, FRAC_PI_4), Vec4::ZERO);
     let compound = CompoundShape::new(vec![ShapeInstance::new(rotation, box_shape)]);
     let properties = compound
         .mass_properties(MassConfig::from_mass(48.0))

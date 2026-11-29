@@ -360,24 +360,15 @@ mod tests {
         assert_eq!(a.min, Vec3A::new(-1.0, 2.0, 0.0));
         assert_eq!(a.max, Vec3A::new(1.0, 5.0, 3.0));
 
-        let b = Aabb::new(
-            v3(0.0, 3.0, 0.0),
-            v3(2.0, 4.0, 2.0),
-        );
+        let b = Aabb::new(v3(0.0, 3.0, 0.0), v3(2.0, 4.0, 2.0));
         assert!(a.overlaps(&b));
         assert!(!a.disjoint(&b));
 
-        let c = Aabb::new(
-            v3(5.0, 0.0, 0.0),
-            v3(6.0, 1.0, 1.0),
-        );
+        let c = Aabb::new(v3(5.0, 0.0, 0.0), v3(6.0, 1.0, 1.0));
         assert!(!a.overlaps(&c));
         assert!(a.disjoint(&c));
 
-        let inner = Aabb::new(
-            v3(0.0, 3.0, 1.0),
-            v3(0.5, 4.0, 2.0),
-        );
+        let inner = Aabb::new(v3(0.0, 3.0, 1.0), v3(0.5, 4.0, 2.0));
         assert!(a.contains(&inner));
         assert!(!inner.contains(&a));
         assert!(inner.not_contains(&a));
@@ -385,10 +376,7 @@ mod tests {
 
     #[test]
     fn point_containment_boundaries_are_inclusive() {
-        let box_ = Aabb::new(
-            v3(0.0, 0.0, 0.0),
-            v3(1.0, 1.0, 1.0),
-        );
+        let box_ = Aabb::new(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0));
         assert!(box_.contains_point(v3(0.0, 0.0, 0.0)));
         assert!(box_.contains_point(v3(1.0, 1.0, 1.0)));
         assert!(box_.contains_point(v3(0.5, 0.5, 0.5)));
@@ -397,10 +385,7 @@ mod tests {
 
     #[test]
     fn center_extents_volume_and_expand() {
-        let mut a = Aabb::new(
-            v3(-1.0, -2.0, -3.0),
-            v3(1.0, 2.0, 3.0),
-        );
+        let mut a = Aabb::new(v3(-1.0, -2.0, -3.0), v3(1.0, 2.0, 3.0));
         assert_eq!(a.center(), Vec3A::ZERO);
         assert_eq!(a.half_extents(), Vec3A::new(1.0, 2.0, 3.0));
         assert_eq!(a.extents(), Vec3A::new(2.0, 4.0, 6.0));
@@ -416,10 +401,7 @@ mod tests {
 
     #[test]
     fn vertices() {
-        let a = Aabb::new(
-            v3(0.0, 0.0, 0.0),
-            v3(1.0, 1.0, 1.0),
-        );
+        let a = Aabb::new(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0));
         assert_eq!(a.vertex(0), Vec3A::new(0.0, 0.0, 0.0));
         assert_eq!(a.vertex(7), Vec3A::new(1.0, 1.0, 1.0));
         assert_eq!(a.vertex(3), Vec3A::new(1.0, 1.0, 0.0));
@@ -427,10 +409,7 @@ mod tests {
 
     #[test]
     fn signed_distance() {
-        let a = Aabb::new(
-            v3(0.0, 0.0, 0.0),
-            v3(1.0, 1.0, 1.0),
-        );
+        let a = Aabb::new(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0));
         // Outside along +x by 1: distance 1, gradient (1,0,0).
         let (gradient, distance) = a.signed_distance_to_point(v3(2.0, 0.5, 0.5));
         assert_eq!(distance, 1.0);

@@ -31,10 +31,11 @@
 
 use std::sync::Arc;
 
-use crate::base_math::{Matrix3, Vector4};
+use crate::base_math::{Mat3, Vec4};
 
 use super::surface::SurfaceInfo;
 
+use crate::base_math::Vec4Ext;
 /// Character state types (`hknpCharacterState::hknpCharacterStateType`
 /// subset; the `Climbing`/`Flying` variants exist for parity but no default
 /// implementation is registered).
@@ -64,9 +65,9 @@ pub struct CharacterInput {
     /// Whether the character is at a ladder (`m_atLadder`, application supplied).
     pub at_ladder: bool,
     /// Up vector in world space (opposite of gravity).
-    pub up: Vector4,
+    pub up: Vec4,
     /// Forward vector in world space (facing direction).
-    pub forward: Vector4,
+    pub forward: Vec4,
     /// The surface information from the character controller.
     pub surface_info: SurfaceInfo,
     /// Time step between calls.
@@ -74,11 +75,11 @@ pub struct CharacterInput {
     /// Reciprocal of `delta_time`.
     pub inv_delta_time: f32,
     /// Current position.
-    pub position: Vector4,
+    pub position: Vec4,
     /// Current velocity.
-    pub velocity: Vector4,
+    pub velocity: Vec4,
     /// Gravity applied to the character (e.g. in air).
-    pub character_gravity: Vector4,
+    pub character_gravity: Vec4,
     /// User data, not used by the engine.
     pub user_data: u64,
 }
@@ -90,14 +91,14 @@ impl Default for CharacterInput {
             input_ud: 0.0,
             want_jump: false,
             at_ladder: false,
-            up: Vector4::UNIT_Y,
-            forward: Vector4::from_xyz(0.0, 0.0, 1.0),
+            up: Vec4::Y,
+            forward: Vec4::from_xyz(0.0, 0.0, 1.0),
             surface_info: SurfaceInfo::unsupported(),
             delta_time: 1.0 / 60.0,
             inv_delta_time: 60.0,
-            position: Vector4::ZERO,
-            velocity: Vector4::ZERO,
-            character_gravity: Vector4::ZERO,
+            position: Vec4::ZERO,
+            velocity: Vec4::ZERO,
+            character_gravity: Vec4::ZERO,
             user_data: 0,
         }
     }
@@ -107,9 +108,9 @@ impl Default for CharacterInput {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CharacterOutput {
     /// The output velocity of the character.
-    pub velocity: Vector4,
+    pub velocity: Vec4,
     /// Modified input velocity (feeds the context velocity filtering).
-    pub input_velocity: Vector4,
+    pub input_velocity: Vec4,
 }
 
 /// Character state interface (`hknpCharacterState`).
@@ -154,7 +155,8 @@ pub trait CharacterState: Send + Sync {
 
 /// Shared movement math (`hknpCharacterMovementUtil`).
 pub mod movement_util {
-    use super::{Matrix3, Vector4};
+    use super::{Mat3, Vec4};
+    use crate::base_math::{Mat3Ext, Vec4Ext};
 
     /// The space the desired velocity is defined in
     /// (`hknpMovementUtilInput::DesiredVelocitySpace`).
@@ -169,17 +171,17 @@ pub mod movement_util {
     /// Input of [`calculate_movement`] (`hknpMovementUtilInput`).
     pub struct MovementUtilInput {
         /// Forward direction in world space.
-        pub forward: Vector4,
+        pub forward: Vec4,
         /// Up direction in world space.
-        pub up: Vector4,
+        pub up: Vec4,
         /// Normal of the surface the character stands on (world space).
-        pub surface_normal: Vector4,
+        pub surface_normal: Vec4,
         /// Current velocity (world space).
-        pub current_velocity: Vector4,
+        pub current_velocity: Vec4,
         /// Desired velocity in the frame selected by `desired_velocity_space`.
-        pub desired_velocity: Vector4,
+        pub desired_velocity: Vec4,
         /// Velocity of the supporting surface (world space).
-        pub surface_velocity: Vector4,
+        pub surface_velocity: Vec4,
         /// Feedback gain (acceleration control; scale by the time step).
         pub gain: f32,
         /// Maximum velocity change per call.
@@ -191,21 +193,21 @@ pub mod movement_util {
     /// Calculate a new output velocity (`hknpCharacterMovementUtil::
     /// calculateMovement`). Leaves `velocity_out` untouched on a degenerate
     /// frame configuration (forward parallel to up).
-    pub fn calculate_movement(input: &MovementUtilInput, velocity_out: &mut Vector4) {
+    pub fn calculate_movement(input: &MovementUtilInput, velocity_out: &mut Vec4) {
         // Construct a frame on the supporting surface.
-        let binorm0 = input.forward.cross(input.up);
+        let binorm0 = input.forward.cross3(input.up);
         if binorm0.length_squared3() < 1e-5 {
             // Bad configuration space.
             return;
         }
         let binorm0 = binorm0.normalized3();
-        let tangent = binorm0.cross(input.surface_normal).normalized3();
-        let binorm = tangent.cross(input.surface_normal).normalized3();
-        let surface_frame = Matrix3::from_cols(tangent, binorm, input.surface_normal);
+        let tangent = binorm0.cross3(input.surface_normal).normalized3();
+        let binorm = tangent.cross3(input.surface_normal).normalized3();
+        let surface_frame = Mat3::from_cols_sdk(tangent, binorm, input.surface_normal);
 
         // Relative velocity in the surface frame.
         let mut relative = input.current_velocity - input.surface_velocity;
-        relative = surface_frame.rotate_inverse(relative);
+        relative = surface_frame.rotate_inverse_sdk(relative);
 
         // Difference between desired and relative velocity, gain-limited and
         // clamped by the maximum velocity delta.
@@ -213,11 +215,11 @@ pub mod movement_util {
             DesiredVelocitySpace::SurfaceSpace => input.desired_velocity - relative,
             DesiredVelocitySpace::WorldSpace => {
                 // Note: intentionally reversed cross to avoid a negation.
-                let side_vec = input.up.cross(input.forward);
+                let side_vec = input.up.cross3(input.forward);
                 let fwd = input.desired_velocity.dot3(input.forward);
                 let side = input.desired_velocity.dot3(side_vec);
                 let len = input.desired_velocity.length3();
-                let desired_velocity_sf = Vector4::new(-fwd, side, 0.0, 0.0).normalized3() * len;
+                let desired_velocity_sf = Vec4::new(-fwd, side, 0.0, 0.0).normalized3() * len;
                 desired_velocity_sf - relative
             }
         };
@@ -236,7 +238,7 @@ pub mod movement_util {
         relative += diff;
 
         // Transform back to world space and add the surface velocity.
-        *velocity_out = surface_frame.rotate(relative) + input.surface_velocity;
+        *velocity_out = surface_frame.rotate_sdk(relative) + input.surface_velocity;
     }
 }
 
@@ -244,9 +246,9 @@ pub mod movement_util {
 pub mod states {
     use super::movement_util::{DesiredVelocitySpace, MovementUtilInput, calculate_movement};
     use super::{
-        CharacterContext, CharacterInput, CharacterOutput, CharacterState, CharacterStateType,
-        Vector4,
+        CharacterContext, CharacterInput, CharacterOutput, CharacterState, CharacterStateType, Vec4,
     };
+    use crate::base_math::Vec4Ext;
     use crate::phys_extensions::character::surface::SupportedState;
 
     /// Walking on the ground (`hknpCharacterStateOnGround`).
@@ -295,7 +297,7 @@ pub mod states {
             if input.surface_info.supported_state != SupportedState::Supported {
                 if self.kill_velocity_on_launch {
                     // Remove the velocity in the vertical component.
-                    let vertical = input.velocity.dot3(input.up);
+                    let vertical = input.velocity * input.up;
                     output.velocity -= input.up * vertical;
                 }
                 return Some(CharacterStateType::InAir);
@@ -320,7 +322,7 @@ pub mod states {
                 up: input.up,
                 surface_normal: input.surface_info.surface_normal,
                 current_velocity: input_velocity,
-                desired_velocity: Vector4::new(
+                desired_velocity: Vec4::new(
                     input.input_ud * self.walk_speed,
                     input.input_lr * self.walk_speed,
                     0.0,
@@ -353,8 +355,8 @@ pub mod states {
                     let vel_len = output.velocity.length3();
                     let normal_dot_up = input.surface_info.surface_normal.dot3(input.up);
                     let horiz_len = vel_len / normal_dot_up;
-                    let c = input.surface_info.surface_normal.cross(output.velocity);
-                    output.velocity = c.cross(input.up) * horiz_len;
+                    let c = input.surface_info.surface_normal.cross3(output.velocity);
+                    output.velocity = c.cross3(input.up) * horiz_len;
                 }
                 output.velocity += input.surface_info.surface_velocity;
             }
@@ -456,14 +458,14 @@ pub mod states {
                 up: input.up,
                 surface_normal: input.up,
                 current_velocity: input.velocity,
-                desired_velocity: Vector4::new(
+                desired_velocity: Vec4::new(
                     input.input_ud * self.air_speed,
                     input.input_lr * self.air_speed,
                     0.0,
                     0.0,
                 ),
                 max_velocity_delta: self.max_linear_acceleration * input.delta_time,
-                surface_velocity: Vector4::ZERO,
+                surface_velocity: Vec4::ZERO,
                 desired_velocity_space: DesiredVelocitySpace::SurfaceSpace,
             };
             calculate_movement(&mu_input, &mut output.velocity);
@@ -534,7 +536,7 @@ pub mod states {
                 up: normal,
                 surface_normal: normal,
                 current_velocity: input.velocity,
-                desired_velocity: Vector4::new(
+                desired_velocity: Vec4::new(
                     input.input_ud * self.climb_speed,
                     input.input_lr * self.climb_speed,
                     self.ladder_attraction,
@@ -633,7 +635,7 @@ pub struct CharacterContext {
     max_linear_acceleration: f32,
     max_linear_speed: f32,
     gain: f32,
-    previous_surface_velocity: Vector4,
+    previous_surface_velocity: Vec4,
     num_updates_in_current_state: usize,
     forced_next_state: Option<CharacterStateType>,
 }
@@ -653,7 +655,7 @@ impl CharacterContext {
             max_linear_acceleration: 625.0,
             max_linear_speed: 20.0,
             gain: 1.0,
-            previous_surface_velocity: Vector4::ZERO,
+            previous_surface_velocity: Vec4::ZERO,
             num_updates_in_current_state: 0,
             forced_next_state: None,
         }
@@ -671,7 +673,7 @@ impl CharacterContext {
     }
 
     /// The supporting surface velocity of the previous update.
-    pub fn previous_surface_velocity(&self) -> Vector4 {
+    pub fn previous_surface_velocity(&self) -> Vec4 {
         self.previous_surface_velocity
     }
 
@@ -789,13 +791,13 @@ impl CharacterContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::Vector4 as V4;
+    use crate::base_math::Vec4 as V4;
     use crate::phys_extensions::character::surface::SupportedState;
 
     fn supported_surface() -> SurfaceInfo {
         SurfaceInfo {
             supported_state: SupportedState::Supported,
-            surface_normal: V4::UNIT_Y,
+            surface_normal: V4::Y,
             surface_velocity: V4::ZERO,
             surface_angular_velocity: V4::ZERO,
         }
@@ -821,8 +823,8 @@ mod tests {
         let mut velocity = V4::ZERO;
         let mu_input = movement_util::MovementUtilInput {
             forward: V4::from_xyz(0.0, 0.0, 1.0),
-            up: V4::UNIT_Y,
-            surface_normal: V4::UNIT_Y,
+            up: V4::Y,
+            surface_normal: V4::Y,
             current_velocity: V4::ZERO,
             desired_velocity: V4::new(5.0, 0.0, 0.0, 0.0),
             surface_velocity: V4::ZERO,
@@ -846,9 +848,9 @@ mod tests {
     fn movement_util_handles_degenerate_frame() {
         let mut velocity = V4::ZERO;
         let mu_input = movement_util::MovementUtilInput {
-            forward: V4::UNIT_Y,
-            up: V4::UNIT_Y,
-            surface_normal: V4::UNIT_Y,
+            forward: V4::Y,
+            up: V4::Y,
+            surface_normal: V4::Y,
             current_velocity: V4::ZERO,
             desired_velocity: V4::new(5.0, 0.0, 0.0, 0.0),
             surface_velocity: V4::ZERO,
@@ -865,8 +867,8 @@ mod tests {
         let mut velocity = V4::ZERO;
         let mu_input = movement_util::MovementUtilInput {
             forward: V4::from_xyz(0.0, 0.0, 1.0),
-            up: V4::UNIT_Y,
-            surface_normal: V4::UNIT_Y,
+            up: V4::Y,
+            surface_normal: V4::Y,
             current_velocity: V4::ZERO,
             desired_velocity: V4::new(5.0, 0.0, 0.0, 0.0),
             surface_velocity: V4::ZERO,

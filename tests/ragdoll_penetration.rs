@@ -11,7 +11,7 @@ use proton::extensions::{
     RagdollController, RagdollControllerCinfo, RagdollData, RagdollState,
     detect_and_resolve_penetration, detect_penetration,
 };
-use proton::math::{Transform, Vector4, Vec4, Vec4Ext};
+use proton::math::{Transform, Vec4, Vec4Ext};
 use proton::np_types::{BodyId, CollisionFlags, MotionType};
 use proton::shape::{BoxShape, Shape, SphereShape};
 use proton::world::{World, WorldCinfo};
@@ -57,14 +57,11 @@ fn p1_detects_root_embedded_in_ground_and_pushes_it_out() {
         "child",
         Some(0),
         Some(child),
-        Transform::from_quaternion(
-            proton::math::Quaternion::IDENTITY,
-            Vector4::from_xyz(0.0, 0.8, 0.0),
-        ),
+        Transform::from_quat(proton::math::Quat::IDENTITY, Vec4::from_xyz(0.0, 0.8, 0.0)),
     );
     let ragdoll = Ragdoll::create(&mut world, &data).expect("ragdoll");
     let hierarchy = BodyHierarchy::from_ragdoll(&world, &ragdoll, None);
-    let input = PenetrationInput::default().with_resolution_vector(Vector4::UNIT_Y);
+    let input = PenetrationInput::default().with_resolution_vector(Vec4::Y);
     let mut output = DetectionOutput::default();
 
     assert!(detect_penetration(&world, &hierarchy, &input, &mut output));
@@ -109,7 +106,7 @@ fn p2_clean_scene_reports_resolved() {
     let root = dynamic_sphere(&mut world, Vec4::from_xyz(0.0, 2.0, 0.0));
     let ragdoll = single_bone_ragdoll(&mut world, root);
     let hierarchy = BodyHierarchy::from_ragdoll(&world, &ragdoll, None);
-    let input = PenetrationInput::default().with_resolution_vector(Vector4::UNIT_Y);
+    let input = PenetrationInput::default().with_resolution_vector(Vec4::Y);
     let mut output = DetectionOutput::default();
 
     assert!(!detect_penetration(&world, &hierarchy, &input, &mut output));
@@ -136,14 +133,11 @@ fn p3_hierarchy_ray_flags_parent_and_ancestor() {
         "child",
         Some(0),
         Some(child),
-        Transform::from_quaternion(
-            proton::math::Quaternion::IDENTITY,
-            Vector4::from_xyz(0.0, -2.0, 0.0),
-        ),
+        Transform::from_quat(proton::math::Quat::IDENTITY, Vec4::from_xyz(0.0, -2.0, 0.0)),
     );
     let ragdoll = Ragdoll::create(&mut world, &data).expect("ragdoll");
     let hierarchy = BodyHierarchy::from_ragdoll(&world, &ragdoll, None);
-    let input = PenetrationInput::default().with_resolution_vector(Vector4::UNIT_Y);
+    let input = PenetrationInput::default().with_resolution_vector(Vec4::Y);
     let mut output = DetectionOutput::default();
 
     assert!(detect_penetration(&world, &hierarchy, &input, &mut output));
@@ -176,7 +170,7 @@ fn p4_controller_resolves_penetration_before_state_step() {
         RagdollControllerCinfo::default().with_initial_state(RagdollState::Dynamic),
     );
     controller.set_penetration_input(Some(
-        PenetrationInput::default().with_resolution_vector(Vector4::UNIT_Y),
+        PenetrationInput::default().with_resolution_vector(Vec4::Y),
     ));
 
     controller

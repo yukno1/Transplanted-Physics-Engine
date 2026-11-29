@@ -194,10 +194,8 @@ impl Shape for HeightFieldShape {
                 let p10 = self.vertex(x + 1, z);
                 let p01 = self.vertex(x, z + 1);
                 let p11 = self.vertex(x + 1, z + 1);
-                let first =
-                    TriangleShape::with_convex_radius(p00, p10, p11, 0.0);
-                let second =
-                    TriangleShape::with_convex_radius(p00, p11, p01, 0.0);
+                let first = TriangleShape::with_convex_radius(p00, p10, p11, 0.0);
+                let second = TriangleShape::with_convex_radius(p00, p11, p01, 0.0);
                 properties.push(first.mass_properties(config)?);
                 properties.push(second.mass_properties(config)?);
             }

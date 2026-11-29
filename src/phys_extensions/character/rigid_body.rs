@@ -12,10 +12,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::base_math::{Aabb, Quaternion, Transform, Vector4};
+use crate::base_math::{Aabb, Quat, Transform, Vec4};
 use crate::phys_body::BodyCinfo;
 use crate::phys_collide::closest_points;
-use crate::phys_shape::{Shape, to_vec4, to_vector4};
+use crate::phys_shape::Shape;
 use crate::phys_types::{BodyId, MotionType};
 use crate::phys_world::{QueryFilter, World};
 
@@ -25,6 +25,7 @@ use super::rigid_body_listener::{
 };
 use super::surface::{SupportedState, SurfaceInfo};
 
+use crate::base_math::Vec4Ext;
 /// Shared listener slot used by the world contact bridge.
 pub(crate) type RigidBodyListenerCell =
     Arc<Mutex<Option<Arc<Mutex<Box<dyn CharacterRigidBodyListener>>>>>>;
@@ -39,9 +40,9 @@ pub struct CharacterRigidBodyCinfo {
     /// Character shape.
     pub shape: Arc<dyn Shape>,
     /// Initial world position.
-    pub position: Vector4,
+    pub position: Vec4,
     /// Initial orientation.
-    pub orientation: Quaternion,
+    pub orientation: Quat,
     /// Body mass (must be finite and positive).
     pub mass: f32,
     /// Maximum force used for velocity control.
@@ -51,7 +52,7 @@ pub struct CharacterRigidBodyCinfo {
     /// Support surface distance.
     pub support_distance: f32,
     /// Up direction.
-    pub up: Vector4,
+    pub up: Vec4,
     /// Query-side collision filter info.
     pub collision_filter_info: u32,
     /// Optional debug name.
@@ -63,20 +64,20 @@ impl CharacterRigidBodyCinfo {
     pub fn new(shape: Arc<dyn Shape>) -> Self {
         Self {
             shape,
-            position: Vector4::ZERO,
-            orientation: Quaternion::IDENTITY,
+            position: Vec4::ZERO,
+            orientation: Quat::IDENTITY,
             mass: 75.0,
             max_force: 1000.0,
             max_slope: core::f32::consts::PI / 3.0,
             support_distance: 0.1,
-            up: Vector4::UNIT_Y,
+            up: Vec4::Y,
             collision_filter_info: 0,
             name: "hknpCharacterRigidBody",
         }
     }
 
     /// Builder for the initial position.
-    pub fn with_position(mut self, position: Vector4) -> Self {
+    pub fn with_position(mut self, position: Vec4) -> Self {
         self.position = position;
         self
     }
@@ -94,7 +95,7 @@ impl CharacterRigidBodyCinfo {
     }
 
     /// Builder for the up direction.
-    pub fn with_up(mut self, up: Vector4) -> Self {
+    pub fn with_up(mut self, up: Vec4) -> Self {
         self.up = up;
         self
     }
@@ -103,13 +104,13 @@ impl CharacterRigidBodyCinfo {
 /// Rigid-body character controller.
 pub struct CharacterRigidBody {
     body: BodyId,
-    up: Vector4,
+    up: Vec4,
     max_force: f32,
     max_slope_cosine: f32,
     support_distance: f32,
     supported: bool,
-    cached_position: Vector4,
-    cached_velocity: Vector4,
+    cached_position: Vec4,
+    cached_velocity: Vec4,
     listener_slot: RigidBodyListenerCell,
     monitor_step_count: u64,
 }
@@ -131,7 +132,7 @@ impl CharacterRigidBody {
         let body_info = BodyCinfo::new(info.shape.clone())
             .with_motion_type(MotionType::Dynamic)
             .with_mass(info.mass)
-            .with_transform(Transform::from_quaternion(info.orientation, info.position))
+            .with_transform(Transform::from_quat(info.orientation, info.position))
             .with_collision_filter_info(info.collision_filter_info)
             .with_name(info.name);
         let body = world.create_body(&body_info);
@@ -143,7 +144,7 @@ impl CharacterRigidBody {
             support_distance: info.support_distance.max(0.0),
             supported: false,
             cached_position: info.position,
-            cached_velocity: Vector4::ZERO,
+            cached_velocity: Vec4::ZERO,
             listener_slot: Arc::new(Mutex::new(None)),
             monitor_step_count: 0,
         }
@@ -171,46 +172,37 @@ impl CharacterRigidBody {
     }
 
     /// World position (`getPosition`).
-    pub fn position(&self, world: &World) -> Vector4 {
-        world
-            .body_position(self.body)
-            .map(to_vector4)
-            .unwrap_or(Vector4::ZERO)
+    pub fn position(&self, world: &World) -> Vec4 {
+        world.body_position(self.body).unwrap_or(Vec4::ZERO)
     }
 
     /// Linear velocity (`getLinearVelocity`).
-    pub fn linear_velocity(&self, world: &World) -> Vector4 {
-        world
-            .body_linear_velocity(self.body)
-            .map(to_vector4)
-            .unwrap_or(Vector4::ZERO)
+    pub fn linear_velocity(&self, world: &World) -> Vec4 {
+        world.body_linear_velocity(self.body).unwrap_or(Vec4::ZERO)
     }
 
     /// Set linear velocity (`setLinearVelocity`).
-    pub fn set_linear_velocity(&self, world: &mut World, velocity: Vector4) -> bool {
+    pub fn set_linear_velocity(&self, world: &mut World, velocity: Vec4) -> bool {
         let _ = world.wake_body(self.body);
-        world.set_body_linear_velocity(self.body, to_vec4(velocity))
+        world.set_body_linear_velocity(self.body, velocity)
     }
 
     /// Set world position (`setPosition`).
-    pub fn set_position(&self, world: &mut World, position: Vector4) -> bool {
-        world.set_body_transform(
-            self.body,
-            Transform::from_quaternion(Quaternion::IDENTITY, position),
-        )
+    pub fn set_position(&self, world: &mut World, position: Vec4) -> bool {
+        world.set_body_transform(self.body, Transform::from_quat(Quat::IDENTITY, position))
     }
 
     /// Classify the current support surface (`checkSupport` subset).
     pub fn check_support(
         &mut self,
         world: &World,
-        direction: Vector4,
+        direction: Vec4,
         _delta_time: f32,
     ) -> SurfaceInfo {
         let direction = direction.normalized3();
         let contacts = self.collect_contacts(world);
-        let mut normal = Vector4::ZERO;
-        let mut velocity = Vector4::ZERO;
+        let mut normal = Vec4::ZERO;
+        let mut velocity = Vec4::ZERO;
         let mut count = 0usize;
         for point in &contacts {
             if point.normal.dot3(direction) > -0.08 {
@@ -222,7 +214,7 @@ impl CharacterRigidBody {
                 count += 1;
                 if let Some(body) = world.body(point.body) {
                     if let Some(motion) = world.motion(body.motion_id) {
-                        velocity += crate::phys_shape::to_vector4(motion.linear_velocity);
+                        velocity += motion.linear_velocity;
                     }
                 }
             }
@@ -235,7 +227,7 @@ impl CharacterRigidBody {
                 supported_state: SupportedState::Supported,
                 surface_normal: normal,
                 surface_velocity: velocity * (1.0 / count as f32),
-                surface_angular_velocity: Vector4::ZERO,
+                surface_angular_velocity: Vec4::ZERO,
             }
         };
         self.supported = state.supported_state == SupportedState::Supported;
@@ -283,7 +275,7 @@ impl CharacterRigidBody {
             }
         }
         let _ = world.wake_body(self.body);
-        let _ = world.set_body_linear_velocity(self.body, to_vec4(velocity));
+        let _ = world.set_body_linear_velocity(self.body, velocity);
         self.cached_position = self.position(world);
         self.cached_velocity = self.linear_velocity(world);
         self.fire_monitor(
@@ -314,8 +306,8 @@ impl CharacterRigidBody {
     fn fire_monitor(
         &self,
         phase: CharacterMonitorPhase,
-        position: Vector4,
-        linear_velocity: Vector4,
+        position: Vec4,
+        linear_velocity: Vec4,
         contact_count: usize,
     ) {
         let event = CharacterMonitorEvent {
@@ -367,8 +359,8 @@ impl CharacterRigidBody {
             }
             points.push(ContactPointInfo {
                 body: other,
-                position: to_vector4(result.point_b),
-                normal: to_vector4(result.normal),
+                position: result.point_b,
+                normal: result.normal,
                 distance: if result.intersects {
                     -result.distance.abs()
                 } else {

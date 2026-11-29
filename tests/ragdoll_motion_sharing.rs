@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use proton::body::BodyCinfo;
-use proton::math::{Vector4, Vec4, Vec4Ext};
+use proton::math::{Vec4, Vec4Ext};
 use proton::np_types::{BodyId, MotionType};
 use proton::shape::{Shape, SphereShape};
 use proton::world::{World, WorldCinfo};
@@ -91,9 +91,9 @@ fn m4_shared_transform_updates_every_member() {
     let child = world
         .create_attached_body(target, &attached_cinfo())
         .unwrap();
-    let transform = proton::math::Transform::from_quaternion(
-        proton::math::Quaternion::IDENTITY,
-        Vector4::from_xyz(3.0, 0.0, 0.0),
+    let transform = proton::math::Transform::from_quat(
+        proton::math::Quat::IDENTITY,
+        Vec4::from_xyz(3.0, 0.0, 0.0),
     );
     assert!(world.set_body_transform(child, transform));
     assert_eq!(
@@ -121,9 +121,9 @@ fn m5_shared_motion_scenario_is_bit_deterministic() {
         world.set_body_linear_velocity(target, Vec4::from_xyz(1.0, 0.0, 0.0));
         world.set_body_transform(
             first,
-            proton::math::Transform::from_quaternion(
-                proton::math::Quaternion::IDENTITY,
-                Vector4::from_xyz(0.0, 1.0, 0.0),
+            proton::math::Transform::from_quat(
+                proton::math::Quat::IDENTITY,
+                Vec4::from_xyz(0.0, 1.0, 0.0),
             ),
         );
         for _ in 0..60 {

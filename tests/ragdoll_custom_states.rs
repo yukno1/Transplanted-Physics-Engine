@@ -8,7 +8,7 @@ use proton::extensions::{
     RagdollControllerCinfo, RagdollData, RagdollError, RagdollState, RagdollStateBehavior,
     RagdollStateContext,
 };
-use proton::math::{Quaternion, Transform, Vector4, Vec4, Vec4Ext};
+use proton::math::{Quat, Transform, Vec4, Vec4Ext};
 use proton::np_types::{BodyId, MotionType};
 use proton::shape::{Shape, SphereShape};
 use proton::world::{World, WorldCinfo};
@@ -87,7 +87,7 @@ fn chain(world: &mut World) -> (Ragdoll, [BodyId; 2]) {
         "b",
         Some(0),
         Some(ids[1]),
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(1.0, 0.0, 0.0)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(1.0, 0.0, 0.0)),
     );
     (Ragdoll::create(world, &data).expect("ragdoll"), ids)
 }

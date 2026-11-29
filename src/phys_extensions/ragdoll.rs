@@ -13,11 +13,11 @@
 //! [`Ragdoll::drive_to_pose`] or [`Ragdoll::apply_hard_keyframe`] explicitly,
 //! before/after `World::step`, as the vehicle extension does.
 
-use crate::base_math::{Quaternion, Transform, Vector4};
-use crate::phys_shape::{to_vec4, to_vector4};
+use crate::base_math::{Quat, Transform, Vec4};
 use crate::phys_types::{BodyId, ConstraintId};
 use crate::phys_world::{RagdollCinfo, World};
 
+use crate::base_math::{QuatExt, Vec4Ext, quat_normalize};
 /// Cone/twist limits applied to a bone's joint to its parent.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RagdollLimits {
@@ -65,9 +65,9 @@ pub struct RagdollBone {
     /// Reference transform from the parent (or model) space to this bone.
     pub reference: Transform,
     /// Twist axis in bone-local space (default `+Y`, the Havok ragdoll axis).
-    pub twist_axis: Vector4,
+    pub twist_axis: Vec4,
     /// Perpendicular reference axis in bone-local space (default `+X`).
-    pub plane_axis: Vector4,
+    pub plane_axis: Vec4,
     /// Joint limits used when connecting this bone to its parent.
     pub limits: RagdollLimits,
 }
@@ -99,8 +99,8 @@ impl RagdollData {
             parent,
             body,
             reference,
-            twist_axis: Vector4::UNIT_Y,
-            plane_axis: Vector4::UNIT_X,
+            twist_axis: Vec4::Y,
+            plane_axis: Vec4::X,
             limits: RagdollLimits::default(),
         });
         index
@@ -209,21 +209,21 @@ impl Ragdoll {
 
             let child_rotation = child_world.rotation_quaternion();
             let parent_rotation = parent_world.rotation_quaternion();
-            let relative = parent_rotation.inverse_mul(child_rotation);
+            let relative = parent_rotation.inverse_mul_sdk(child_rotation);
             let twist_a = bone.twist_axis.normalized3();
             let plane_a = bone.plane_axis.normalized3();
-            let twist_b = relative.rotate(twist_a).normalized3();
-            let plane_b = relative.rotate(plane_a).normalized3();
+            let twist_b = relative.rotate_sdk(twist_a).normalized3();
+            let plane_b = relative.rotate_sdk(plane_a).normalized3();
 
             let info = RagdollCinfo::new(
                 child_body,
                 parent_body,
-                to_vec4(pivot_a),
-                to_vec4(pivot_b),
-                to_vec4(twist_a),
-                to_vec4(twist_b),
-                to_vec4(plane_a),
-                to_vec4(plane_b),
+                pivot_a,
+                pivot_b,
+                twist_a,
+                twist_b,
+                plane_a,
+                plane_b,
             )
             .with_limits(
                 bone.limits.cone_angle,
@@ -343,7 +343,7 @@ impl Ragdoll {
             let mut linear = (desired[index].translation - current.translation) * inv_dt;
             linear.w = 0.0;
             if let Some(current_velocity) = world.body_linear_velocity(body) {
-                linear.set_interpolate(to_vector4(current_velocity), linear, weight);
+                linear.set_interpolate(current_velocity, linear, weight);
             }
             let mut angular = required_angular_velocity(
                 current.rotation_quaternion(),
@@ -352,11 +352,11 @@ impl Ragdoll {
             );
             angular.w = 0.0;
             if let Some(current_velocity) = world.body_angular_velocity(body) {
-                angular.set_interpolate(to_vector4(current_velocity), angular, weight);
+                angular.set_interpolate(current_velocity, angular, weight);
             }
 
-            world.set_body_linear_velocity(body, to_vec4(linear));
-            world.set_body_angular_velocity(body, to_vec4(angular));
+            world.set_body_linear_velocity(body, linear);
+            world.set_body_angular_velocity(body, angular);
         }
         Ok(())
     }
@@ -421,8 +421,8 @@ impl Ragdoll {
         );
         angular.w = 0.0;
         world.set_body_transform(body, pose_world);
-        world.set_body_linear_velocity(body, to_vec4(linear));
-        world.set_body_angular_velocity(body, to_vec4(angular));
+        world.set_body_linear_velocity(body, linear);
+        world.set_body_angular_velocity(body, angular);
         Ok(())
     }
 }
@@ -435,27 +435,27 @@ fn inverse_delta_time(delta_time: f32) -> Result<f32, RagdollError> {
 }
 
 /// `hknpKeyFrameUtil::calcRequiredVelocity` angular branch.
-fn required_angular_velocity(current: Quaternion, target: Quaternion, inv_dt: f32) -> Vector4 {
-    let difference = target.mul_inverse(current);
+fn required_angular_velocity(current: Quat, target: Quat, inv_dt: f32) -> Vec4 {
+    let difference = target.mul_inverse_sdk(current);
     if difference.w.abs() < 0.939_692_6 {
-        let normalized = difference.normalized();
-        let imaginary = normalized.imag();
+        let normalized = quat_normalize(difference);
+        let imaginary = normalized.imag_sdk();
         if imaginary.length3() > 1e-8 {
-            return imaginary.normalized3() * (normalized.angle() * inv_dt);
+            return imaginary.normalized3() * (normalized.angle_sdk() * inv_dt);
         }
     }
     let sign = if difference.w < 0.0 { -1.0 } else { 1.0 };
-    difference.imag() * (2.0 * inv_dt * sign)
+    difference.imag_sdk() * (2.0 * inv_dt * sign)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::Quaternion;
+    use crate::base_math::Quat;
     use core::f32::consts::FRAC_PI_2;
 
     fn translate(x: f32, y: f32) -> Transform {
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(x, y, 0.0))
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(x, y, 0.0))
     }
 
     #[test]
@@ -475,14 +475,14 @@ mod tests {
         let world = ragdoll
             .calc_desired_pose_world_space(&local, Transform::IDENTITY)
             .expect("poses");
-        assert_eq!(world[0].translation, Vector4::from_xyz(2.0, 3.0, 0.0));
-        assert_eq!(world[1].translation, Vector4::from_xyz(3.0, 3.0, 0.0));
-        assert_eq!(world[2].translation, Vector4::from_xyz(3.0, 5.0, 0.0));
+        assert_eq!(world[0].translation, Vec4::from_xyz(2.0, 3.0, 0.0));
+        assert_eq!(world[1].translation, Vec4::from_xyz(3.0, 3.0, 0.0));
+        assert_eq!(world[2].translation, Vec4::from_xyz(3.0, 5.0, 0.0));
 
         let moved = ragdoll
             .calc_desired_pose_world_space(&local, translate(10.0, 0.0))
             .expect("poses");
-        assert_eq!(moved[2].translation, Vector4::from_xyz(13.0, 5.0, 0.0));
+        assert_eq!(moved[2].translation, Vec4::from_xyz(13.0, 5.0, 0.0));
     }
 
     #[test]
@@ -516,12 +516,12 @@ mod tests {
 
     #[test]
     fn hard_keyframe_uses_required_velocity() {
-        let rotation = Transform::from_quaternion(
-            Quaternion::from_axis_angle(Vector4::UNIT_Z, FRAC_PI_2),
-            Vector4::from_xyz(1.0, 0.0, 0.0),
+        let rotation = Transform::from_quat(
+            Quat::from_axis_angle_sdk(Vec4::Z, FRAC_PI_2),
+            Vec4::from_xyz(1.0, 0.0, 0.0),
         );
         let velocity =
-            required_angular_velocity(Quaternion::IDENTITY, rotation.rotation_quaternion(), 60.0);
+            required_angular_velocity(Quat::IDENTITY, rotation.rotation_quaternion(), 60.0);
         assert!(velocity.x.abs() < 1e-5 && velocity.y.abs() < 1e-5);
         assert!((velocity.z - FRAC_PI_2 * 60.0).abs() < 0.5, "{velocity:?}");
     }

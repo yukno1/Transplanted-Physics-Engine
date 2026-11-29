@@ -22,12 +22,13 @@ use super::proxy::CharacterProxy;
 use super::rigid_body::CharacterRigidBody;
 use super::surface::SurfaceInfo;
 
-fn safe_normal(velocity: crate::base_math::Vector4) -> crate::base_math::Vector4 {
+use crate::base_math::Vec4Ext;
+fn safe_normal(velocity: crate::base_math::Vec4) -> crate::base_math::Vec4 {
     let length = velocity.length3();
     if length > 1e-10 {
         velocity * (1.0 / length)
     } else {
-        crate::base_math::Vector4::ZERO
+        crate::base_math::Vec4::ZERO
     }
 }
 
@@ -208,12 +209,7 @@ impl CharacterProxyManager {
         let state = Arc::clone(&self.state);
         let connection = world.subscribe_post_solve(move |_event| {
             let mut state = state.lock().expect("character manager lock poisoned");
-            let snapshots: Vec<(
-                u64,
-                Aabb,
-                crate::base_math::Vector4,
-                crate::base_math::Vector4,
-            )> = state
+            let snapshots: Vec<(u64, Aabb, crate::base_math::Vec4, crate::base_math::Vec4)> = state
                 .proxies
                 .iter()
                 .map(|(id, proxy)| {
@@ -354,7 +350,7 @@ impl CharacterProxyManager {
         threads: usize,
     ) {
         let mut state = self.state.lock().expect("character manager lock poisoned");
-        let snapshots: Vec<(u64, Aabb, crate::base_math::Vector4)> = state
+        let snapshots: Vec<(u64, Aabb, crate::base_math::Vec4)> = state
             .proxies
             .iter()
             .map(|(id, proxy)| {

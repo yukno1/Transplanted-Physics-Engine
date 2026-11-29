@@ -11,7 +11,9 @@ use glam::{Mat3, Quat, Vec4};
 use crate::base_math::Aabb;
 use crate::phys_types::{CollisionDispatchType, ShapeFlags, ShapeType};
 
-use crate::phys_shape::{MassConfig, MassError, MassProperties, Shape, aabb_bounding_radius, unit_direction};
+use crate::phys_shape::{
+    MassConfig, MassError, MassProperties, Shape, aabb_bounding_radius, unit_direction,
+};
 
 /// Sphere (`hknpSphereShape`).
 #[derive(Clone, Copy, Debug, PartialEq)]

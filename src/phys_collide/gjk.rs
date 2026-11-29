@@ -13,7 +13,7 @@
 use glam::Vec4;
 
 use crate::base_math::{Transform, Vec4Ext};
-use crate::phys_shape::{Shape, to_vec4};
+use crate::phys_shape::Shape;
 
 use crate::phys_collide::support::{SupportVertex, support_vertex};
 
@@ -66,8 +66,7 @@ pub fn closest_points(
         return None;
     }
 
-    let mut initial_direction =
-        to_vec4(transform_a.translation) - to_vec4(transform_b.translation);
+    let mut initial_direction = transform_a.translation - transform_b.translation;
     if initial_direction.length3() <= ZERO_EPSILON {
         initial_direction = Vec4::X;
     }
@@ -169,7 +168,7 @@ fn intersection_result(
     transform_a: &Transform,
     transform_b: &Transform,
 ) -> GjkResult {
-    let center_direction = to_vec4(transform_a.translation) - to_vec4(transform_b.translation);
+    let center_direction = transform_a.translation - transform_b.translation;
     let normal = if center_direction.length3() > ZERO_EPSILON {
         center_direction.normalize_or_zero3()
     } else {
@@ -414,7 +413,7 @@ fn tetrahedron_weights(a: Vec4, b: Vec4, c: Vec4, d: Vec4) -> Option<[f32; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::{Quaternion, Vector4};
+    use crate::base_math::{Quat, QuatExt, Vec4};
     use crate::phys_shape::{BoxShape, Shape, SphereShape};
     use std::sync::Arc;
 
@@ -427,7 +426,7 @@ mod tests {
     }
 
     fn translation(x: f32, y: f32, z: f32) -> Transform {
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(x, y, z))
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(x, y, z))
     }
 
     #[test]
@@ -500,8 +499,8 @@ mod tests {
     #[test]
     fn rotated_box_distance() {
         let shape = box_shape(1.0);
-        let rotation = Quaternion::from_axis_angle(Vector4::UNIT_Z, core::f32::consts::FRAC_PI_4);
-        let rotated = Transform::from_quaternion(rotation, Vector4::from_xyz(0.0, 4.0, 0.0));
+        let rotation = Quat::from_axis_angle_sdk(Vec4::Z, core::f32::consts::FRAC_PI_4);
+        let rotated = Transform::from_quat(rotation, Vec4::from_xyz(0.0, 4.0, 0.0));
         let result = closest_points(
             shape.as_ref(),
             &Transform::IDENTITY,
@@ -534,13 +533,17 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod tests_support {
     use crate::base_math::Vec4Ext;
-    use glam::Vec4;
     use crate::phys_shape::{MeshShape, Shape};
+    use glam::Vec4;
     use std::sync::Arc;
 
     pub(crate) fn mesh_shape() -> Arc<dyn Shape> {
         Arc::new(MeshShape::new(
-            vec![Vec4::ZERO, Vec4::from_xyz(1.0, 0.0, 0.0), Vec4::from_xyz(0.0, 1.0, 0.0)],
+            vec![
+                Vec4::ZERO,
+                Vec4::from_xyz(1.0, 0.0, 0.0),
+                Vec4::from_xyz(0.0, 1.0, 0.0),
+            ],
             vec![[0, 1, 2]],
         )) as Arc<dyn Shape>
     }

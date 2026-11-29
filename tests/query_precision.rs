@@ -4,7 +4,7 @@ use proton::body::BodyCinfo;
 use proton::collide::query::leaf_key;
 use proton::collide::raycast;
 use proton::extensions::{WorldTriggerEvent, hash_world};
-use proton::math::{Transform, Vector4, Vec4, Vec4Ext};
+use proton::math::{Transform, Vec4, Vec4Ext};
 use proton::np_types::{MotionType, ShapeKey};
 use proton::shape::{
     CapsuleShape, CompoundShape, ConvexHullShape, CylinderShape, HeightFieldShape, MeshShape,
@@ -47,8 +47,8 @@ fn analytic_normals_are_exposed_through_the_facade() {
     let hit = raycast(
         capsule.as_ref(),
         &Transform::IDENTITY,
-        Vector4::from_xyz(5.0, 1.0, 0.0),
-        -Vector4::UNIT_X,
+        Vec4::from_xyz(5.0, 1.0, 0.0),
+        -Vec4::X,
         10.0,
     )
     .unwrap();
@@ -64,8 +64,8 @@ fn analytic_normals_are_exposed_through_the_facade() {
     let hit = raycast(
         cylinder.as_ref(),
         &Transform::IDENTITY,
-        Vector4::from_xyz(5.0, 0.0, 0.0),
-        -Vector4::UNIT_X,
+        Vec4::from_xyz(5.0, 0.0, 0.0),
+        -Vec4::X,
         10.0,
     )
     .unwrap();
@@ -75,8 +75,8 @@ fn analytic_normals_are_exposed_through_the_facade() {
     let hit = raycast(
         hull.as_ref(),
         &Transform::IDENTITY,
-        Vector4::from_xyz(5.0, 0.0, 0.0),
-        -Vector4::UNIT_X,
+        Vec4::from_xyz(5.0, 0.0, 0.0),
+        -Vec4::X,
         10.0,
     )
     .unwrap();
@@ -134,10 +134,7 @@ fn world_trigger_emits_compound_child_leaf_key() {
             Arc::new(SphereShape::new(Vec4::ZERO, 1.0)),
         ),
         ShapeInstance::new(
-            Transform::from_quaternion(
-                proton::math::Quaternion::IDENTITY,
-                Vector4::from_xyz(5.0, 0.0, 0.0),
-            ),
+            Transform::from_quat(proton::math::Quat::IDENTITY, Vec4::from_xyz(5.0, 0.0, 0.0)),
             Arc::new(SphereShape::new(Vec4::ZERO, 1.0)),
         ),
     ]));

@@ -10,7 +10,7 @@
 //! for this trait (see `rigid_body_listener`). VDB-style diagnostics are
 //! available as the local [`super::monitor`] callback on this trait.
 
-use crate::base_math::Vector4;
+use crate::base_math::Vec4;
 use crate::phys_types::BodyId;
 
 use super::monitor::CharacterMonitorEvent;
@@ -26,9 +26,9 @@ pub struct CharacterProxyState {
     /// Manager-assigned proxy id (zero for standalone proxies).
     pub id: u64,
     /// Final world position for the step.
-    pub position: Vector4,
+    pub position: Vec4,
     /// Final linear velocity for the step.
-    pub velocity: Vector4,
+    pub velocity: Vec4,
     /// Number of contacts in the manifold at callback time.
     pub contact_count: usize,
 }
@@ -40,9 +40,9 @@ pub struct CharacterObjectInteractionEvent {
     /// Body being pushed by the character.
     pub body: BodyId,
     /// Contact point on the body.
-    pub position: Vector4,
+    pub position: Vec4,
     /// Contact normal from the body towards the character.
-    pub normal: Vector4,
+    pub normal: Vec4,
     /// Expected scalar impulse magnitude (`m_objectImpulse`).
     pub object_impulse: f32,
     /// Step duration.
@@ -61,9 +61,9 @@ pub struct CharacterObjectInteractionEvent {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterObjectInteractionResult {
     /// Vector impulse applied to the object.
-    pub object_impulse: Vector4,
+    pub object_impulse: Vec4,
     /// Point at which the impulse is applied.
-    pub impulse_position: Vector4,
+    pub impulse_position: Vec4,
 }
 
 /// Summary of a character↔character interaction
@@ -73,9 +73,9 @@ pub struct CharacterInteractionInfo {
     /// Id of the other proxy.
     pub other_id: u64,
     /// Contact position between the two proxies.
-    pub position: Vector4,
+    pub position: Vec4,
     /// Normal from the other proxy towards this one.
-    pub normal: Vector4,
+    pub normal: Vec4,
 }
 
 /// Local subset of `hknpCharacterProxyListener`.

@@ -2,9 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::base_math::Vector4 as V4;
+use crate::base_math::Vec4 as V4;
 use crate::base_math::Vec4Ext;
-use glam::Vec4 as G4;
 use crate::phys_body::BodyCinfo;
 use crate::phys_extensions::{
     CharacterProxy, CharacterProxyCinfo, CharacterProxyListener, CharacterProxyManager,
@@ -12,6 +11,7 @@ use crate::phys_extensions::{
 };
 use crate::phys_shape::{CapsuleShape, Shape};
 use crate::phys_world::{World, WorldCinfo};
+use glam::Vec4 as G4;
 use std::sync::Arc as StdArc;
 
 const DT: f32 = 1.0 / 60.0;

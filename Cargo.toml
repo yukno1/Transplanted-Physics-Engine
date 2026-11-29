@@ -31,4 +31,4 @@ glam = "0.34.3"
 #
 # 设计准则：不要求 1:1 复刻 C++ 结构，优先使用 Rust 语言特性（enum/Option/
 # Result/trait/迭代器/RAII）；确定性约束只保留在数值热点与既有 golden trace。
-# 当前零外部依赖；按阶段引入依赖时在此处声明。
+# 当前唯一外部依赖：glam（数学层主体类型，见 docs/refactor-glam-plan.md）。

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use proton::body::BodyCinfo;
 use proton::collide::{GroupCollisionFilter, PairCollisionFilter};
-use proton::math::{Matrix3, Transform, Vector4, Vec4, Vec4Ext};
+use proton::math::{Mat3, Transform, Vec4, Vec4Ext};
 use proton::np_types::MotionType;
 use proton::shape::{BoxShape, Shape, SphereShape};
 use proton::world::{QueryFilter, World, WorldCinfo};
@@ -218,7 +218,7 @@ fn query_respects_world_filter_info() {
 
     // The shape cast follows the same decision path.
     let sphere = sphere_shape(0.2);
-    let transform = Transform::new(Matrix3::IDENTITY, Vector4::from_xyz(0.0, 2.0, 0.0));
+    let transform = Transform::new(Mat3::IDENTITY, Vec4::from_xyz(0.0, 2.0, 0.0));
     let hit = world.cast_shape(
         sphere.as_ref(),
         &transform,

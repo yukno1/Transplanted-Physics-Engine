@@ -4,7 +4,7 @@ use crate::base_math::{
     Mat3, Mat3Ext, Quat, QuatExt, Transform, Vec4, Vec4Ext,
     quat::{quat_mul, quat_normalize},
 };
-use crate::phys_shape::{MassProperties, to_mat3, to_vec4};
+use crate::phys_shape::MassProperties;
 use crate::phys_types::MotionType;
 use glam::Vec3;
 
@@ -34,7 +34,7 @@ pub fn world_inverse_inertia_from_mass_properties(
         return Mat3::ZERO;
     }
     let (inverse_local, _) = properties.inertia_tensor.inverse_sdk();
-    let rotation = to_mat3(&transform.rotation);
+    let rotation = transform.rotation;
     rotation
         .mul_mat_sdk(inverse_local)
         .mul_mat_sdk(rotation.transpose())
@@ -114,8 +114,8 @@ impl Motion {
 
     /// Update position/orientation from a transform.
     pub fn set_transform(&mut self, transform: Transform) {
-        self.position = to_vec4(transform.translation);
-        self.orientation = Quat::from_matrix_sdk(to_mat3(&transform.rotation));
+        self.position = transform.translation;
+        self.orientation = Quat::from_matrix_sdk(transform.rotation);
     }
 
     /// Inverse mass (`0` for infinite mass).

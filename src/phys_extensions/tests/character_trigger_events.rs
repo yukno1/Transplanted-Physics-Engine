@@ -2,15 +2,15 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::base_math::Vec4 as V4;
 use crate::base_math::Vec4Ext;
-use crate::base_math::Vector4 as V4;
-use glam::Vec4 as G4;
 use crate::phys_body::BodyCinfo;
 use crate::phys_collide::query::leaf_key;
 use crate::phys_extensions::{TriggerTracker, WorldTriggerEvent, WorldTriggerStatus};
 use crate::phys_shape::{BoxShape, Shape};
 use crate::phys_types::MotionType;
 use crate::phys_world::{QueryFilter, World, WorldCinfo};
+use glam::Vec4 as G4;
 
 use std::sync::Arc as StdArc;
 

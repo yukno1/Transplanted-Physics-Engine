@@ -8,9 +8,8 @@
 
 use std::sync::Arc;
 
-use crate::base_math::Vector4 as V4;
+use crate::base_math::Vec4 as V4;
 use crate::base_math::Vec4Ext;
-use glam::Vec4 as G4;
 use crate::phys_extensions::{
     CharacterContext, CharacterInput, CharacterOutput, CharacterProxy, CharacterProxyCinfo,
     CharacterStateManager, CharacterStateType, SupportedState, SurfaceInfo,
@@ -19,10 +18,11 @@ use crate::phys_shape::{BoxShape, CapsuleShape, Shape};
 use crate::phys_types::MotionType;
 use crate::phys_world::World;
 use crate::phys_world::WorldCinfo;
+use glam::Vec4 as G4;
 
 const DT: f32 = 1.0 / 60.0;
-const GRAVITY: V4 = V4::from_xyz(0.0, -20.0, 0.0);
-const UP: V4 = V4::from_xyz(0.0, 1.0, 0.0);
+const GRAVITY: V4 = V4::new(0.0, -20.0, 0.0, 0.0);
+const UP: V4 = V4::new(0.0, 1.0, 0.0, 0.0);
 
 fn ground_world() -> World {
     let mut world = World::new(WorldCinfo::new());

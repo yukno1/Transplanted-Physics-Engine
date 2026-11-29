@@ -153,7 +153,7 @@ impl MassDistribution {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::{Mat3Ext, Quaternion, Vector4};
+    use crate::base_math::{Mat3Ext, Quat, Vec4};
     use crate::phys_shape::BoxShape;
 
     #[test]
@@ -169,9 +169,8 @@ mod tests {
             assert!((rebuilt.mass - mass).abs() < 1e-6);
             for row in 0..3 {
                 for column in 0..3 {
-                    let expected = properties.inertia_tensor.element_sdk(row, column)
-                        / properties.mass
-                        * mass;
+                    let expected =
+                        properties.inertia_tensor.element_sdk(row, column) / properties.mass * mass;
                     assert!(
                         (rebuilt.inertia_tensor.element_sdk(row, column) - expected).abs()
                             < 1e-3 * expected.abs().max(1.0),
@@ -190,11 +189,11 @@ mod tests {
         )) as Arc<dyn Shape>;
         let transforms = [
             (
-                Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(1.0, 0.0, 0.0)),
+                Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(1.0, 0.0, 0.0)),
                 Arc::clone(&shape),
             ),
             (
-                Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(-1.0, 0.0, 0.0)),
+                Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(-1.0, 0.0, 0.0)),
                 Arc::clone(&shape),
             ),
         ];

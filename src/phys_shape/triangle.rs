@@ -118,8 +118,7 @@ impl Shape for TriangleShape {
         let trace = shifted.x_axis.x + shifted.y_axis.y + shifted.z_axis.z;
         let inertia = Mat3::from_diagonal(glam::Vec3::splat(trace)) - shifted;
 
-        let normal =
-            unit_direction(self.normal()).unwrap_or_else(|| Vec4::new(0.0, 0.0, 1.0, 0.0));
+        let normal = unit_direction(self.normal()).unwrap_or_else(|| Vec4::new(0.0, 0.0, 1.0, 0.0));
         let reference = if normal.x.abs() < 0.9 {
             Vec4::new(1.0, 0.0, 0.0, 0.0)
         } else {

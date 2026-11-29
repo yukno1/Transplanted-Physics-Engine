@@ -17,7 +17,7 @@ use crate::phys_collide::query::ray_aabb;
 use crate::phys_collide::{
     DEFAULT_SHAPE_CAST_TOLERANCE, closest_points as gjk_closest_points, point_distance, shape_cast,
 };
-use crate::phys_shape::{Shape, to_vector4};
+use crate::phys_shape::Shape;
 use crate::phys_types::{BodyId, ShapeKey};
 
 use crate::phys_world::world::World;
@@ -191,12 +191,7 @@ impl World {
     /// `direction` is normalized defensively; `max_length` is measured in
     /// world units. Bodies are tested against their cached AABB first and then
     /// against their shape(s), including composite leaves.
-    pub fn raycast(
-        &self,
-        origin: Vec4,
-        direction: Vec4,
-        max_length: f32,
-    ) -> Option<RayCastHit> {
+    pub fn raycast(&self, origin: Vec4, direction: Vec4, max_length: f32) -> Option<RayCastHit> {
         self.raycast_filtered(origin, direction, max_length, &QueryFilter::default())
     }
 
@@ -220,9 +215,7 @@ impl World {
                 continue;
             }
             // Coarse AABB clip against the ray interval.
-            let Some((entry, exit)) =
-                ray_aabb(to_vector4(origin), to_vector4(direction), &body.aabb)
-            else {
+            let Some((entry, exit)) = ray_aabb(origin, direction, &body.aabb) else {
                 continue;
             };
             if entry > max_length || exit < 0.0 {
@@ -231,8 +224,8 @@ impl World {
             let Some(hit) = crate::phys_collide::raycast(
                 body.shape.as_ref(),
                 &body.transform,
-                to_vector4(origin),
-                to_vector4(direction),
+                origin,
+                direction,
                 max_length,
             ) else {
                 continue;
@@ -295,7 +288,7 @@ impl World {
                 transform,
                 body.shape.as_ref(),
                 &body.transform,
-                to_vector4(direction),
+                direction,
                 max_distance,
                 DEFAULT_SHAPE_CAST_TOLERANCE,
             ) else {
@@ -354,8 +347,7 @@ impl World {
             if (position - clamped).length3() > max_distance {
                 continue;
             }
-            let Some(result) =
-                point_distance(body.shape.as_ref(), &body.transform, to_vector4(position))
+            let Some(result) = point_distance(body.shape.as_ref(), &body.transform, position)
             else {
                 continue;
             };
@@ -515,7 +507,7 @@ fn swept_aabb(
     let mut swept = shape.calc_aabb(transform);
     let end = Transform::new(
         transform.rotation,
-        transform.translation + to_vector4(direction) * max_distance,
+        transform.translation + direction * max_distance,
     );
     swept.include_aabb(&shape.calc_aabb(&end));
     swept
@@ -712,7 +704,10 @@ mod tests {
         let hit = world
             .closest_points_to_shape(
                 query.as_ref(),
-                &Transform::from_quaternion(crate::base_math::Quaternion::IDENTITY, crate::base_math::Vector4::ZERO),
+                &Transform::from_quat(
+                    crate::base_math::Quat::IDENTITY,
+                    crate::base_math::Vec4::ZERO,
+                ),
                 10.0,
                 &QueryFilter::default(),
             )
@@ -762,9 +757,9 @@ mod tests {
         let mut world = World::new(WorldCinfo::new().with_gravity(Vec4::ZERO));
         let ground = world.create_body(&BodyCinfo::new(mesh_ground(5.0)));
         let query = sphere_shape(0.5);
-        let start = Transform::from_quaternion(
-            crate::base_math::Quaternion::IDENTITY,
-            crate::base_math::Vector4::from_xyz(0.0, 5.0, 0.0),
+        let start = Transform::from_quat(
+            crate::base_math::Quat::IDENTITY,
+            crate::base_math::Vec4::from_xyz(0.0, 5.0, 0.0),
         );
         let hit = world
             .cast_shape(
@@ -781,11 +776,7 @@ mod tests {
             "distance {}",
             hit.distance
         );
-        assert!(
-            hit.normal.dot3(Vec4::Y) > 0.9,
-            "normal {:?}",
-            hit.normal
-        );
+        assert!(hit.normal.dot3(Vec4::Y) > 0.9, "normal {:?}", hit.normal);
         assert!(!hit.start_penetrating);
     }
 
@@ -800,9 +791,9 @@ mod tests {
             &BodyCinfo::new(sphere_shape(0.5)).with_position(Vec4::from_xyz(0.0, 5.0, 0.0)),
         );
         let query = sphere_shape(0.5);
-        let start = Transform::from_quaternion(
-            crate::base_math::Quaternion::IDENTITY,
-            crate::base_math::Vector4::from_xyz(0.0, 5.0, 0.0),
+        let start = Transform::from_quat(
+            crate::base_math::Quat::IDENTITY,
+            crate::base_math::Vec4::from_xyz(0.0, 5.0, 0.0),
         );
         let filter = QueryFilter::default().with_ignore_body(caster);
         let hit = world
@@ -819,9 +810,9 @@ mod tests {
                 .with_position(Vec4::from_xyz(0.0, 0.0, 0.0)),
         );
         let query = sphere_shape(0.5);
-        let start = Transform::from_quaternion(
-            crate::base_math::Quaternion::IDENTITY,
-            crate::base_math::Vector4::ZERO,
+        let start = Transform::from_quat(
+            crate::base_math::Quat::IDENTITY,
+            crate::base_math::Vec4::ZERO,
         );
         let hit = world
             .cast_shape(
@@ -850,8 +841,8 @@ mod tests {
             &BodyCinfo::new(sphere_shape(1.0)).with_position(Vec4::from_xyz(20.0, 0.0, 0.0)),
         );
         let aabb = Aabb::from_center_half_extents(
-            crate::base_math::Vector4::ZERO,
-            crate::base_math::Vector4::splat(1.0),
+            crate::base_math::Vec4::ZERO,
+            crate::base_math::Vec4::splat(1.0),
         );
         let bodies = world.query_aabb(&aabb, &QueryFilter::default());
         assert_eq!(bodies, vec![first, second]);

@@ -31,8 +31,9 @@
 //! `hkSurfaceConstraintInteraction::m_penaltyDistance` field is kept with its
 //! original internal semantics.
 
-use crate::base_math::{Matrix3, Vector4};
+use crate::base_math::{Mat3, Vec4};
 
+use crate::base_math::{Mat3Ext, Vec4Ext};
 /// `hkSimdReal_Eps` (f32 build).
 const EPS: f32 = 1e-5;
 /// Penetration velocity threshold of the 1d `solveTest` probe
@@ -101,12 +102,12 @@ impl SurfaceInteraction {
 pub struct SurfaceConstraint {
     /// Plane direction (normally the contact normal); `w` is the signed
     /// distance along the normal.
-    pub plane: Vector4,
+    pub plane: Vec4,
     /// Linear velocity of the plane.
-    pub velocity: Vector4,
+    pub velocity: Vec4,
     /// Angular velocity of the body represented by the plane (surfaced through
     /// the proxy; not used by the solver itself).
-    pub angular_velocity: Vector4,
+    pub angular_velocity: Vec4,
     /// Static friction (snaps the relative velocity to the plane when small).
     pub static_friction: f32,
     /// Extra static friction in the up direction (box friction split).
@@ -124,14 +125,14 @@ pub struct SurfaceConstraint {
 #[derive(Clone, Debug)]
 pub struct SimplexSolverInput {
     /// Position of the particle (the proxy passes the origin).
-    pub position: Vector4,
+    pub position: Vec4,
     /// Velocity of the particle.
-    pub velocity: Vector4,
+    pub velocity: Vec4,
     /// Per-component clamp for simultaneous plane solves; a solve exceeding it
     /// falls back to sequential solves (penetrating the lower priority plane).
-    pub max_surface_velocity: Vector4,
+    pub max_surface_velocity: Vec4,
     /// Up vector used by the box friction model (must be normalized).
-    pub up: Vector4,
+    pub up: Vec4,
     /// Time slice to integrate.
     pub delta_time: f32,
     /// Minimum time to walk before exiting early.
@@ -144,9 +145,9 @@ pub struct SimplexSolverInput {
 #[derive(Clone, Debug)]
 pub struct SimplexSolverOutput {
     /// Integrated position (displacement when the input position is zero).
-    pub position: Vector4,
+    pub position: Vec4,
     /// Velocity after the last solve.
-    pub velocity: Vector4,
+    pub velocity: Vec4,
     /// Time solved to; smaller than `input.delta_time` when a surface was hit.
     pub delta_time: f32,
     /// One interaction per input constraint, in input order.
@@ -193,7 +194,7 @@ fn sort_info(input: &SimplexSolverInput, state: &mut SolveState) {
 }
 
 /// Whether the plane still blocks `velocity_in` (`hkSimplexSolverSolveTest1d`).
-fn solve_test_1d(constraint: &SurfaceConstraint, velocity_in: Vector4) -> bool {
+fn solve_test_1d(constraint: &SurfaceConstraint, velocity_in: Vec4) -> bool {
     let relative_velocity = velocity_in - constraint.velocity;
     let plane_vel = relative_velocity.dot3(constraint.plane);
     plane_vel < -TEST_EPSILON
@@ -203,8 +204,8 @@ fn solve_test_1d(constraint: &SurfaceConstraint, velocity_in: Vector4) -> bool {
 fn solve_1d(
     input: &SimplexSolverInput,
     constraint: &SurfaceConstraint,
-    velocity_in: Vector4,
-    velocity_out: &mut Vector4,
+    velocity_in: Vec4,
+    velocity_out: &mut Vec4,
 ) {
     let ground_velocity = constraint.velocity;
     let mut relative_velocity = velocity_in - ground_velocity;
@@ -222,10 +223,10 @@ fn solve_1d(
     };
     if extra_static_friction > 0.0 {
         // Box friction: split into a horizontal and a vertical component.
-        let horizontal_unnormalized = input.up.cross(constraint.plane);
+        let horizontal_unnormalized = input.up.cross3(constraint.plane);
         let hor2 = horizontal_unnormalized.length_squared3();
         let mut hor_vel = 0.0;
-        let mut horizontal = Vector4::ZERO;
+        let mut horizontal = Vec4::ZERO;
         if hor2 > EPS {
             horizontal = horizontal_unnormalized * (1.0 / hor2.sqrt());
             hor_vel = relative_velocity.dot3(horizontal);
@@ -281,8 +282,8 @@ fn solve_2d_sequential(
     interactions: &mut [SurfaceInteraction],
     index0: usize,
     index1: usize,
-    velocity_in: Vector4,
-    velocity_out: &mut Vector4,
+    velocity_in: Vec4,
+    velocity_out: &mut Vec4,
 ) {
     interactions[index0].status = InteractionStatus::Failure2d;
     interactions[index1].status = InteractionStatus::Failure2d;
@@ -303,14 +304,14 @@ fn solve_2d(
     interactions: &mut [SurfaceInteraction],
     index0: usize,
     index1: usize,
-    velocity_in: Vector4,
-    velocity_out: &mut Vector4,
+    velocity_in: Vec4,
+    velocity_out: &mut Vec4,
 ) {
     let sci0 = &input.constraints[index0];
     let sci1 = &input.constraints[index1];
 
     // Free axis shared by both planes.
-    let axis_unnormalized = sci0.plane.cross(sci1.plane);
+    let axis_unnormalized = sci0.plane.cross3(sci1.plane);
     let axis_len2 = axis_unnormalized.length_squared3();
     if axis_len2 <= EPS {
         // Parallel planes: solve sequentially.
@@ -329,19 +330,19 @@ fn solve_2d(
     let axis = axis_unnormalized * inv_axis_len;
 
     // Velocity of the free axis (the velocity both planes agree on).
-    let m = Matrix3::from_cols(
-        sci0.plane.cross(sci1.plane),
-        sci1.plane.cross(axis),
-        axis.cross(sci0.plane),
+    let m = Mat3::from_cols_sdk(
+        sci0.plane.cross3(sci1.plane),
+        sci1.plane.cross3(axis),
+        axis.cross3(sci0.plane),
     );
     let s_vel = sci0.velocity + sci1.velocity;
-    let t = Vector4::new(
+    let t = Vec4::new(
         0.5 * axis.dot3(s_vel),
         sci0.plane.dot3(sci0.velocity),
         sci1.plane.dot3(sci1.velocity),
         0.0,
     );
-    let axis_vel = m.mul_vec(t) * inv_axis_len;
+    let axis_vel = m.mul_vec4_sdk(t) * inv_axis_len;
     let abs_vel = axis_vel.abs();
     let max_vel = input.max_surface_velocity;
     if abs_vel.x > max_vel.x || abs_vel.y > max_vel.y || abs_vel.z > max_vel.z {
@@ -399,8 +400,8 @@ fn solve_3d_sequential(
     input: &SimplexSolverInput,
     interactions: &mut [SurfaceInteraction],
     indices: [usize; 3],
-    velocity_in: Vector4,
-    velocity_out: &mut Vector4,
+    velocity_in: Vec4,
+    velocity_out: &mut Vec4,
 ) {
     for index in indices {
         interactions[index].status = InteractionStatus::Failure3d;
@@ -438,28 +439,28 @@ fn solve_3d(
     indices: [usize; 3],
     allow_resort: bool,
     state: &mut SolveState,
-    velocity_in: Vector4,
-    velocity_out: &mut Vector4,
+    velocity_in: Vec4,
+    velocity_out: &mut Vec4,
 ) {
     let sci0 = &input.constraints[indices[0]];
     let sci1 = &input.constraints[indices[1]];
     let sci2 = &input.constraints[indices[2]];
 
-    let m = Matrix3::from_cols(
-        sci1.plane.cross(sci2.plane),
-        sci2.plane.cross(sci0.plane),
-        sci0.plane.cross(sci1.plane),
+    let m = Mat3::from_cols_sdk(
+        sci1.plane.cross3(sci2.plane),
+        sci2.plane.cross3(sci0.plane),
+        sci0.plane.cross3(sci1.plane),
     );
-    let det = m.col0.dot3(sci0.plane);
+    let det = m.x_axis.dot(sci0.plane.truncate());
     let degenerate = det.abs() < EPS;
     if !degenerate {
-        let t = Vector4::new(
+        let t = Vec4::new(
             sci0.plane.dot3(sci0.velocity),
             sci1.plane.dot3(sci1.velocity),
             sci2.plane.dot3(sci2.velocity),
             0.0,
         );
-        let point_vel = m.mul_vec(t) * (1.0 / det);
+        let point_vel = m.mul_vec4_sdk(t) * (1.0 / det);
         let abs_vel = point_vel.abs();
         let max_vel = input.max_surface_velocity;
         if !(abs_vel.x > max_vel.x || abs_vel.y > max_vel.y || abs_vel.z > max_vel.z) {
@@ -485,7 +486,7 @@ fn examine_active_planes(
     input: &SimplexSolverInput,
     state: &mut SolveState,
     interactions: &mut [SurfaceInteraction],
-    velocity_out: &mut Vector4,
+    velocity_out: &mut Vec4,
 ) {
     loop {
         let indices: [usize; 4] = {
@@ -505,7 +506,7 @@ fn examine_active_planes(
             }
             2 => {
                 // Test whether plane 0 is still needed.
-                let mut velocity = Vector4::ZERO;
+                let mut velocity = Vec4::ZERO;
                 solve_1d(
                     input,
                     &input.constraints[indices[1]],
@@ -532,7 +533,7 @@ fn examine_active_planes(
             3 => {
                 // Try to drop planes 0 and 1 at once.
                 {
-                    let mut velocity = Vector4::ZERO;
+                    let mut velocity = Vec4::ZERO;
                     solve_1d(
                         input,
                         &input.constraints[indices[2]],
@@ -552,7 +553,7 @@ fn examine_active_planes(
                 // Try to drop plane 0 or 1.
                 let mut dropped = false;
                 for test_plane in 0..2usize {
-                    let mut velocity = Vector4::ZERO;
+                    let mut velocity = Vec4::ZERO;
                     solve_2d(
                         input,
                         interactions,
@@ -589,7 +590,7 @@ fn examine_active_planes(
                 sort_info(input, state);
                 let mut dropped = false;
                 for i in 0..3usize {
-                    let mut velocity = Vector4::ZERO;
+                    let mut velocity = Vec4::ZERO;
                     solve_3d(
                         input,
                         interactions,
@@ -778,11 +779,11 @@ fn solve_inner(input: &SimplexSolverInput, mut state: SolveState) -> SimplexSolv
 mod tests {
     use super::*;
 
-    fn plane(normal: Vector4, distance: f32) -> SurfaceConstraint {
+    fn plane(normal: Vec4, distance: f32) -> SurfaceConstraint {
         SurfaceConstraint {
-            plane: Vector4::new(normal.x, normal.y, normal.z, distance),
-            velocity: Vector4::ZERO,
-            angular_velocity: Vector4::ZERO,
+            plane: Vec4::new(normal.x, normal.y, normal.z, distance),
+            velocity: Vec4::ZERO,
+            angular_velocity: Vec4::ZERO,
             static_friction: 0.0,
             extra_up_static_friction: 0.0,
             extra_down_static_friction: 0.0,
@@ -791,12 +792,12 @@ mod tests {
         }
     }
 
-    fn input(velocity: Vector4, constraints: Vec<SurfaceConstraint>) -> SimplexSolverInput {
+    fn input(velocity: Vec4, constraints: Vec<SurfaceConstraint>) -> SimplexSolverInput {
         SimplexSolverInput {
-            position: Vector4::ZERO,
+            position: Vec4::ZERO,
             velocity,
-            max_surface_velocity: Vector4::new(10.0, 10.0, 10.0, 0.0),
-            up: Vector4::UNIT_Y,
+            max_surface_velocity: Vec4::new(10.0, 10.0, 10.0, 0.0),
+            up: Vec4::Y,
             delta_time: 1.0 / 60.0,
             min_delta_time: 1.0 / 60.0,
             constraints,
@@ -805,7 +806,7 @@ mod tests {
 
     #[test]
     fn free_motion_is_unchanged() {
-        let velocity = Vector4::from_xyz(1.0, 2.0, 3.0);
+        let velocity = Vec4::from_xyz(1.0, 2.0, 3.0);
         let output = solve(&input(velocity, Vec::new()));
         assert!(output.velocity.all_equal3(velocity, 1e-6));
         assert_eq!(output.delta_time, 1.0 / 60.0);
@@ -815,8 +816,8 @@ mod tests {
 
     #[test]
     fn floor_plane_stops_downward_motion() {
-        let floor = plane(Vector4::UNIT_Y, 0.0);
-        let velocity = Vector4::from_xyz(2.0, -4.0, 0.0);
+        let floor = plane(Vec4::Y, 0.0);
+        let velocity = Vec4::from_xyz(2.0, -4.0, 0.0);
         let output = solve(&input(velocity, vec![floor]));
         assert!(
             output.velocity.y > -1e-4,
@@ -838,9 +839,9 @@ mod tests {
 
     #[test]
     fn two_walls_form_a_corridor() {
-        let left = plane(Vector4::from_xyz(1.0, 0.0, 0.0), 0.0);
-        let right = plane(Vector4::from_xyz(-1.0, 0.0, 0.0), 0.0);
-        let velocity = Vector4::from_xyz(5.0, 0.0, 1.0);
+        let left = plane(Vec4::from_xyz(1.0, 0.0, 0.0), 0.0);
+        let right = plane(Vec4::from_xyz(-1.0, 0.0, 0.0), 0.0);
+        let velocity = Vec4::from_xyz(5.0, 0.0, 1.0);
         let output = solve(&input(velocity, vec![left, right]));
         assert!(output.velocity.x.abs() < 1e-4, "{:?}", output.velocity);
         assert!(
@@ -852,10 +853,10 @@ mod tests {
 
     #[test]
     fn corner_blocks_all_motion() {
-        let floor = plane(Vector4::UNIT_Y, 0.0);
-        let left = plane(Vector4::from_xyz(1.0, 0.0, 0.0), 0.0);
-        let back = plane(Vector4::from_xyz(0.0, 0.0, 1.0), 0.0);
-        let velocity = Vector4::from_xyz(-5.0, -1.0, -5.0);
+        let floor = plane(Vec4::Y, 0.0);
+        let left = plane(Vec4::from_xyz(1.0, 0.0, 0.0), 0.0);
+        let back = plane(Vec4::from_xyz(0.0, 0.0, 1.0), 0.0);
+        let velocity = Vec4::from_xyz(-5.0, -1.0, -5.0);
         let output = solve(&input(velocity, vec![floor, left, back]));
         assert!(output.velocity.x > -1e-4, "{:?}", output.velocity);
         assert!(output.velocity.z > -1e-4, "{:?}", output.velocity);
@@ -864,9 +865,9 @@ mod tests {
 
     #[test]
     fn static_friction_snaps_to_rest() {
-        let mut floor = plane(Vector4::UNIT_Y, 0.0);
+        let mut floor = plane(Vec4::Y, 0.0);
         floor.static_friction = 1.0;
-        let velocity = Vector4::from_xyz(0.05, -0.05, 0.0);
+        let velocity = Vec4::from_xyz(0.05, -0.05, 0.0);
         let output = solve(&input(velocity, vec![floor]));
         assert!(
             output.velocity.length_squared3() < 1e-6,
@@ -877,12 +878,12 @@ mod tests {
 
     #[test]
     fn moving_plane_carries_the_character() {
-        let mut belt = plane(Vector4::UNIT_Y, 0.0);
+        let mut belt = plane(Vec4::Y, 0.0);
         // Static friction is required for the plane velocity to carry the
         // character (frictionless surfaces only clip the normal component).
         belt.static_friction = 1.0;
-        belt.velocity = Vector4::from_xyz(3.0, 0.0, 0.0);
-        let velocity = Vector4::from_xyz(0.0, -4.0, 0.0);
+        belt.velocity = Vec4::from_xyz(3.0, 0.0, 0.0);
+        let velocity = Vec4::from_xyz(0.0, -4.0, 0.0);
         let output = solve(&input(velocity, vec![belt]));
         assert!(
             (output.velocity.x - 3.0).abs() < 1e-3,
@@ -896,9 +897,9 @@ mod tests {
         // Two identical planes: the first hit projects the velocity, after
         // which the duplicate is never approached again (the parallel-plane
         // sequential fallback only triggers for simultaneously hit planes).
-        let a = plane(Vector4::UNIT_Y, 0.0);
-        let b = plane(Vector4::UNIT_Y, 0.0);
-        let velocity = Vector4::from_xyz(1.0, -2.0, 0.0);
+        let a = plane(Vec4::Y, 0.0);
+        let b = plane(Vec4::Y, 0.0);
+        let velocity = Vec4::from_xyz(1.0, -2.0, 0.0);
         let output = solve(&input(velocity, vec![a, b]));
         assert!(output.velocity.y > -1e-4);
         assert!((output.velocity.x - 1.0).abs() < 1e-3);
@@ -909,11 +910,11 @@ mod tests {
     #[test]
     fn solve_is_deterministic() {
         let constraints = vec![
-            plane(Vector4::UNIT_Y, 0.0),
-            plane(Vector4::from_xyz(0.70710677, 0.0, 0.70710677), 0.0),
-            plane(Vector4::from_xyz(-0.70710677, 0.0, 0.70710677), 0.0),
+            plane(Vec4::Y, 0.0),
+            plane(Vec4::from_xyz(0.70710677, 0.0, 0.70710677), 0.0),
+            plane(Vec4::from_xyz(-0.70710677, 0.0, 0.70710677), 0.0),
         ];
-        let velocity = Vector4::from_xyz(2.0, -3.0, -1.0);
+        let velocity = Vec4::from_xyz(2.0, -3.0, -1.0);
         let a = solve(&input(velocity, constraints.clone()));
         let b = solve(&input(velocity, constraints));
         assert_eq!(a.velocity.to_array(), b.velocity.to_array());

@@ -30,19 +30,20 @@
 
 use core::any::Any;
 
-use glam::{Mat3, Vec3, Vec3A, Vec4};
+use glam::{Mat3, Vec3, Vec3A};
 
-use crate::base_math::{Aabb, Mat3Ext, Transform, Vector4, Vec4Ext};
+use crate::base_math::{Aabb, Mat3Ext, Transform, Vec4Ext};
 use crate::phys_shape::{
     BoxShape, CapsuleShape, CompoundShape, ConvexHullShape, CylinderShape, HeightFieldShape,
-    MeshShape, Shape, SphereShape, to_mat3, to_vec4, to_vector4,
+    MeshShape, Shape, SphereShape,
 };
 use crate::phys_types::{ShapeKey, ShapeType};
 
 use crate::phys_collide::gjk::{GjkResult, closest_points};
 use crate::phys_collide::support::inverse_rotate;
 
-/// legacy `Matrix3::mul_vec`（列展开顺序，`matrix3.rs:123-131`）的 glam 版本，
+use crate::base_math::Vec4;
+/// legacy `Mat3::mul_vec`（列展开顺序，`matrix3.rs:123-131`）的 glam 版本，
 /// `w` 恒为零。
 #[inline]
 fn rotate_vec(rotation: Mat3, v: Vec4) -> Vec4 {
@@ -54,18 +55,15 @@ fn rotate_vec(rotation: Mat3, v: Vec4) -> Vec4 {
 /// 的 glam 版本，逐位一致。
 #[inline]
 fn transform_point_glam(transform: &Transform, point: Vec4) -> Vec4 {
-    let rotated = rotate_vec(to_mat3(&transform.rotation), point);
-    rotated + to_vec4(transform.translation)
+    let rotated = rotate_vec(transform.rotation, point);
+    rotated + transform.translation
 }
 
 /// legacy `Transform::inverse_transform_point`（`R^T * (p - t)`，
 /// `transform.rs:98-105`）的 glam 版本，逐位一致。
 #[inline]
 fn inverse_transform_point(transform: &Transform, point: Vec4) -> Vec4 {
-    inverse_rotate(
-        to_mat3(&transform.rotation),
-        point - to_vec4(transform.translation),
-    )
+    inverse_rotate(transform.rotation, point - transform.translation)
 }
 
 /// Deterministic query-side leaf key kinds.
@@ -132,12 +130,10 @@ pub struct RayHit {
 pub fn raycast(
     shape: &dyn Shape,
     transform: &Transform,
-    origin: Vector4,
-    direction: Vector4,
+    origin: Vec4,
+    direction: Vec4,
     max_length: f32,
 ) -> Option<RayHit> {
-    let origin = to_vec4(origin);
-    let direction = to_vec4(direction);
     let direction_length = direction.length3();
     if direction_length <= 1e-10 || max_length <= 0.0 {
         return None;
@@ -220,7 +216,7 @@ fn raycast_sphere(
     max_length: f32,
 ) -> Option<RayHit> {
     let local_origin = inverse_transform_point(transform, origin);
-    let local_direction = inverse_rotate(to_mat3(&transform.rotation), direction);
+    let local_direction = inverse_rotate(transform.rotation, direction);
     let center = sphere.center;
     let offset = local_origin - center;
     let b = offset.dot3(local_direction);
@@ -240,7 +236,7 @@ fn raycast_sphere(
     Some(RayHit {
         hit_fraction: near,
         position: transform_point_glam(transform, local_point),
-        normal: rotate_vec(to_mat3(&transform.rotation), local_normal),
+        normal: rotate_vec(transform.rotation, local_normal),
         shape_key: ShapeKey::INVALID,
     })
 }
@@ -257,7 +253,7 @@ fn raycast_box(
     max_length: f32,
 ) -> Option<RayHit> {
     let local_origin = inverse_transform_point(transform, origin);
-    let local_direction = inverse_rotate(to_mat3(&transform.rotation), direction);
+    let local_direction = inverse_rotate(transform.rotation, direction);
     let radius = box_shape.convex_radius.max(0.0);
     let half = box_shape.half_extents + Vec4::splat(radius);
     let mut entry = f32::NEG_INFINITY;
@@ -301,7 +297,7 @@ fn raycast_box(
     Some(RayHit {
         hit_fraction: entry,
         position: transform_point_glam(transform, local_point),
-        normal: rotate_vec(to_mat3(&transform.rotation), local_normal),
+        normal: rotate_vec(transform.rotation, local_normal),
         shape_key: ShapeKey::INVALID,
     })
 }
@@ -322,7 +318,7 @@ fn raycast_convex_hull_faces(
         return None;
     }
     let local_origin = inverse_transform_point(transform, origin);
-    let local_direction = inverse_rotate(to_mat3(&transform.rotation), direction);
+    let local_direction = inverse_rotate(transform.rotation, direction);
     let vertices = hull.vertices();
     let mut best: Option<(f32, usize, Vec4)> = None;
     for (index, face) in hull.faces().iter().enumerate() {
@@ -347,7 +343,7 @@ fn raycast_convex_hull_faces(
     best.map(|(fraction, index, local_normal)| RayHit {
         hit_fraction: fraction,
         position: transform_point_glam(transform, local_origin + local_direction * fraction),
-        normal: rotate_vec(to_mat3(&transform.rotation), local_normal),
+        normal: rotate_vec(transform.rotation, local_normal),
         shape_key: leaf_key::new(leaf_key::CONVEX_HULL_FACE, index as u32),
     })
 }
@@ -383,7 +379,7 @@ fn raycast_convex(
             // normal when an analytic surface normal can be derived.
             let local_point = inverse_transform_point(transform, result.point_b);
             let normal = refine_convex_normal(shape, local_point)
-                .map(|local| rotate_vec(to_mat3(&transform.rotation), local))
+                .map(|local| rotate_vec(transform.rotation, local))
                 .filter(|candidate| candidate.length_squared3() > 0.5)
                 .map(|candidate| {
                     candidate.normalize_or_zero3();
@@ -518,11 +514,7 @@ fn hull_rounded_normal(hull: &ConvexHullShape, point: Vec4) -> Option<Vec4> {
 }
 
 fn stable_perpendicular(axis: Vec4) -> Vec4 {
-    let reference = if axis.x.abs() < 0.9 {
-        Vec4::X
-    } else {
-        Vec4::Y
-    };
+    let reference = if axis.x.abs() < 0.9 { Vec4::X } else { Vec4::Y };
     axis.cross3(reference).normalize_or_zero3()
 }
 
@@ -583,26 +575,26 @@ fn closest_point_on_triangle(p: Vec4, a: Vec4, b: Vec4, c: Vec4) -> Vec4 {
 /// Used by both query-side diagnostics and world-level trigger events so the
 /// two streams share one encoding. Returns `ShapeKey::INVALID` for shapes that
 /// have no ported leaf subdivision or when no leaf can be resolved.
-pub fn leaf_key_at_local_point(shape: &dyn Shape, local_point: Vector4) -> ShapeKey {
+pub fn leaf_key_at_local_point(shape: &dyn Shape, local_point: Vec4) -> ShapeKey {
     match shape.shape_type() {
         ShapeType::Convex => {
             if let Some(hull) = shape.as_any().downcast_ref::<ConvexHullShape>() {
-                return hull_face_key_at_local_point(hull, to_vec4(local_point));
+                return hull_face_key_at_local_point(hull, local_point);
             }
         }
         ShapeType::Mesh => {
             if let Some(mesh) = shape.as_any().downcast_ref::<MeshShape>() {
-                return mesh_leaf_key_at_local_point(mesh, to_vec4(local_point));
+                return mesh_leaf_key_at_local_point(mesh, local_point);
             }
         }
         ShapeType::HeightField => {
             if let Some(height_field) = shape.as_any().downcast_ref::<HeightFieldShape>() {
-                return height_field_leaf_key_at_local_point(height_field, to_vec4(local_point));
+                return height_field_leaf_key_at_local_point(height_field, local_point);
             }
         }
         ShapeType::Compound => {
             if let Some(compound) = shape.as_any().downcast_ref::<CompoundShape>() {
-                return compound_leaf_key_at_local_point(compound, to_vec4(local_point));
+                return compound_leaf_key_at_local_point(compound, local_point);
             }
         }
         _ => {}
@@ -728,7 +720,7 @@ fn compound_leaf_key_at_local_point(compound: &CompoundShape, local_point: Vec4)
                 .max(0.0)
         });
         if best.is_none_or(|(current, _, _)| distance < current) {
-            let inner = leaf_key_at_local_point(child.shape.as_ref(), to_vector4(child_point));
+            let inner = leaf_key_at_local_point(child.shape.as_ref(), child_point);
             best = Some((distance, child_index, inner));
         }
     }
@@ -749,7 +741,7 @@ fn raycast_mesh(
         return None;
     }
     let local_origin = inverse_transform_point(transform, origin);
-    let local_direction = inverse_rotate(to_mat3(&transform.rotation), direction);
+    let local_direction = inverse_rotate(transform.rotation, direction);
     let mut best: Option<(f32, ShapeKey, Vec4, Vec4)> = None;
 
     let mut stack = vec![0usize];
@@ -796,7 +788,7 @@ fn raycast_mesh(
     best.map(|(fraction, key, position, normal)| RayHit {
         hit_fraction: fraction,
         position: transform_point_glam(transform, position),
-        normal: rotate_vec(to_mat3(&transform.rotation), normal),
+        normal: rotate_vec(transform.rotation, normal),
         shape_key: key,
     })
 }
@@ -819,7 +811,7 @@ fn raycast_height_field(
         return None;
     }
     let local_origin = inverse_transform_point(transform, origin);
-    let local_direction = inverse_rotate(to_mat3(&transform.rotation), direction);
+    let local_direction = inverse_rotate(transform.rotation, direction);
     let (entry, exit) = ray_aabb_intervals(local_origin, local_direction, &heightfield.aabb())?;
     let start = entry.max(0.0);
     let end = exit.min(max_length);
@@ -877,7 +869,7 @@ fn raycast_height_field(
     best.map(|(fraction, key, position, normal)| RayHit {
         hit_fraction: fraction,
         position: transform_point_glam(transform, position),
-        normal: rotate_vec(to_mat3(&transform.rotation), normal),
+        normal: rotate_vec(transform.rotation, normal),
         shape_key: key,
     })
 }
@@ -921,13 +913,7 @@ fn raycast_compound(
 ///
 /// Returns the ray parameter `t >= 0` and a unit normal oriented against the
 /// ray direction. Degenerate or parallel triangles return `None`.
-fn ray_triangle(
-    origin: Vec4,
-    direction: Vec4,
-    a: Vec4,
-    b: Vec4,
-    c: Vec4,
-) -> Option<(f32, Vec4)> {
+fn ray_triangle(origin: Vec4, direction: Vec4, a: Vec4, b: Vec4, c: Vec4) -> Option<(f32, Vec4)> {
     let edge_ab = b - a;
     let edge_ac = c - a;
     let pvec = direction.cross3(edge_ac);
@@ -965,7 +951,7 @@ fn ray_triangle(
 /// Compose a parent world transform with a child local transform.
 fn compose_transform(parent: &Transform, child: &Transform) -> Transform {
     Transform::new(
-        parent.rotation.mul_mat(&child.rotation),
+        parent.rotation * child.rotation,
         parent.transform_point(child.translation),
     )
 }
@@ -976,17 +962,8 @@ fn compose_transform(parent: &Transform, child: &Transform) -> Transform {
 /// without a support function. The result's `normal` points from the shape
 /// surface towards `point`, `point_b` is the witness on the shape, and
 /// `intersects` is set when `point` is inside the shape.
-pub fn point_distance(
-    shape: &dyn Shape,
-    transform: &Transform,
-    point: Vector4,
-) -> Option<GjkResult> {
-    closest_points(
-        &PointShape(to_vec4(point)),
-        &Transform::IDENTITY,
-        shape,
-        transform,
-    )
+pub fn point_distance(shape: &dyn Shape, transform: &Transform, point: Vec4) -> Option<GjkResult> {
+    closest_points(&PointShape(point), &Transform::IDENTITY, shape, transform)
 }
 
 /// Ray/AABB slab test over the world axes.
@@ -995,8 +972,8 @@ pub fn point_distance(
 /// the box; a negative `tmin` means the origin lies inside the box. Returns
 /// `None` when the ray misses. Axis order is fixed (x, y, z) for determinism;
 /// callers clip the interval against their own range.
-pub fn ray_aabb(origin: Vector4, direction: Vector4, aabb: &Aabb) -> Option<(f32, f32)> {
-    ray_aabb_intervals(to_vec4(origin), to_vec4(direction), aabb)
+pub fn ray_aabb(origin: Vec4, direction: Vec4, aabb: &Aabb) -> Option<(f32, f32)> {
+    ray_aabb_intervals(origin, direction, aabb)
 }
 
 /// glam 内部版本：BVH/高度场遍历热路径直接使用，避免逐轴转换。
@@ -1041,7 +1018,7 @@ impl Shape for PointShape {
     }
 
     fn aabb(&self) -> Aabb {
-        Aabb::from_point(to_vector4(self.0))
+        Aabb::from_point(self.0)
     }
 
     fn bounding_radius(&self) -> f32 {
@@ -1064,16 +1041,15 @@ impl Shape for PointShape {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::Quaternion;
     use crate::base_math::Vec4Ext;
-    use glam::Vec4;
+    use crate::base_math::{Quat, QuatExt};
     use crate::phys_shape::{BoxShape, CapsuleShape, ConvexHullShape, CylinderShape, SphereShape};
+    use glam::Vec4;
     use std::sync::Arc;
 
-    fn sphere(radius: f32, center: Vector4) -> Arc<dyn Shape> {
+    fn sphere(radius: f32, center: Vec4) -> Arc<dyn Shape> {
         // 过渡期边界：构造已迁移 glam（Phase 3 步骤 2），测试输入保持 legacy。
-        Arc::new(SphereShape::new(crate::phys_shape::to_vec4(center), radius))
-            as Arc<dyn Shape>
+        Arc::new(SphereShape::new(center, radius)) as Arc<dyn Shape>
     }
 
     fn box_shape(half: f32) -> Arc<dyn Shape> {
@@ -1082,12 +1058,12 @@ mod tests {
 
     #[test]
     fn ray_hits_sphere_from_outside() {
-        let shape = sphere(1.0, Vector4::from_xyz(0.0, 5.0, 0.0));
+        let shape = sphere(1.0, Vec4::from_xyz(0.0, 5.0, 0.0));
         let hit = raycast(
             shape.as_ref(),
             &Transform::IDENTITY,
-            Vector4::ZERO,
-            Vector4::UNIT_Y,
+            Vec4::ZERO,
+            Vec4::Y,
             10.0,
         )
         .expect("ray must hit the sphere");
@@ -1097,8 +1073,7 @@ mod tests {
             hit.hit_fraction
         );
         assert!(
-            hit.position
-                .all_equal3(Vec4::from_xyz(0.0, 4.0, 0.0), 1e-3),
+            hit.position.all_equal3(Vec4::from_xyz(0.0, 4.0, 0.0), 1e-3),
             "position {:?}",
             hit.position
         );
@@ -1111,13 +1086,13 @@ mod tests {
 
     #[test]
     fn ray_misses_sphere_within_range() {
-        let shape = sphere(1.0, Vector4::from_xyz(3.0, 5.0, 0.0));
+        let shape = sphere(1.0, Vec4::from_xyz(3.0, 5.0, 0.0));
         assert!(
             raycast(
                 shape.as_ref(),
                 &Transform::IDENTITY,
-                Vector4::ZERO,
-                Vector4::UNIT_Y,
+                Vec4::ZERO,
+                Vec4::Y,
                 10.0,
             )
             .is_none()
@@ -1126,12 +1101,12 @@ mod tests {
 
     #[test]
     fn ray_hits_sphere_from_inside() {
-        let shape = sphere(1.0, Vector4::ZERO);
+        let shape = sphere(1.0, Vec4::ZERO);
         let hit = raycast(
             shape.as_ref(),
             &Transform::IDENTITY,
-            Vector4::ZERO,
-            Vector4::UNIT_Y,
+            Vec4::ZERO,
+            Vec4::Y,
             5.0,
         )
         .expect("inside ray must hit immediately");
@@ -1142,15 +1117,15 @@ mod tests {
     #[test]
     fn ray_hits_rotated_box() {
         let shape = box_shape(1.0);
-        let rotation = Quaternion::from_axis_angle(Vector4::UNIT_Z, core::f32::consts::FRAC_PI_4);
-        let transform = Transform::from_quaternion(rotation, Vector4::ZERO);
+        let rotation = Quat::from_axis_angle_sdk(Vec4::Z, core::f32::consts::FRAC_PI_4);
+        let transform = Transform::from_quat(rotation, Vec4::ZERO);
         // A ray along +Y towards the rotated box still starts inside the box's
         // AABB, so cast from above the corner.
         let hit = raycast(
             shape.as_ref(),
             &transform,
-            Vector4::from_xyz(0.0, 5.0, 0.0),
-            -Vector4::UNIT_Y,
+            Vec4::from_xyz(0.0, 5.0, 0.0),
+            -Vec4::Y,
             10.0,
         )
         .expect("ray must hit the box");
@@ -1160,11 +1135,7 @@ mod tests {
             "fraction {}",
             hit.hit_fraction
         );
-        assert!(
-            hit.normal.dot3(Vec4::Y) > 0.9,
-            "normal {:?}",
-            hit.normal
-        );
+        assert!(hit.normal.dot3(Vec4::Y) > 0.9, "normal {:?}", hit.normal);
     }
 
     #[test]
@@ -1177,8 +1148,8 @@ mod tests {
         let hit = raycast(
             shape.as_ref(),
             &Transform::IDENTITY,
-            Vector4::from_xyz(0.0, 10.0, 0.0),
-            -Vector4::UNIT_Y,
+            Vec4::from_xyz(0.0, 10.0, 0.0),
+            -Vec4::Y,
             20.0,
         )
         .expect("ray must hit the capsule cap");
@@ -1199,8 +1170,8 @@ mod tests {
         let hit = raycast(
             shape.as_ref(),
             &Transform::IDENTITY,
-            Vector4::from_xyz(5.0, 1.0, 0.0),
-            -Vector4::UNIT_X,
+            Vec4::from_xyz(5.0, 1.0, 0.0),
+            -Vec4::X,
             10.0,
         )
         .expect("ray must hit the capsule side");
@@ -1223,8 +1194,8 @@ mod tests {
         let hit = raycast(
             shape.as_ref(),
             &Transform::IDENTITY,
-            Vector4::from_xyz(5.0, 0.0, 0.0),
-            -Vector4::UNIT_X,
+            Vec4::from_xyz(5.0, 0.0, 0.0),
+            -Vec4::X,
             10.0,
         )
         .expect("ray must hit the cylinder side");
@@ -1251,8 +1222,8 @@ mod tests {
         let hit = raycast(
             shape.as_ref(),
             &Transform::IDENTITY,
-            Vector4::from_xyz(5.0, 0.0, 0.0),
-            -Vector4::UNIT_X,
+            Vec4::from_xyz(5.0, 0.0, 0.0),
+            -Vec4::X,
             10.0,
         )
         .expect("ray must hit the rounded hull");
@@ -1278,8 +1249,8 @@ mod tests {
         let hit = raycast(
             shape.as_ref(),
             &Transform::IDENTITY,
-            Vector4::from_xyz(0.0, 5.0, 0.0),
-            -Vector4::UNIT_Y,
+            Vec4::from_xyz(0.0, 5.0, 0.0),
+            -Vec4::Y,
             10.0,
         )
         .expect("ray must hit the hull");
@@ -1307,8 +1278,8 @@ mod tests {
         let hit = raycast(
             &shape,
             &Transform::IDENTITY,
-            Vector4::from_xyz(0.0, 5.0, 0.0),
-            -Vector4::UNIT_Y,
+            Vec4::from_xyz(0.0, 5.0, 0.0),
+            -Vec4::Y,
             10.0,
         )
         .expect("ray must hit the hull face");
@@ -1319,13 +1290,13 @@ mod tests {
 
     #[test]
     fn ray_respects_max_length() {
-        let shape = sphere(1.0, Vector4::from_xyz(0.0, 5.0, 0.0));
+        let shape = sphere(1.0, Vec4::from_xyz(0.0, 5.0, 0.0));
         assert!(
             raycast(
                 shape.as_ref(),
                 &Transform::IDENTITY,
-                Vector4::ZERO,
-                Vector4::UNIT_Y,
+                Vec4::ZERO,
+                Vec4::Y,
                 3.5,
             )
             .is_none()
@@ -1334,8 +1305,8 @@ mod tests {
             raycast(
                 shape.as_ref(),
                 &Transform::IDENTITY,
-                Vector4::ZERO,
-                Vector4::UNIT_Y,
+                Vec4::ZERO,
+                Vec4::Y,
                 4.5,
             )
             .is_some()
@@ -1344,37 +1315,35 @@ mod tests {
 
     #[test]
     fn ray_aabb_slab_test() {
-        let aabb =
-            Aabb::from_center_half_extents(Vector4::from_xyz(0.0, 5.0, 0.0), Vector4::splat(1.0));
-        let (entry, exit) = ray_aabb(Vector4::ZERO, Vector4::UNIT_Y, &aabb).unwrap();
+        let aabb = Aabb::from_center_half_extents(Vec4::from_xyz(0.0, 5.0, 0.0), Vec4::splat(1.0));
+        let (entry, exit) = ray_aabb(Vec4::ZERO, Vec4::Y, &aabb).unwrap();
         assert!((entry - 4.0).abs() < 1e-5);
         assert!((exit - 6.0).abs() < 1e-5);
 
         // Miss off to the side.
-        assert!(ray_aabb(Vector4::from_xyz(5.0, 0.0, 0.0), Vector4::UNIT_Y, &aabb).is_none());
+        assert!(ray_aabb(Vec4::from_xyz(5.0, 0.0, 0.0), Vec4::Y, &aabb).is_none());
 
         // Parallel and inside along the ray axis.
-        let (entry, exit) =
-            ray_aabb(Vector4::from_xyz(0.0, 5.5, 0.0), Vector4::UNIT_X, &aabb).unwrap();
+        let (entry, exit) = ray_aabb(Vec4::from_xyz(0.0, 5.5, 0.0), Vec4::X, &aabb).unwrap();
         assert!((entry - -1.0).abs() < 1e-5);
         assert!((exit - 1.0).abs() < 1e-5);
     }
 
     #[test]
     fn point_distance_reports_surface_and_inside() {
-        let shape = sphere(1.0, Vector4::ZERO);
+        let shape = sphere(1.0, Vec4::ZERO);
 
         let result = point_distance(
             shape.as_ref(),
             &Transform::IDENTITY,
-            Vector4::from_xyz(3.0, 0.0, 0.0),
+            Vec4::from_xyz(3.0, 0.0, 0.0),
         )
         .unwrap();
         assert!((result.distance - 2.0).abs() < 1e-3);
         assert!(result.point_b.all_equal3(Vec4::X, 1e-3));
         assert!(!result.intersects);
 
-        let result = point_distance(shape.as_ref(), &Transform::IDENTITY, Vector4::ZERO).unwrap();
+        let result = point_distance(shape.as_ref(), &Transform::IDENTITY, Vec4::ZERO).unwrap();
         assert!(result.intersects);
     }
 
@@ -1396,8 +1365,8 @@ mod tests {
         let hit = raycast(
             mesh.as_ref(),
             &Transform::IDENTITY,
-            Vector4::from_xyz(0.5, 5.0, 0.5),
-            -Vector4::UNIT_Y,
+            Vec4::from_xyz(0.5, 5.0, 0.5),
+            -Vec4::Y,
             10.0,
         )
         .expect("ray must hit the mesh quad");
@@ -1406,14 +1375,9 @@ mod tests {
             "fraction {}",
             hit.hit_fraction
         );
+        assert!(hit.normal.dot3(Vec4::Y) > 0.9, "normal {:?}", hit.normal);
         assert!(
-            hit.normal.dot3(Vec4::Y) > 0.9,
-            "normal {:?}",
-            hit.normal
-        );
-        assert!(
-            hit.position
-                .all_equal3(Vec4::from_xyz(0.5, 0.0, 0.5), 1e-3),
+            hit.position.all_equal3(Vec4::from_xyz(0.5, 0.0, 0.5), 1e-3),
             "position {:?}",
             hit.position
         );
@@ -1426,8 +1390,8 @@ mod tests {
             raycast(
                 mesh.as_ref(),
                 &Transform::IDENTITY,
-                Vector4::from_xyz(5.0, 5.0, 0.0),
-                -Vector4::UNIT_Y,
+                Vec4::from_xyz(5.0, 5.0, 0.0),
+                -Vec4::Y,
                 10.0,
             )
             .is_none()
@@ -1438,13 +1402,13 @@ mod tests {
     fn ray_hits_rotated_mesh() {
         // Rotate the quad 90° about X: its plane normal becomes -Z.
         let mesh = quad_mesh(1.0);
-        let rotation = Quaternion::from_axis_angle(Vector4::UNIT_X, core::f32::consts::FRAC_PI_2);
-        let transform = Transform::from_quaternion(rotation, Vector4::ZERO);
+        let rotation = Quat::from_axis_angle_sdk(Vec4::X, core::f32::consts::FRAC_PI_2);
+        let transform = Transform::from_quat(rotation, Vec4::ZERO);
         let hit = raycast(
             mesh.as_ref(),
             &transform,
-            Vector4::from_xyz(0.0, 0.0, 5.0),
-            -Vector4::UNIT_Z,
+            Vec4::from_xyz(0.0, 0.0, 5.0),
+            -Vec4::Z,
             10.0,
         )
         .expect("ray must hit the rotated mesh");
@@ -1453,11 +1417,7 @@ mod tests {
             "fraction {}",
             hit.hit_fraction
         );
-        assert!(
-            hit.normal.dot3(Vec4::Z) > 0.9,
-            "normal {:?}",
-            hit.normal
-        );
+        assert!(hit.normal.dot3(Vec4::Z) > 0.9, "normal {:?}", hit.normal);
     }
 
     #[test]
@@ -1468,8 +1428,8 @@ mod tests {
         let hit = raycast(
             heightfield.as_ref(),
             &Transform::IDENTITY,
-            Vector4::from_xyz(1.5, 5.0, 1.5),
-            -Vector4::UNIT_Y,
+            Vec4::from_xyz(1.5, 5.0, 1.5),
+            -Vec4::Y,
             10.0,
         )
         .expect("ray must hit the flat height field");
@@ -1478,11 +1438,7 @@ mod tests {
             "fraction {}",
             hit.hit_fraction
         );
-        assert!(
-            hit.normal.dot3(Vec4::Y) > 0.9,
-            "normal {:?}",
-            hit.normal
-        );
+        assert!(hit.normal.dot3(Vec4::Y) > 0.9, "normal {:?}", hit.normal);
     }
 
     #[test]
@@ -1490,25 +1446,25 @@ mod tests {
         use crate::phys_shape::{CompoundShape, ShapeInstance};
         let compound: Arc<dyn Shape> = Arc::new(CompoundShape::new(vec![
             ShapeInstance::new(
-                Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 2.0, 0.0)),
-                sphere(1.0, Vector4::ZERO),
+                Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 2.0, 0.0)),
+                sphere(1.0, Vec4::ZERO),
             ),
             ShapeInstance::new(
-                Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(5.0, 2.0, 0.0)),
-                sphere(1.0, Vector4::ZERO),
+                Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(5.0, 2.0, 0.0)),
+                sphere(1.0, Vec4::ZERO),
             ),
         ]));
-        let transform = Transform::from_quaternion(
-            Quaternion::from_axis_angle(Vector4::UNIT_Z, core::f32::consts::FRAC_PI_2),
-            Vector4::from_xyz(10.0, 0.0, 0.0),
+        let transform = Transform::from_quat(
+            Quat::from_axis_angle_sdk(Vec4::Z, core::f32::consts::FRAC_PI_2),
+            Vec4::from_xyz(10.0, 0.0, 0.0),
         );
         // Child sphere at local (0,2,0) maps to world (8,0,0); a ray along -Z
         // from z=5 reaches its surface at z=1 (fraction 4).
         let hit = raycast(
             compound.as_ref(),
             &transform,
-            Vector4::from_xyz(8.0, 0.0, 5.0),
-            -Vector4::UNIT_Z,
+            Vec4::from_xyz(8.0, 0.0, 5.0),
+            -Vec4::Z,
             10.0,
         )
         .expect("ray must hit the rotated compound child");
@@ -1527,8 +1483,8 @@ mod tests {
             raycast(
                 mesh.as_ref(),
                 &Transform::IDENTITY,
-                Vector4::from_xyz(0.0, -5.0, 0.0),
-                Vector4::UNIT_Y,
+                Vec4::from_xyz(0.0, -5.0, 0.0),
+                Vec4::Y,
                 3.0,
             )
             .is_none()
@@ -1546,8 +1502,7 @@ mod tests {
             vec![[0, 1, 2]],
             0.0,
         );
-        let face_center =
-            (Vector4::ZERO + Vector4::UNIT_X + Vector4::UNIT_Y) * (1.0 / 3.0);
+        let face_center = (Vec4::ZERO + Vec4::X + Vec4::Y) * (1.0 / 3.0);
         assert_eq!(
             leaf_key_at_local_point(&hull, face_center),
             leaf_key::new(leaf_key::CONVEX_HULL_FACE, 0)
@@ -1555,26 +1510,26 @@ mod tests {
 
         let mesh = quad_mesh(2.0);
         assert_eq!(
-            leaf_key_at_local_point(mesh.as_ref(), Vector4::from_xyz(1.5, 0.0, -1.5)),
+            leaf_key_at_local_point(mesh.as_ref(), Vec4::from_xyz(1.5, 0.0, -1.5)),
             leaf_key::new(leaf_key::MESH, 0)
         );
 
         let heightfield = HeightFieldShape::new(4, 4, Vec4::ONE, vec![0.0; 16]).unwrap();
         assert_eq!(
-            leaf_key_at_local_point(&heightfield, Vector4::from_xyz(1.5, 0.0, 1.5)),
+            leaf_key_at_local_point(&heightfield, Vec4::from_xyz(1.5, 0.0, 1.5)),
             leaf_key::height_field(1, 1, 0)
         );
 
         use crate::phys_shape::ShapeInstance;
         let compound = CompoundShape::new(vec![
-            ShapeInstance::new(Transform::IDENTITY, sphere(1.0, Vector4::ZERO)),
+            ShapeInstance::new(Transform::IDENTITY, sphere(1.0, Vec4::ZERO)),
             ShapeInstance::new(
-                Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(5.0, 0.0, 0.0)),
-                sphere(1.0, Vector4::ZERO),
+                Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(5.0, 0.0, 0.0)),
+                sphere(1.0, Vec4::ZERO),
             ),
         ]);
         assert_eq!(
-            leaf_key_at_local_point(&compound, Vector4::from_xyz(1.0, 0.0, 0.0)),
+            leaf_key_at_local_point(&compound, Vec4::from_xyz(1.0, 0.0, 0.0)),
             leaf_key::compound_child(0, ShapeKey::INVALID)
         );
     }

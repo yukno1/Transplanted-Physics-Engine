@@ -12,7 +12,7 @@
 use glam::Vec4;
 
 use crate::base_math::{Transform, Vec4Ext};
-use crate::phys_shape::{Shape, to_vec4};
+use crate::phys_shape::Shape;
 
 use crate::phys_collide::support::{SupportVertex, support_vertex};
 
@@ -166,7 +166,7 @@ fn build_tetrahedron(
         }
     }
 
-    let center_direction = to_vec4(transform_a.translation) - to_vec4(transform_b.translation);
+    let center_direction = transform_a.translation - transform_b.translation;
     if center_direction.length3() > 1e-8 {
         let normalized = center_direction.normalize_or_zero3();
         for direction in [normalized, -normalized] {
@@ -256,7 +256,7 @@ fn sampled_penetration(
     transform_b: &Transform,
 ) -> Option<Penetration> {
     let mut directions = vec![Vec4::X, -Vec4::X, Vec4::Y, -Vec4::Y, Vec4::Z, -Vec4::Z];
-    let center_direction = to_vec4(transform_a.translation) - to_vec4(transform_b.translation);
+    let center_direction = transform_a.translation - transform_b.translation;
     if center_direction.length3() > 1e-8 {
         let normalized = center_direction.normalize_or_zero3();
         directions.push(normalized);
@@ -375,12 +375,12 @@ pub(crate) fn penetration_or_zero(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::{Quaternion, Vec4};
+    use crate::base_math::{Quat, Vec4};
     use crate::phys_shape::{BoxShape, Shape, SphereShape};
     use std::sync::Arc;
 
     fn translation(x: f32, y: f32, z: f32) -> Transform {
-        Transform::from_quaternion(Quaternion::IDENTITY, Vec4::from_xyz(x, y, z))
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(x, y, z))
     }
 
     #[test]

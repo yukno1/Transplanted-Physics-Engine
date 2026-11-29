@@ -13,8 +13,7 @@
 
 use std::fmt;
 
-use crate::base_math::{Transform, Vector4};
-use crate::phys_shape::to_vector4;
+use crate::base_math::{Transform, Vec4};
 use crate::phys_types::MotionType;
 use crate::phys_world::World;
 
@@ -26,6 +25,7 @@ use crate::phys_extensions::ragdoll_penetration::{
     BodyHierarchy, DetectionOutput, PenetrationInput, detect_and_resolve_penetration,
 };
 
+use crate::base_math::Vec4Ext;
 /// Ragdoll states mirroring the SDK's basic `hknpRagdollState::StateId`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RagdollState {
@@ -660,16 +660,10 @@ impl RagdollController {
             if self.bone_strengths.get(index).copied().unwrap_or(1.0) <= 0.0 {
                 continue;
             }
-            let linear = world
-                .body_linear_velocity(body)
-                .map(to_vector4)
-                .unwrap_or(Vector4::ZERO);
-            let angular = world
-                .body_angular_velocity(body)
-                .map(to_vector4)
-                .unwrap_or(Vector4::ZERO);
-            if !linear.all_equal3(Vector4::ZERO, linear_tolerance)
-                || !angular.all_equal3(Vector4::ZERO, angular_tolerance)
+            let linear = world.body_linear_velocity(body).unwrap_or(Vec4::ZERO);
+            let angular = world.body_angular_velocity(body).unwrap_or(Vec4::ZERO);
+            if !linear.all_equal3(Vec4::ZERO, linear_tolerance)
+                || !angular.all_equal3(Vec4::ZERO, angular_tolerance)
             {
                 return false;
             }
@@ -772,8 +766,7 @@ impl RagdollController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::{Quaternion, Transform, Vec4Ext, Vector4};
-    use glam::Vec4;
+    use crate::base_math::{Quat, Transform, Vec4, Vec4Ext};
     use crate::phys_body::BodyCinfo;
     use crate::phys_extensions::ragdoll::{RagdollData, RagdollLimits};
     use crate::phys_shape::{Shape, SphereShape};
@@ -799,9 +792,8 @@ mod tests {
                 .with_position(Vec4::from_xyz(1.0, 0.0, 0.0)),
         );
         let mut data = RagdollData::new();
-        let identity = Transform::from_quaternion(Quaternion::IDENTITY, Vector4::ZERO);
-        let offset =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(1.0, 0.0, 0.0));
+        let identity = Transform::from_quat(Quat::IDENTITY, Vec4::ZERO);
+        let offset = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(1.0, 0.0, 0.0));
         data.add_bone("root", None, Some(root), identity);
         data.bones[0].limits = RagdollLimits::default();
         data.add_bone("child", Some(0), Some(child), offset);
@@ -851,7 +843,7 @@ mod tests {
     #[test]
     fn timed_transition_fades_strength_then_enters_final_state() {
         let (mut world, ragdoll, _, _) = two_bone_world();
-        let identity = Transform::from_quaternion(Quaternion::IDENTITY, Vector4::ZERO);
+        let identity = Transform::from_quat(Quat::IDENTITY, Vec4::ZERO);
         let pose = vec![identity; 2];
         let mut controller = RagdollController::new(
             &mut world,
@@ -896,11 +888,9 @@ mod tests {
     #[test]
     fn keyframed_holds_exact_pose_and_powered_drives_below_full_strength() {
         let (mut world, ragdoll, root, child) = two_bone_world();
-        let identity = Transform::from_quaternion(Quaternion::IDENTITY, Vector4::ZERO);
-        let target =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 2.0, 0.0));
-        let child_offset =
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 1.0, 0.0));
+        let identity = Transform::from_quat(Quat::IDENTITY, Vec4::ZERO);
+        let target = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 2.0, 0.0));
+        let child_offset = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 1.0, 0.0));
         let pose = vec![target, child_offset];
         let mut controller = RagdollController::new(
             &mut world,
@@ -924,7 +914,7 @@ mod tests {
         controller.set_strength(0.5);
         let powered_pose = vec![
             target,
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(0.0, 2.0, 0.0)),
+            Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, 2.0, 0.0)),
         ];
         controller
             .step(&mut world, &powered_pose, identity, 1.0 / 60.0)

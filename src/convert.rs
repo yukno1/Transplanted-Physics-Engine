@@ -35,8 +35,6 @@ use crate::shape::{
 use crate::world::{World, WorldCinfo};
 
 use crate::base_math::Vec4Ext;
-use crate::shape::{to_quaternion, to_vector4};
-
 /// Errors raised while converting a generic `Value` tree to physics objects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConvertError {
@@ -225,9 +223,9 @@ fn as_transform(value: &Value, name: &'static str) -> Result<Transform, ConvertE
         .ok_or(ConvertError::MissingField("m_rotation"))?;
     let translation_value = field(record, &["m_translation", "translation"])
         .ok_or(ConvertError::MissingField("m_translation"))?;
-    Ok(Transform::from_quaternion(
-        to_quaternion(as_quaternion(rotation_value, "m_rotation")?),
-        to_vector4(as_vector(translation_value, "m_translation")?),
+    Ok(Transform::from_quat(
+        as_quaternion(rotation_value, "m_rotation")?,
+        as_vector(translation_value, "m_translation")?,
     ))
 }
 

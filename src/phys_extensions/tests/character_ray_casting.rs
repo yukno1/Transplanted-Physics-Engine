@@ -2,15 +2,15 @@
 
 use std::sync::Arc;
 
-use crate::base_math::Vector4 as V4;
+use crate::base_math::Vec4 as V4;
 use crate::base_math::Vec4Ext;
-use glam::Vec4 as G4;
 use crate::phys_body::BodyCinfo;
 use crate::phys_collide::query::leaf_key;
 use crate::phys_extensions::{RayCastingCharacterCinfo, get_character_params};
 use crate::phys_shape::{BoxShape, ConvexHullShape, MeshShape, Shape, SphereShape};
 use crate::phys_types::MotionType;
 use crate::phys_world::{World, WorldCinfo};
+use glam::Vec4 as G4;
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -34,7 +34,7 @@ fn scene() -> (World, crate::phys_types::BodyId) {
 }
 
 fn info(bump: f32) -> RayCastingCharacterCinfo {
-    RayCastingCharacterCinfo::new(V4::UNIT_X, 1.0, 1.0, 0.5, 1.0, bump)
+    RayCastingCharacterCinfo::new(V4::X, 1.0, 1.0, 0.5, 1.0, bump)
 }
 
 #[test]
@@ -56,8 +56,8 @@ fn step_ahead_increases_displacement_towards_the_step() {
         &BodyCinfo::new(box_shape(G4::from_xyz(0.5, 0.2, 0.5)))
             .with_position(G4::from_xyz(0.8, 0.1, 0.0)),
     );
-    let towards = get_character_params(&world, body, &info(0.4), V4::UNIT_X);
-    let away = get_character_params(&world, body, &info(0.4), -V4::UNIT_X);
+    let towards = get_character_params(&world, body, &info(0.4), V4::X);
+    let away = get_character_params(&world, body, &info(0.4), -V4::X);
     assert!(towards.has_support && away.has_support);
     assert!(
         towards.desired_displacement > away.desired_displacement,
@@ -69,14 +69,14 @@ fn step_ahead_increases_displacement_towards_the_step() {
 fn horizontal_obstacle_applies_bump_factor() {
     let (mut world, body) = scene();
     assert_eq!(
-        get_character_params(&world, body, &info(0.4), V4::UNIT_X).bump_factor,
+        get_character_params(&world, body, &info(0.4), V4::X).bump_factor,
         1.0
     );
     world.create_body(
         &BodyCinfo::new(box_shape(G4::from_xyz(0.1, 0.5, 0.5)))
             .with_position(G4::from_xyz(0.9, 0.5, 0.0)),
     );
-    let blocked = get_character_params(&world, body, &info(0.4), V4::UNIT_X);
+    let blocked = get_character_params(&world, body, &info(0.4), V4::X);
     assert_eq!(blocked.bump_factor, 0.4);
 }
 
@@ -94,8 +94,8 @@ fn steep_slope_is_reported_as_unclimbable() {
         vec![[0, 1, 2]],
     )) as Arc<dyn Shape>;
     world.create_body(&BodyCinfo::new(slope));
-    let info = RayCastingCharacterCinfo::new(V4::UNIT_X, 1.0, 1.0, 1.0, 0.1, 0.4);
-    let param = get_character_params(&world, body, &info, V4::UNIT_X);
+    let info = RayCastingCharacterCinfo::new(V4::X, 1.0, 1.0, 1.0, 0.1, 0.4);
+    let param = get_character_params(&world, body, &info, V4::X);
     assert!(!param.can_climb, "steep cast result: {param:?}");
     let _ = DT;
 }
@@ -134,7 +134,7 @@ fn ray_casting_is_deterministic_across_identical_stepped_worlds() {
         first.step(DT);
         second.step(DT);
     }
-    let first_param = get_character_params(&first, first_body, &info(0.4), V4::UNIT_X);
-    let second_param = get_character_params(&second, second_body, &info(0.4), V4::UNIT_X);
+    let first_param = get_character_params(&first, first_body, &info(0.4), V4::X);
+    let second_param = get_character_params(&second, second_body, &info(0.4), V4::X);
     assert_eq!(first_param, second_param);
 }

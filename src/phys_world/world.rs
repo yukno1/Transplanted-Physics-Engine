@@ -7,7 +7,6 @@ use std::sync::Arc;
 use crate::base_math::{
     DVec4, Mat3, Mat3Ext, PreciseTransform, Quat, QuatExt, Transform, Vec4, Vec4Ext,
 };
-use glam::Vec3;
 use crate::base_thread::{TaskExecutor, ThreadPool, WorkStealingPool};
 use crate::phys_body::{
     Body, BodyCinfo, BodyManager, Motion, MotionManager, inverse_inertia_is_diagonal,
@@ -17,10 +16,7 @@ use crate::phys_collide::{
     BodyAabb, BroadPhase, BroadPhaseConfig, CollisionFilter, closest_points,
     collide_with_tolerance, leaf_key_at_local_point,
 };
-use crate::phys_shape::{
-    MassConfig, MassDistribution, MassProperties, Shape, ShapeMassCache, to_mat3, to_quat,
-    to_quaternion, to_vec4, to_vector4,
-};
+use crate::phys_shape::{MassConfig, MassDistribution, MassProperties, Shape, ShapeMassCache};
 use crate::phys_solver::{
     BallAndSocketJoint, ContactConstraint, ContactImpulse, FixedJoint, HingeJoint, HingeLimits,
     HingeMotor, JointConstraint, JointImpulse, PointToPlaneJoint, PrismaticJoint, PrismaticMotor,
@@ -28,6 +24,7 @@ use crate::phys_solver::{
     WheelJoint, WheelSuspension, contact_tangents,
 };
 use crate::phys_types::{BodyId, CollisionFlags, ConstraintId, MotionId, MotionType, ShapeKey};
+use glam::Vec3;
 
 use crate::phys_world::cache::{ContactImpulseCache, ContactKey};
 use crate::phys_world::constraint::{
@@ -65,19 +62,19 @@ use crate::phys_world::{
 /// 保持 legacy，见 docs/refactor-glam-plan.md Phase 3 惯例①）。
 #[inline]
 fn transform_point_glam(transform: &Transform, point: Vec4) -> Vec4 {
-    to_vec4(transform.transform_point(to_vector4(point)))
+    transform.transform_point(point)
 }
 
 /// [`transform_point_glam`] 的逆变换版本。
 #[inline]
 fn inverse_transform_point_glam(transform: &Transform, point: Vec4) -> Vec4 {
-    to_vec4(transform.inverse_transform_point(to_vector4(point)))
+    transform.inverse_transform_point(point)
 }
 
-/// legacy `Matrix3::rotate` 的 glam 包装（列乘分量顺序逐位不变）。
+/// legacy `Mat3::rotate` 的 glam 包装（列乘分量顺序逐位不变）。
 #[inline]
-fn rotate_glam(rotation: &crate::base_math::Matrix3, v: Vec4) -> Vec4 {
-    to_vec4(rotation.rotate(to_vector4(v)))
+fn rotate_glam(rotation: &crate::base_math::Mat3, v: Vec4) -> Vec4 {
+    rotation.rotate_sdk(v)
 }
 
 /// Per-body deactivation state (the world's deactivation-manager subset).
@@ -645,11 +642,11 @@ impl World {
                 continue;
             };
             let transform = body_properties.0;
-            let new_position = to_vec4(transform.translation);
+            let new_position = transform.translation;
             let mut detached = Motion::new(
                 motion.motion_type,
                 new_position,
-                Quat::from_matrix_sdk(to_mat3(&transform.rotation)),
+                Quat::from_matrix_sdk(transform.rotation),
                 motion.linear_velocity
                     + motion
                         .angular_velocity
@@ -739,7 +736,7 @@ impl World {
             volume: 0.0,
             mass: body.mass,
             // 过渡期边界：`Body::transform` 仍为 legacy（Phase 3 后续步骤迁移）。
-            center_of_mass: to_vec4(body.transform.translation),
+            center_of_mass: body.transform.translation,
             inertia_tensor,
             major_axis_space: Quat::IDENTITY,
         })
@@ -823,11 +820,8 @@ impl World {
         }
         if let Some(body) = self.bodies.get_mut(body_id) {
             body.inverse_inertia = inverse;
-            body.inverse_inertia_world = Mat3::from_diagonal(Vec3::new(
-                inverse.x,
-                inverse.y,
-                inverse.z,
-            ));
+            body.inverse_inertia_world =
+                Mat3::from_diagonal(Vec3::new(inverse.x, inverse.y, inverse.z));
             body.mass_version = body.mass_version.wrapping_add(1);
         }
         self.emit_mass_change(body_id, MassChangeReason::InverseInertiaSet, old);
@@ -1934,8 +1928,8 @@ impl World {
                     let q_b = transform_b.rotation_quaternion();
                     // Rotation of B in A's frame, and the error rotation that
                     // applied to A would restore the bound orientation.
-                    let relative = q_a.inverse_mul(q_b);
-                    let error = relative.mul_inverse(to_quaternion(info.relative_orientation));
+                    let relative = q_a.inverse_mul_sdk(q_b);
+                    let error = relative.mul_inverse_sdk(info.relative_orientation);
                     result.push((
                         slot_index,
                         JointConstraint::Fixed(FixedJoint {
@@ -1948,8 +1942,10 @@ impl World {
                     ));
                 }
                 WorldJoint::Ragdoll(info) => {
-                    let twist_a = unit_vector(rotate_glam(&transform_a.rotation, info.twist_axis_a));
-                    let twist_b = unit_vector(rotate_glam(&transform_b.rotation, info.twist_axis_b));
+                    let twist_a =
+                        unit_vector(rotate_glam(&transform_a.rotation, info.twist_axis_a));
+                    let twist_b =
+                        unit_vector(rotate_glam(&transform_b.rotation, info.twist_axis_b));
                     let swing_angle = twist_a.dot3(twist_b).clamp(-1.0, 1.0).acos();
                     // Reference axes perpendicular to the twist axis define the
                     // twist zero; degenerate reference axes fall back to a
@@ -1965,7 +1961,8 @@ impl World {
                     let twist_angle = twist_a
                         .dot3(plane_a.cross3(plane_b))
                         .atan2(plane_a.dot3(plane_b));
-                    let plane_axis_b = unit_vector(rotate_glam(&transform_b.rotation, info.plane_axis_b));
+                    let plane_axis_b =
+                        unit_vector(rotate_glam(&transform_b.rotation, info.plane_axis_b));
                     let (plane_enabled, plane_angle, plane_min, plane_max) = match info.plane_limits
                     {
                         Some((sdk_min, sdk_max)) => (
@@ -2000,8 +1997,10 @@ impl World {
                     ));
                 }
                 WorldJoint::SixDof(info) => {
-                    let twist_a = unit_vector(rotate_glam(&transform_a.rotation, info.twist_axis_a));
-                    let twist_b = unit_vector(rotate_glam(&transform_b.rotation, info.twist_axis_b));
+                    let twist_a =
+                        unit_vector(rotate_glam(&transform_a.rotation, info.twist_axis_a));
+                    let twist_b =
+                        unit_vector(rotate_glam(&transform_b.rotation, info.twist_axis_b));
                     let pivot_a = transform_point_glam(&transform_a, info.pivot_a);
                     let pivot_b = transform_point_glam(&transform_b, info.pivot_b);
                     // Constraint-frame columns are `[twist, plane, twist×plane]`,
@@ -2074,8 +2073,8 @@ impl World {
                 WorldJoint::Prismatic(info) => {
                     let q_a = transform_a.rotation_quaternion();
                     let q_b = transform_b.rotation_quaternion();
-                    let relative = q_a.inverse_mul(q_b);
-                    let error = relative.mul_inverse(to_quaternion(info.relative_orientation));
+                    let relative = q_a.inverse_mul_sdk(q_b);
+                    let error = relative.mul_inverse_sdk(info.relative_orientation);
                     let axis_a = unit_vector(rotate_glam(&transform_a.rotation, info.axis_a));
                     let pivot_a = transform_point_glam(&transform_a, info.pivot_a);
                     let pivot_b = transform_point_glam(&transform_b, info.pivot_b);
@@ -2129,9 +2128,10 @@ impl World {
                             body_b: index_b,
                             pivot_a: transform_point_glam(&transform_a, info.pivot_a),
                             pivot_b: transform_point_glam(&transform_b, info.pivot_b),
-                            plane_normal: unit_vector(
-                                rotate_glam(&transform_b.rotation, info.plane_normal_b),
-                            ),
+                            plane_normal: unit_vector(rotate_glam(
+                                &transform_b.rotation,
+                                info.plane_normal_b,
+                            )),
                             min_distance: info.min_distance,
                             max_distance: info.max_distance,
                         }),
@@ -2237,10 +2237,7 @@ impl World {
             return false;
         };
         let rotation = body.transform.rotation_quaternion();
-        self.set_body_transform(
-            body_id,
-            Transform::from_quaternion(rotation, to_vector4(position)),
-        )
+        self.set_body_transform(body_id, Transform::from_quat(rotation, position))
     }
 
     /// Current f64 world origin (`hkWorldShiftUtil` origin subset).
@@ -2279,10 +2276,7 @@ impl World {
             (position.y - self.world_origin.y) as f32,
             (position.z - self.world_origin.z) as f32,
         );
-        self.set_body_transform(
-            body_id,
-            Transform::from_quaternion(rotation, to_vector4(local)),
-        )
+        self.set_body_transform(body_id, Transform::from_quat(rotation, local))
     }
 
     /// Move the world origin by `offset`, keeping body/motion transforms small.
@@ -2303,7 +2297,7 @@ impl World {
             }
         }
         for body in self.bodies.iter_mut() {
-            body.transform.translation += to_vector4(shift);
+            body.transform.translation += shift;
             body.refresh_aabb();
         }
         true
@@ -2428,7 +2422,7 @@ impl World {
     pub fn body_position(&self, body_id: BodyId) -> Option<Vec4> {
         self.bodies
             .get(body_id)
-            .map(|body| to_vec4(body.transform.translation))
+            .map(|body| body.transform.translation)
     }
 
     /// A body's cached world AABB.
@@ -2735,7 +2729,7 @@ impl World {
             solver_bodies.push(SolverBody::new_with_inertia_matrix(
                 inverse_mass,
                 inverse_inertia_world,
-                to_vec4(body.transform.translation),
+                body.transform.translation,
                 linear_velocity,
                 angular_velocity,
             ));
@@ -3145,15 +3139,11 @@ impl World {
             return (
                 leaf_key_at_local_point(
                     body_a.shape.as_ref(),
-                    body_a
-                        .transform
-                        .inverse_transform_point(crate::phys_shape::to_vector4(result.point_a)),
+                    body_a.transform.inverse_transform_point(result.point_a),
                 ),
                 leaf_key_at_local_point(
                     body_b.shape.as_ref(),
-                    body_b
-                        .transform
-                        .inverse_transform_point(crate::phys_shape::to_vector4(result.point_b)),
+                    body_b.transform.inverse_transform_point(result.point_b),
                 ),
             );
         }
@@ -3161,8 +3151,8 @@ impl World {
         // Non-convex shapes have no GJK witness. Their centres still give a
         // deterministic local point from which the shared resolver can choose
         // the nearest leaf for diagnostic trigger events.
-        let centre_a = body_a.transform.transform_point(to_vector4(Vec4::ZERO));
-        let centre_b = body_b.transform.transform_point(to_vector4(Vec4::ZERO));
+        let centre_a = body_a.transform.transform_point(Vec4::ZERO);
+        let centre_b = body_b.transform.transform_point(Vec4::ZERO);
         (
             leaf_key_at_local_point(
                 body_a.shape.as_ref(),
@@ -3367,12 +3357,10 @@ impl World {
                 let motion = self.motions.get(body.motion_id);
                 BodySnapshot {
                     body: body.id,
-                    position: to_vec4(body.transform.translation),
+                    position: body.transform.translation,
                     orientation: motion
                         .map(|motion| motion.orientation)
-                        .unwrap_or_else(|| {
-                            to_quat(body.transform.rotation_quaternion())
-                        }),
+                        .unwrap_or_else(|| body.transform.rotation_quaternion()),
                     linear_velocity: motion
                         .map(|motion| motion.linear_velocity)
                         .unwrap_or(Vec4::ZERO),
@@ -3442,16 +3430,16 @@ fn hinge_angle(axis_a: Vec4, axis_b: Vec4, twist_a: Vec4, twist_b: Vec4) -> f32 
 /// World-space axis-angle rotation-error vector of a quaternion: rotating a
 /// body by this vector restores the bound orientation. Zero when aligned.
 ///
-/// 接收 legacy `Quaternion`（`rotation_quaternion()`/`mul_inverse` 链路），
+/// 接收 legacy `Quat`（`rotation_quaternion()`/`mul_inverse` 链路），
 /// 返回 glam `Vec4`；内部保持 SDK 标量运算顺序。
-fn orientation_error_vector(error: crate::base_math::Quaternion) -> Vec4 {
-    let imag = error.imag();
+fn orientation_error_vector(error: crate::base_math::Quat) -> Vec4 {
+    let imag = error.imag_sdk();
     let sin_half = imag.length3();
     if sin_half <= 1e-8 {
         return Vec4::ZERO;
     }
     let axis = Vec4::from_xyz(imag.x / sin_half, imag.y / sin_half, imag.z / sin_half);
-    axis * error.angle()
+    axis * error.angle_sdk()
 }
 
 /// Normalize a direction, falling back to `+X` for a degenerate input.
@@ -3471,11 +3459,7 @@ fn perpendicular_reference(axis: Vec4, reference: Vec4) -> Vec4 {
     if component.length3() > 1e-10 {
         return unit_vector(component);
     }
-    let helper = if axis.x.abs() < 0.9 {
-        Vec4::X
-    } else {
-        Vec4::Y
-    };
+    let helper = if axis.x.abs() < 0.9 { Vec4::X } else { Vec4::Y };
     unit_vector(axis.cross3(helper))
 }
 
@@ -3500,7 +3484,8 @@ pub(crate) fn collide_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_math::{Quaternion, Vector4};
+    use crate::base_math::Vec4Ext;
+    use crate::base_math::{Quat, Vec4};
     use crate::phys_shape::{BoxShape, Shape, SphereShape};
     use crate::phys_types::{BodyQualityId, MaterialId, ShapeType};
     use crate::phys_world::constraint::{
@@ -3508,8 +3493,6 @@ mod tests {
         PrismaticPositionMotorCinfo, PrismaticSpringMotorCinfo,
     };
     use glam::Vec3A;
-    use glam::Vec4;
-    use crate::base_math::Vec4Ext;
     use std::f32::consts::FRAC_PI_2;
     use std::sync::{Arc, Mutex};
 
@@ -3595,8 +3578,8 @@ mod tests {
                 .with_position(Vec4::from_xyz(0.0, 100.0, 0.0))
                 .with_linear_velocity(Vec4::from_xyz(1.0, 0.0, 0.0)),
         );
-        let dynamic_id =
-            world.create_body(&dynamic_cinfo(1.0).with_linear_velocity(Vec4::from_xyz(1.0, 0.0, 0.0)));
+        let dynamic_id = world
+            .create_body(&dynamic_cinfo(1.0).with_linear_velocity(Vec4::from_xyz(1.0, 0.0, 0.0)));
 
         world.step(0.5);
         assert_eq!(world.step_count(), 1);
@@ -3607,7 +3590,7 @@ mod tests {
             static_body
                 .transform
                 .translation
-                .all_equal3(Vector4::from_xyz(100.0, 0.0, 0.0), 1e-6)
+                .all_equal3(Vec4::from_xyz(100.0, 0.0, 0.0), 1e-6)
         );
 
         let keyframed_body = world.body(keyframed_id).unwrap();
@@ -3615,7 +3598,7 @@ mod tests {
             keyframed_body
                 .transform
                 .translation
-                .all_equal3(Vector4::from_xyz(0.0, 100.0, 0.0), 1e-6)
+                .all_equal3(Vec4::from_xyz(0.0, 100.0, 0.0), 1e-6)
         );
 
         let dynamic_body = world.body(dynamic_id).unwrap();
@@ -3623,7 +3606,7 @@ mod tests {
             dynamic_body
                 .transform
                 .translation
-                .all_equal3(Vector4::from_xyz(0.5, 0.0, 0.0), 1e-6)
+                .all_equal3(Vec4::from_xyz(0.5, 0.0, 0.0), 1e-6)
         );
         assert!(
             world
@@ -3642,16 +3625,16 @@ mod tests {
         );
         world.step(1.0);
         let body = world.body(id).unwrap();
-        let mapped = body.transform.transform_point(Vector4::UNIT_X);
-        assert!(mapped.all_equal3(Vector4::UNIT_Y, 1e-5));
+        let mapped = body.transform.transform_point(Vec4::X);
+        assert!(mapped.all_equal3(Vec4::Y, 1e-5));
         assert!((body.transform.rotation_quaternion().length() - 1.0).abs() < 1e-5);
     }
 
     #[test]
     fn gravity_accelerates_dynamic_body() {
         let mut world = World::new(WorldCinfo::new());
-        let id = world
-            .create_body(&dynamic_cinfo(1.0).with_position(Vec4::from_xyz(0.0, 100.0, 0.0)));
+        let id =
+            world.create_body(&dynamic_cinfo(1.0).with_position(Vec4::from_xyz(0.0, 100.0, 0.0)));
         world.step(0.5);
         let velocity = world.body_linear_velocity(id).unwrap();
         assert!((velocity.y + 9.81 * 0.5).abs() < 1e-4, "vy {}", velocity.y);
@@ -3715,16 +3698,13 @@ mod tests {
         let dynamic_id = world.create_body(&dynamic_cinfo(1.0));
 
         assert!(world.set_body_linear_velocity(dynamic_id, Vec4::Y));
-        assert_eq!(
-            world.body_linear_velocity(dynamic_id),
-            Some(Vec4::Y)
-        );
+        assert_eq!(world.body_linear_velocity(dynamic_id), Some(Vec4::Y));
         assert!(!world.set_body_linear_velocity(static_id, Vec4::Y));
         assert_eq!(world.body_linear_velocity(static_id), Some(Vec4::ZERO));
 
         assert!(world.set_body_transform(
             dynamic_id,
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(3.0, 0.0, 0.0))
+            Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(3.0, 0.0, 0.0))
         ));
         assert!(
             world
@@ -3866,15 +3846,12 @@ mod tests {
         // The joint is frictionless, so the pendulum keeps swinging; the test
         // verifies the constraint holds the world pivots coincident and that
         // the bob swings below the anchor.
-        let pivot_a_world = Vector4::from_xyz(anchor.x, anchor.y, anchor.z) + Vector4::UNIT_X;
+        let pivot_a_world = Vec4::from_xyz(anchor.x, anchor.y, anchor.z) + Vec4::X;
         let mut max_pivot_error = 0.0f32;
         let mut min_height_below_anchor = 0.0f32;
         for _ in 0..240 {
             world.step(1.0 / 60.0);
-            let pivot_b_world = world
-                .body_transform(bob)
-                .unwrap()
-                .transform_point(-Vector4::UNIT_X);
+            let pivot_b_world = world.body_transform(bob).unwrap().transform_point(-Vec4::X);
             max_pivot_error = max_pivot_error.max((pivot_b_world - pivot_a_world).length3());
             let delta = world.body_position(bob).unwrap() - anchor;
             min_height_below_anchor = min_height_below_anchor.min(delta.y);
@@ -3980,8 +3957,7 @@ mod tests {
     #[test]
     fn hinge_joint_spins_about_the_axis() {
         let mut world = World::new(WorldCinfo::new().with_gravity(Vec4::ZERO));
-        let hub =
-            world.create_body(&BodyCinfo::new(sphere_shape(0.5)).with_position(Vec4::ZERO));
+        let hub = world.create_body(&BodyCinfo::new(sphere_shape(0.5)).with_position(Vec4::ZERO));
         let arm = world.create_body(
             &BodyCinfo::new(sphere_shape(0.5))
                 .with_motion_type(MotionType::Dynamic)
@@ -4012,8 +3988,7 @@ mod tests {
     }
 
     fn hinged_arm(world: &mut World) -> (BodyId, BodyId, ConstraintId) {
-        let hub =
-            world.create_body(&BodyCinfo::new(sphere_shape(0.5)).with_position(Vec4::ZERO));
+        let hub = world.create_body(&BodyCinfo::new(sphere_shape(0.5)).with_position(Vec4::ZERO));
         let arm = world.create_body(
             &BodyCinfo::new(sphere_shape(0.5))
                 .with_motion_type(MotionType::Dynamic)
@@ -4058,9 +4033,9 @@ mod tests {
         // Start the arm 0.4 rad past the upper bound of ±0.2.
         world.set_body_transform(
             arm,
-            Transform::from_quaternion(
-                Quaternion::from_axis_angle(Vector4::UNIT_Z, 0.6),
-                Vector4::from_xyz(2.0, 0.0, 0.0),
+            Transform::from_quat(
+                Quat::from_axis_angle_sdk(Vec4::Z, 0.6),
+                Vec4::from_xyz(2.0, 0.0, 0.0),
             ),
         );
         let limits = HingeLimitsCinfo::new(-0.2, 0.2);
@@ -4146,12 +4121,12 @@ mod tests {
     }
 
     /// World-space twist axis of a body for ragdoll tests (`+X` local).
-    fn world_twist_axis(world: &World, body: BodyId) -> Vector4 {
+    fn world_twist_axis(world: &World, body: BodyId) -> Vec4 {
         world
             .body_transform(body)
             .expect("live body")
             .rotation
-            .rotate(Vector4::UNIT_X)
+            .rotate_sdk(Vec4::X)
     }
 
     #[test]
@@ -4185,10 +4160,7 @@ mod tests {
         // Start the child outside the cone: 0.5 rad vs a 0.2 rad limit.
         world.set_body_transform(
             child,
-            Transform::from_quaternion(
-                Quaternion::from_axis_angle(Vector4::UNIT_Z, 0.5),
-                Vector4::ZERO,
-            ),
+            Transform::from_quat(Quat::from_axis_angle_sdk(Vec4::Z, 0.5), Vec4::ZERO),
         );
 
         let initial = world_twist_axis(&world, child).dot3(world_twist_axis(&world, parent));
@@ -4446,13 +4418,8 @@ mod tests {
             Vec4::ZERO,
             Vec4::ZERO,
         ));
-        let second = world.create_spring_constraint(&SpringCinfo::new(
-            b,
-            c,
-            Vec4::ZERO,
-            Vec4::ZERO,
-            1.0,
-        ));
+        let second =
+            world.create_spring_constraint(&SpringCinfo::new(b, c, Vec4::ZERO, Vec4::ZERO, 1.0));
         let attached: Vec<_> = world.constraints_of_body(b).map(|(id, _)| id).collect();
         assert_eq!(attached, vec![first, second]);
         assert_eq!(world.constraints_of_body(a).count(), 1);
@@ -4743,7 +4710,7 @@ mod tests {
         // compressed start.
         world.set_body_transform(
             slider,
-            Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(-2.0, 0.0, 0.0)),
+            Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(-2.0, 0.0, 0.0)),
         );
 
         for _ in 0..300 {
@@ -4769,9 +4736,9 @@ mod tests {
             );
             world.set_body_transform(
                 arm,
-                Transform::from_quaternion(
-                    Quaternion::from_axis_angle(Vector4::UNIT_Z, 0.3),
-                    Vector4::from_xyz(2.0, 0.0, 0.0),
+                Transform::from_quat(
+                    Quat::from_axis_angle_sdk(Vec4::Z, 0.3),
+                    Vec4::from_xyz(2.0, 0.0, 0.0),
                 ),
             );
             for _ in 0..120 {
@@ -4899,12 +4866,7 @@ mod tests {
         );
         let a = world.create_body(&dynamic_cinfo(0.5));
         let b = world.create_body(&dynamic_cinfo(0.5));
-        world.create_ball_socket_constraint(&BallAndSocketCinfo::new(
-            a,
-            b,
-            Vec4::ZERO,
-            Vec4::ZERO,
-        ));
+        world.create_ball_socket_constraint(&BallAndSocketCinfo::new(a, b, Vec4::ZERO, Vec4::ZERO));
         for _ in 0..12 {
             world.step(1.0 / 60.0);
         }
@@ -5091,9 +5053,8 @@ mod tests {
         use crate::phys_world::events::TriggerStatus;
 
         let mut world = World::new(WorldCinfo::new().with_gravity(Vec4::ZERO));
-        let trigger = world.create_body(
-            &BodyCinfo::new(box_shape(Vec4::splat(1.0))).with_position(Vec4::ZERO),
-        );
+        let trigger = world
+            .create_body(&BodyCinfo::new(box_shape(Vec4::splat(1.0))).with_position(Vec4::ZERO));
         let other = world.create_body(
             &BodyCinfo::new(box_shape(Vec4::splat(0.5)))
                 .with_position(Vec4::from_xyz(0.5, 0.0, 0.0)),

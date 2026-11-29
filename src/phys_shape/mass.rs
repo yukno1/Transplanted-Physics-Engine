@@ -246,21 +246,16 @@ impl MassProperties {
     /// Transform local properties by a rigid transform (`R I Rᵀ`).
     pub fn transformed(&self, transform: &Transform) -> Self {
         // 过渡期：`Transform` 仍为 legacy 类型（步骤 3 迁移），此处逐位转换。
-        let rotation = crate::phys_shape::to_mat3(&transform.rotation);
+        let rotation = transform.rotation;
         let inertia = rotation
             .mul_mat_sdk(self.inertia_tensor)
             .mul_mat_sdk(rotation.transpose());
         Self {
             volume: self.volume,
             mass: self.mass,
-            center_of_mass: crate::phys_shape::to_vec4(transform.transform_point(
-                crate::phys_shape::to_vector4(self.center_of_mass),
-            )),
+            center_of_mass: transform.transform_point(self.center_of_mass),
             inertia_tensor: inertia,
-            major_axis_space: quat_mul(
-                Quat::from_matrix_sdk(rotation),
-                self.major_axis_space,
-            ),
+            major_axis_space: quat_mul(Quat::from_matrix_sdk(rotation), self.major_axis_space),
         }
     }
 
@@ -356,8 +351,7 @@ mod tests {
         let scaled = unit.with_mass(6.0).unwrap();
         assert_eq!(scaled.mass, 6.0);
         assert!(
-            (scaled.inertia_tensor.element_sdk(0, 0) / unit.inertia_tensor.element_sdk(0, 0)
-                - 3.0)
+            (scaled.inertia_tensor.element_sdk(0, 0) / unit.inertia_tensor.element_sdk(0, 0) - 3.0)
                 .abs()
                 < 1e-6
         );

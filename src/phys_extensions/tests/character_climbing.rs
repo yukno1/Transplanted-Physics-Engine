@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::base_math::Vector4 as V4;
+use crate::base_math::Vec4 as V4;
 use crate::base_math::Vec4Ext;
-use glam::Vec4 as G4;
 use crate::phys_extensions::{
     CharacterContext, CharacterInput, CharacterOutput, CharacterStateManager, CharacterStateType,
     SupportedState, SurfaceInfo, TriggerEvent, TriggerStatus, TriggerTracker,
@@ -12,6 +11,7 @@ use crate::phys_extensions::{
 use crate::phys_shape::{BoxShape, Shape};
 use crate::phys_types::{MotionType, ShapeKey};
 use crate::phys_world::{QueryFilter, World, WorldCinfo};
+use glam::Vec4 as G4;
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -21,7 +21,7 @@ fn input(surface: SurfaceInfo, at_ladder: bool) -> CharacterInput {
         input_ud: 1.0,
         want_jump: false,
         at_ladder,
-        up: V4::UNIT_Y,
+        up: V4::Y,
         forward: V4::from_xyz(0.0, 0.0, 1.0),
         surface_info: surface,
         delta_time: DT,
@@ -51,7 +51,7 @@ fn new_context(initial: CharacterStateType) -> CharacterContext {
 fn c1_ground_and_air_enter_climbing_when_at_ladder() {
     let mut context = new_context(CharacterStateType::OnGround);
     let mut output = CharacterOutput::default();
-    let mut grounded = input(supported(V4::UNIT_X), true);
+    let mut grounded = input(supported(V4::X), true);
     grounded.velocity = V4::from_xyz(0.0, 1.0, 0.0);
 
     context.update(&grounded, &mut output);
@@ -73,7 +73,7 @@ fn c1_ground_and_air_enter_climbing_when_at_ladder() {
 fn c2_climbing_jump_pushes_away_along_ladder_normal() {
     let mut context = new_context(CharacterStateType::Climbing);
     context.set_filter_enable(false);
-    let mut jumping = input(supported(V4::UNIT_X), true);
+    let mut jumping = input(supported(V4::X), true);
     jumping.want_jump = true;
     jumping.velocity = V4::from_xyz(1.0, 2.0, 3.0);
     let mut output = CharacterOutput::default();

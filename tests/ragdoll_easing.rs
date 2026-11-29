@@ -7,11 +7,12 @@ use proton::extensions::{
     DEFAULT_EASING_DURATION, LimitSnapshot, Ragdoll, RagdollController, RagdollControllerCinfo,
     RagdollData, RagdollError, RagdollState,
 };
-use proton::math::{Quaternion, Transform, Vector4, Vec4, Vec4Ext};
+use proton::math::{Quat, Transform, Vec4, Vec4Ext};
 use proton::np_types::{ConstraintId, MotionType};
 use proton::shape::{Shape, SphereShape};
 use proton::world::{World, WorldCinfo, WorldJoint};
 
+use proton::math::QuatExt;
 fn chain(world: &mut World) -> (Ragdoll, proton::np_types::BodyId, ConstraintId) {
     let shape = || Arc::new(SphereShape::new(Vec4::ZERO, 0.25)) as Arc<dyn Shape>;
     let root = world.create_body(
@@ -31,7 +32,7 @@ fn chain(world: &mut World) -> (Ragdoll, proton::np_types::BodyId, ConstraintId)
         "child",
         Some(0),
         Some(child),
-        Transform::from_quaternion(Quaternion::IDENTITY, Vector4::from_xyz(1.0, 0.0, 0.0)),
+        Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(1.0, 0.0, 0.0)),
     );
     let ragdoll = Ragdoll::create(world, &data).expect("ragdoll");
     let id = ragdoll.constraints()[1].expect("child joint");
@@ -46,9 +47,9 @@ fn limits(world: &World, id: ConstraintId) -> (f32, f32, f32) {
 }
 
 fn rotated_child() -> Transform {
-    Transform::from_quaternion(
-        Quaternion::from_axis_angle(Vector4::UNIT_Z, core::f32::consts::FRAC_PI_3),
-        Vector4::from_xyz(1.0, 0.0, 0.0),
+    Transform::from_quat(
+        Quat::from_axis_angle_sdk(Vec4::Z, core::f32::consts::FRAC_PI_3),
+        Vec4::from_xyz(1.0, 0.0, 0.0),
     )
 }
 

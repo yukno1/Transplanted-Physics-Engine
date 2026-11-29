@@ -193,8 +193,7 @@ impl Shape for ConvexHullShape {
                 continue;
             }
             let sum = pa + pb + pc;
-            let squares =
-                outer_product(pa, pa) + outer_product(pb, pb) + outer_product(pc, pc);
+            let squares = outer_product(pa, pa) + outer_product(pb, pb) + outer_product(pc, pc);
             signed_volume += tetra_volume;
             center_integral += sum * (tetra_volume / 4.0);
             second_moment += (outer_product(sum, sum) + squares) * (tetra_volume / 20.0);
@@ -342,7 +341,8 @@ mod tests {
 
     #[test]
     fn point_cloud_lower_dimension_has_unknown_volume() {
-        let hull = ConvexHullShape::from_points(vec![Vec4::ZERO, Vec4::new(1.0, 0.0, 0.0, 0.0)], 0.0);
+        let hull =
+            ConvexHullShape::from_points(vec![Vec4::ZERO, Vec4::new(1.0, 0.0, 0.0, 0.0)], 0.0);
         assert_eq!(hull.volume(), None);
         assert!(!hull.flags().contains(ShapeFlags::IS_CONVEX_POLYTOPE_SHAPE));
     }

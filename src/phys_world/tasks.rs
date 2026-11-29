@@ -17,7 +17,6 @@
 use std::sync::{Arc, Mutex};
 
 use crate::base_math::{Transform, Vec4, Vec4Ext};
-use crate::phys_shape::{to_vec4, to_vector4};
 use crate::base_thread::{Priority, TaskExecutor, TaskGraph};
 use crate::phys_solver::{ContactConstraint, ContactImpulse, Solver, SolverBody, contact_tangents};
 use crate::phys_types::{BodyId, MotionId};
@@ -171,9 +170,7 @@ fn finalize_contact_rows_chunk(
             chunk.contact_keys.push(ContactKey {
                 body_a: group.body_a,
                 body_b: group.body_b,
-                local_point_b: to_vec4(
-                    group.transform_b.inverse_transform_point(to_vector4(point.position)),
-                ),
+                local_point_b: group.transform_b.inverse_transform_point(point.position),
                 normal,
             });
             chunk.contact_impulses.push(ContactImpulse {
