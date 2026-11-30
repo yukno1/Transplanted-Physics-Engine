@@ -51,7 +51,6 @@
 //!
 //! use proton::body::BodyCinfo;
 //! use proton::extensions::vehicle::{DriverInput, VehicleInstance, VehicleSetup, WheelSetup};
-//! use proton::math::Vec4;
 //! use proton::math::{Vec4, Vec4Ext};
 //! use proton::np_types::MotionType;
 //! use proton::shape::{BoxShape, Shape};
