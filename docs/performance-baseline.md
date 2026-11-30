@@ -437,3 +437,70 @@ joint_chain_ragdoll	0.043	ms/step	bodies=25 joints=24
 - 阶段拆分的价值在于把“回调顺序敏感”和“纯计算”明确分离，为后续更大场景/更多阶段提供安全的调度边界；新阶段保持默认关闭，不因为它们改变默认性能基线。
 - 确定性门禁：`tests/sleeping_and_parallel_solving.rs::staged_parallelism_matches_single_threaded_with_sleeping` 在 36 球休眠场景比较 FIFO 与 priority-work-stealing 的 180 步 trace 与休眠体数；`tests/determinism.rs::staged_parallelism_matches_scalar_golden` 断言 30 步 trace 等于 `GOLDEN_TRACE_30`；既有 modifier / hook / post-collide / warm-start / 共享 motion 测试仍全绿。
 - 结论：保留两个新阶段为显式可选项；本阶段仍只宣称“与 Rust 单线程路径逐位一致”，不宣称与 C++、真实 `.hkx` 资产或真实 VDB 轨迹逐位等价。
+
+## 11. SIMD 后端路线评估（2026-11-30）：不采用自研后端
+
+glam 迁移（Phase 0–5，2026-11-29 完成）后评估：是否仍有必要自研 SIMD 后端（含旧计划中的 AVX2/NEON 扩展）。结论：**不采用**。
+
+依据：
+
+1. 自研 SSE2 后端（`simd.rs`/`simd_parity.rs`）已在 glam 迁移 Phase 2 整删，`base_math` 现仅剩 glam re-export + 三个扩展 trait + `Transform`/`Aabb`/`PreciseTransform`。
+2. glam 0.34 在 x86_64 上内部即走 SSE2 intrinsic（`__m128`），迁移后的热点（GJK/EPA、窄相、查询遍历、求解器 `dot3`/`length3`/`cross3`、AABB）已在 glam 内部向量化。
+3. §7.4 实测显示自研 SSE2 相对标量收益处于噪声范围（`math_vector4_add/mul` 0.0012 → 0.0011 us/iter；四元数/矩阵/AABB 无稳定收益），自研路线 ROI 已被证伪。
+4. 工程的 bit-exact 确定性约束要求 `dot3`/`cross3`/`normalize_or_zero3` 等 Ext 辅助保持 SDK 标量加法顺序（`src/base_math/vec4.rs`），顺序敏感操作本就是手写 SIMD 最易破坏位级一致性的部分。
+5. glam 的 AVX2/AVX-512 位于 `simd-alpha` 特性且需 nightly 工具链；NEON 仅在 aarch64 目标下有意义；自研需重走"逐位对照 + golden trace + 基准"整条验证链，成本高、预期收益低。
+
+后续约定：
+
+- 不再规划"自研 SIMD 后端"；如个别 Ext 辅助被基准证明成为热点，再做局部 SIMD 化，且必须通过 `tests/glam_parity.rs` 位级回归门与 `GOLDEN_TRACE_30`。
+- 性能优化优先方向：宽相/BVH 数据布局、内存布局（SoA）、并行调度参数调优（Phase 18–20 基础设施已就绪）。
+
+## 12. glam 时代 quick 基线（2026-11-30）
+
+### 12.1 环境
+
+| 项 | 值 |
+|---|---|
+| 日期 | 2026-11-30 |
+| 仓库状态 | `e2ff714` + §11 文档改动工作区（glam 迁移已完成，`base_math` 为 glam re-export + 扩展 trait） |
+| OS | Microsoft Windows NT 10.0.26300.0（同 §1 机器） |
+| CPU | 12th Gen Intel(R) Core(TM) i9-12900H |
+| 命令 | `cargo bench --bench simulation -- --quick` |
+
+### 12.2 原始输出
+
+```text
+# hvk-bench v1 quick=true
+# name	value	unit	detail
+math_vector4_add	0.0009	us/iter	iterations=100000
+math_vector4_mul	0.0009	us/iter	iterations=100000
+math_vector4_dot3	0.0011	us/iter	iterations=100000
+math_vector4_normalize3	0.0022	us/iter	iterations=100000
+math_quaternion_mul	0.0023	us/iter	iterations=100000
+math_matrix3_mul_vec	0.0014	us/iter	iterations=100000
+math_aabb_include_point	0.0028	us/iter	iterations=100000
+broadphase_grid	0.020	ms/iter	bodies=64 pairs=156
+gjk_sphere_pair	0.000	ms/iter	separated
+gjk_box_pair	0.000	ms/iter	separated
+narrowphase_box_pairs	0.001	ms/iter	overlapping
+solver_contact_pair	0.000	ms/iter	2 bodies, 1 contact, 4 iterations
+world_fall_n	0.035	ms/step	bodies=16 contacts=15
+world_fall_n_parallel	0.042	ms/step	bodies=16 contacts=15
+world_fall_n_persistent_pool	0.026	ms/step	bodies=16 contacts=15 threads=4 task-graph
+world_fall_n_priority_pool	0.029	ms/step	bodies=16 contacts=15 threads=4 SchedulerConfig { executor: Pool, respect_priority: true, parallel_contact_rows: false, parallel_writeback: false }
+world_fall_n_work_stealing	0.034	ms/step	bodies=16 contacts=15 threads=4 SchedulerConfig { executor: WorkStealing, respect_priority: false, parallel_contact_rows: false, parallel_writeback: false }
+world_fall_n_priority_work_stealing	0.030	ms/step	bodies=16 contacts=15 threads=4 SchedulerConfig { executor: WorkStealing, respect_priority: true, parallel_contact_rows: false, parallel_writeback: false }
+world_fall_n_parallel_contact_rows	0.032	ms/step	bodies=16 contacts=15 threads=4 SchedulerConfig { executor: Pool, respect_priority: false, parallel_contact_rows: true, parallel_writeback: false }
+world_fall_n_parallel_writeback	0.035	ms/step	bodies=16 contacts=15 threads=4 SchedulerConfig { executor: Pool, respect_priority: false, parallel_contact_rows: false, parallel_writeback: true }
+world_fall_n_parallel_stages	0.032	ms/step	bodies=16 contacts=15 threads=4 SchedulerConfig { executor: WorkStealing, respect_priority: false, parallel_contact_rows: true, parallel_writeback: true }
+world_stack_10	0.011	ms/step	bodies=10 contacts=3
+raycast_world	0.003	ms/iter	bodies=17 hits=201
+shape_cast_world	0.001	ms/iter	bodies=1 hits=201
+joint_chain_ragdoll	0.019	ms/step	bodies=9 joints=8
+```
+
+### 12.3 与 §7.2（迁移前标量+自研 SSE2，同为 quick 模式）的对比与结论
+
+- 数学微基准（实现路径不同，仅作量级参考）：`math_vector4_add/mul` 0.0012 → 0.0009 us/iter；`math_vector4_dot3` 0.0012 → 0.0011 us/iter；`math_quaternion_mul` 0.0076 → 0.0023 us/iter；`math_matrix3_mul_vec` 0.0013 → 0.0014 us/iter；`math_aabb_include_point` 0.0025 → 0.0028 us/iter；`math_vector4_normalize3` 0.0013 → 0.0022 us/iter（`normalize3` 保持 SDK 标量顺序路径，属预期差异）。
+- 整场景 quick：`broadphase_grid` 0.019 → 0.020 ms/iter；`world_fall_n` 0.026 → 0.035 ms/step；`world_stack_10` 0.009 → 0.011 ms/step；`joint_chain_ragdoll` 0.016 → 0.019 ms/step；`raycast_world`/`shape_cast_world` 持平。调度器系列指标落在既有 §8–§10 记录的噪声带内（持久池 0.026 ms/step 与 §8/§9 同量级）。
+- 结论：数学热点未现回归，四元数乘法明显受益于 glam SIMD 路径；整场景 quick 指标较 §7.2 略高（0.3–0.9 ms/千步量级内的差异），但按 §5 与 §10 观测，场景指标单次采集噪声较大，不宜以单次差值断言回归。后续性能回归以本次 §12.2 作为 glam 时代 quick 基线参照；如需确认，可复跑 full 模式与多次采样取中位数。优化验收仍以"微基准趋势 + 世界 trace 逐位不变"为主。

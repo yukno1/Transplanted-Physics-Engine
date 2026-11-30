@@ -160,7 +160,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 | 模块 | 职责 | 状态（2026-11-23） |
 |---|---|---|
 | `base_types` | 基础类型：hkReal、句柄、RefPtr、位运算、错误/断言 | ✅ 已实现（Phase 1） |
-| `base_math` | 向量/矩阵/四元数/变换/Aabb（**glam 迁移中**：glam re-export + SDK 语义扩展 trait + Aabb/PreciseTransform 保留类型；旧自实现类型过渡期共存） | ✅ glam 迁移 Phase 0/2 完成（2026-11-25，见 `docs/refactor-glam-plan.md`；Phase 3 批量替换待执行） |
+| `base_math` | 向量/矩阵/四元数/变换/Aabb（glam re-export + SDK 语义扩展 trait + Transform/Aabb/PreciseTransform 保留类型；x86_64 上由 glam 内部 SSE2 承担向量化） | ✅ glam 迁移全部完成（Phase 0–5，2026-11-29，见 `docs/refactor-glam-plan.md`；已评估不采用自研 SIMD 后端，见 `docs/performance-baseline.md` §11） |
 | `base_memory` | 内存系统：分配器接口、系统堆分配器、分配统计 | ✅ 已实现（Phase 3） |
 | `base_container` | hkArray / 块流 / 确定性 HashMap、HashSet | ✅ 已实现（Phase 3） |
 | `base_thread` | 线程池、任务图、自旋锁（**std::thread，零依赖**） | ✅ 已实现（Phase 4） |
@@ -895,7 +895,7 @@ CI：当前**未配置**（仓库内无 `.github/`），上述检查需在本地
 - [x] 迁移计划制定
 - [x] Phase 0：工程脚手架 —— 单 crate + 14 个模块文件夹骨架 + `.gitignore`（2026-11-24 由 workspace 转换；检查命令见第 7 节；CI 未配置）
 - [x] Phase 1：`base-types` —— scalar / bitops / Pair / Handle / RefPtr / UFloat8 / Signal / HkResult 全部实现，49 个单元测试 + 13 个文档测试
-- [x] Phase 2：`base-math` —— Vector4/D、Quaternion、Matrix3、Transform、Aabb 完成（标量后端）；2026-11-25 起 glam 迁移（Phase 0/2：死代码清理、glam re-export、扩展 trait、Aabb/PreciseTransform glam 化、`QTransform`/`QsTransform`/`Half`/`simd.rs` 删除），Phase 3 批量替换待执行
+- [x] Phase 2：`base-math` —— Vector4/D、Quaternion、Matrix3、Transform、Aabb 完成（标量后端）；2026-11-25 起 glam 迁移（Phase 0/2：死代码清理、glam re-export、扩展 trait、Aabb/PreciseTransform glam 化、`QTransform`/`QsTransform`/`Half`/`simd.rs` 删除）；Phase 3–5 于 2026-11-29 全部完成（全模块 glam 化、过渡包装删除、glam_parity 位级回归门重写），详见 `docs/refactor-glam-plan.md`
 - [x] Phase 3：`base-memory` + `base-container` —— 分配器/统计、Array、BlockStream、确定性 HashMap/HashSet 完成，8 + 27 个单元测试 + 5 个文档测试
 - [x] Phase 4：`base-thread` —— SpinLock、ThreadPool、JobQueue、TaskGraph、parallel_for 完成（std::thread，零依赖），29 个单元测试 + 5 个文档测试
 - [x] Phase 5：`phys-types` + `phys-shape` —— 句柄/枚举/标志位、统一 Shape trait、6 种凸体、Compound、Mesh+BVH、HeightField 完成，16 + 41 个单元测试
@@ -939,7 +939,7 @@ CI：当前**未配置**（仓库内无 `.github/`），上述检查需在本地
 - [x] 多线程仿真调度阶段（2026-11-24）：`World` 新增可选持久 `ThreadPool`（`set_thread_pool` / `thread_pool` / `clear_thread_pool`，`step_with_threads` 惰性创建与按需扩容）与 `src/phys_world/tasks.rs` 确定性任务图（窄相/按岛求解分块任务 + 按索引归并）；`step` 单线程与 `GOLDEN_TRACE_30` 不变，重力/事件/warm-start 回写/休眠/积分仍串行保序；新增持久池逐位一致、生命周期与 golden trace 测试，以及 `world_fall_n_persistent_pool` 基准；详见 `docs/performance-baseline.md` §8
 - [x] 调度器深化阶段（2026-11-25）：`base-thread` 新增对象安全 `TaskExecutor`、可选 `WorkStealingPool`（本地 deque + 固定顺序窃取 + panic 传播）与 `TaskGraph::execute_layered_with_priority`（同层按优先级降序/任务 id 升序提交）；`World` 新增 `SchedulerConfig` / `ExecutorKind` 与 `set_scheduler_config` / `set_executor` / `clear_executor` / `step_with_scheduler`，默认 FIFO 与非优先级路径保持既有行为；四后端与显式执行器均与单线程 `hvk-trace v1` 逐位一致；新增三后端基准，详见 `docs/performance-baseline.md` §9
 - [x] 阶段级并行扩展（2026-11-25）：`SchedulerConfig` 新增默认关闭的 `parallel_contact_rows` / `parallel_writeback` 与 builder；接触行构建拆成调用线程按注册序执行 modifier/hook 的快照阶段 + 可并行纯计算/按流形归并阶段；求解速度回写与休眠计时改为按 body 分块计算候选、调用线程按槽序应用；事件派发、warm-start 应用、休眠判定与共享 motion 积分仍串行保序；新增休眠场景逐位测试、golden trace 测试与三项基准，详见 `docs/performance-baseline.md` §10
-- [ ] 后续：packfile 正文仍需外部 `hkCompatFormats.dll` 或等效转换器（源码分发内无解析器），真实 `.hkx` 资产与 DLL 转换结果等价性未验证；真实 VDB 流/可视化、`hknpSolverData` block-stream 内存级直写、`RayCasting` 独立刚体路线（SDK 无此类）仍未移植；形状质量属性附加信号与完整 `hknpMassDistribution` 仍缺真实资产 golden 校验；SDK 二进制 `hknpShapeKey` 位布局、GSK 内部实现与 `hkgpConvexHull` 随机简化/布尔运算未移植；AVX2/NEON 后端与 C++ 黄金轨迹仍未验证，本子集不宣称与 C++ 或真实资产逐位等价
+- [ ] 后续：packfile 正文仍需外部 `hkCompatFormats.dll` 或等效转换器（源码分发内无解析器），真实 `.hkx` 资产与 DLL 转换结果等价性未验证；真实 VDB 流/可视化、`hknpSolverData` block-stream 内存级直写、`RayCasting` 独立刚体路线（SDK 无此类）仍未移植；形状质量属性附加信号与完整 `hknpMassDistribution` 仍缺真实资产 golden 校验；SDK 二进制 `hknpShapeKey` 位布局、GSK 内部实现与 `hkgpConvexHull` 随机简化/布尔运算未移植；C++ 黄金轨迹仍未验证，本子集不宣称与 C++ 或真实资产逐位等价。SIMD 路线：已评估不采用自研 SIMD 后端，数学层依赖 glam（x86_64 上内部 SSE2），仅个别 Ext 辅助被基准证明为热点且过 `glam_parity` 位级门后再局部优化（见 `docs/performance-baseline.md` §11）
 
 仓库现状（2026-11-25）：
 
