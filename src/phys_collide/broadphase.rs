@@ -85,14 +85,72 @@ const MAX_CELLS_PER_BODY: usize = 4096;
 /// Flat buffers reused between broad-phase runs so repeated steps (e.g. every
 /// `World::step`) do not re-allocate per grid cell. Kept outside [`BroadPhase`]
 /// so the phase itself stays stateless and cloneable.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BroadPhaseScratch {
-    /// Flat `(cell, body index)` entries, sorted per run.
-    entries: Vec<((i32, i32, i32), u32)>,
+    /// Flat `(cell, body index)` entries, radix-sorted per run. Cell
+    /// components are stored sign-biased (`i32 as u32 ^ 0x8000_0000`), which
+    /// preserves `i32` order so unsigned radix passes match tuple ordering.
+    entries: Vec<([u32; 3], u32)>,
+    /// Swap buffer for the stable counting-sort passes.
+    temp: Vec<([u32; 3], u32)>,
+    /// Histogram for the current counting-sort pass.
+    counts: [usize; 256],
     /// Oversized bodies handled by the linear-scan fallback.
     large: Vec<u32>,
     /// Candidate pairs, canonically sorted at the end of the run.
     pairs: Vec<BodyPair>,
+}
+
+impl Default for BroadPhaseScratch {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            temp: Vec::new(),
+            counts: [0; 256],
+            large: Vec::new(),
+            pairs: Vec::new(),
+        }
+    }
+}
+
+/// Sign-bias an `i32` cell coordinate so unsigned radix order matches `i32`
+/// order (`u32::MAX` bias flips the sign bit).
+fn sign_bias(value: i32) -> u32 {
+    (value as u32) ^ 0x8000_0000
+}
+
+/// Sort `entries` by their sign-biased `[u32; 3]` cell keys with an LSD radix:
+/// components z' → y' → x' (most significant last), each 32-bit component in
+/// four 8-bit stable counting-sort passes. Stable passes preserve lower-digit
+/// order, so the result is exactly lexicographic tuple order and the candidate
+/// pair set matches a comparison sort.
+fn radix_sort_entries(
+    entries: &mut [([u32; 3], u32)],
+    temp: &mut Vec<([u32; 3], u32)>,
+    counts: &mut [usize; 256],
+) {
+    temp.clear();
+    temp.resize(entries.len(), ([0; 3], 0));
+    for component in [2, 1, 0] {
+        for byte_shift in [0, 8, 16, 24] {
+            *counts = [0; 256];
+            for (key, _) in entries.iter() {
+                counts[((key[component] >> byte_shift) & 0xFF) as usize] += 1;
+            }
+            let mut total = 0usize;
+            for count in counts.iter_mut() {
+                let bucket = *count;
+                *count = total;
+                total += bucket;
+            }
+            for (key, index) in entries.iter().copied() {
+                let digit = ((key[component] >> byte_shift) & 0xFF) as usize;
+                temp[counts[digit]] = (key, index);
+                counts[digit] += 1;
+            }
+            entries.copy_from_slice(temp);
+        }
+    }
 }
 
 impl BroadPhase {
@@ -127,9 +185,14 @@ impl BroadPhase {
         scratch: &'s mut BroadPhaseScratch,
     ) -> &'s [BodyPair] {
         let cell_size = self.config.cell_size;
+        let BroadPhaseScratch {
+            entries,
+            temp,
+            counts,
+            large: large_bodies,
+            pairs,
+        } = scratch;
 
-        let entries = &mut scratch.entries;
-        let large_bodies = &mut scratch.large;
         entries.clear();
         large_bodies.clear();
 
@@ -150,17 +213,17 @@ impl BroadPhase {
             for x in min.0..=max.0 {
                 for y in min.1..=max.1 {
                     for z in min.2..=max.2 {
-                        entries.push(((x, y, z), index as u32));
+                        let key = [sign_bias(x), sign_bias(y), sign_bias(z)];
+                        entries.push((key, index as u32));
                     }
                 }
             }
         }
 
-        // Sorting by `(cell, index)` groups each cell's bodies into one
+        // Radix sorting the sign-biased keys groups each cell's bodies into one
         // contiguous run; the run order is deterministic for a given input.
-        entries.sort_unstable_by_key(|&(cell, index)| (cell, index));
+        radix_sort_entries(entries, temp, counts);
 
-        let pairs = &mut scratch.pairs;
         pairs.clear();
         let mut run_start = 0;
         while run_start < entries.len() {
@@ -327,5 +390,49 @@ mod tests {
                 .find_pairs_scratch(reduced, &mut scratch)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn radix_sort_matches_tuple_order_and_is_stable() {
+        // Deterministic LCG keys including the i32 clamp extremes.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as i32
+        };
+        let mut entries: Vec<([u32; 3], u32)> = (0..2048)
+            .map(|i| {
+                let pick = |slot: usize, default: i32| {
+                    if i == slot {
+                        i32::MIN
+                    } else if i == slot + 1 {
+                        i32::MAX
+                    } else {
+                        default
+                    }
+                };
+                let key = [
+                    sign_bias(pick(0, next())),
+                    sign_bias(pick(2, next())),
+                    sign_bias(pick(4, next())),
+                ];
+                (key, i as u32)
+            })
+            .collect();
+
+        let mut expected = entries.clone();
+        expected.sort_unstable_by_key(|&(key, index)| (key, index));
+
+        let mut temp = Vec::new();
+        let mut counts = [0usize; 256];
+        radix_sort_entries(&mut entries, &mut temp, &mut counts);
+        assert_eq!(entries, expected);
+
+        // Sign bias must preserve i32 order under unsigned comparison.
+        assert!(sign_bias(i32::MIN) < sign_bias(-1));
+        assert!(sign_bias(-1) < sign_bias(0));
+        assert!(sign_bias(0) < sign_bias(i32::MAX));
     }
 }

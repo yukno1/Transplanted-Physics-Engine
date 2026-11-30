@@ -139,6 +139,9 @@ pub struct World {
     /// Reusable broad-phase buffers, so each step does not re-allocate the
     /// grid entries and candidate pair list.
     broad_phase_scratch: BroadPhaseScratch,
+    /// Reusable broad-phase input buffer (`BodyAabb` per body, rebuilt each
+    /// step without allocation).
+    broad_phase_entries: Vec<BodyAabb>,
     joints: Vec<Option<JointSlot>>,
     joint_count: usize,
     solver: Solver,
@@ -244,6 +247,7 @@ impl World {
             motions: MotionManager::with_capacity(cinfo.motion_buffer_capacity),
             broad_phase: BroadPhase::new(BroadPhaseConfig::default()),
             broad_phase_scratch: BroadPhaseScratch::default(),
+            broad_phase_entries: Vec::new(),
             joints: Vec::new(),
             joint_count: 0,
             solver: Solver::new(solver_settings),
@@ -3183,15 +3187,19 @@ impl World {
         if self.trigger_bodies.is_empty() {
             self.active_trigger_pairs.clear();
         } else {
-            let entries: Vec<BodyAabb> = self
-                .bodies
-                .iter()
-                .map(|body| BodyAabb::new(body.id, body.aabb))
-                .collect();
+            self.broad_phase_entries.clear();
+            self.broad_phase_entries.extend(
+                self.bodies
+                    .iter()
+                    .map(|body| BodyAabb::new(body.id, body.aabb)),
+            );
             let mut current = BTreeSet::new();
             let pairs = self
                 .broad_phase
-                .find_pairs_scratch(&entries, &mut self.broad_phase_scratch)
+                .find_pairs_scratch(
+                    &self.broad_phase_entries,
+                    &mut self.broad_phase_scratch,
+                )
                 .to_vec();
             for pair in &pairs {
                 let (low, high) = if pair.a < pair.b {
@@ -3270,14 +3278,18 @@ impl World {
     /// Step-path variant of [`World::contact_candidates`] reusing the
     /// world-owned broad-phase scratch buffers to avoid per-step allocation.
     fn contact_candidates_scratch(&mut self) -> Vec<ContactCandidate> {
-        let entries: Vec<BodyAabb> = self
-            .bodies
-            .iter()
-            .map(|body| BodyAabb::new(body.id, body.aabb))
-            .collect();
+        self.broad_phase_entries.clear();
+        self.broad_phase_entries.extend(
+            self.bodies
+                .iter()
+                .map(|body| BodyAabb::new(body.id, body.aabb)),
+        );
         let pairs = self
             .broad_phase
-            .find_pairs_scratch(&entries, &mut self.broad_phase_scratch)
+            .find_pairs_scratch(
+                &self.broad_phase_entries,
+                &mut self.broad_phase_scratch,
+            )
             .to_vec();
         self.contact_candidates_from_pairs(&pairs)
     }

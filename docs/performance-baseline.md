@@ -575,3 +575,26 @@ joint_chain_ragdoll	0.040 / 0.044	ms/step	bodies=25 joints=24
 - `world_fall_n` 系列、`world_stack_10`、`joint_chain_ragdoll` 与既有噪声带同量级，未见回归。
 - 确定性门禁：`broadphase.rs` 单元测试（含新增 `scratch_path_matches_allocating_path_and_is_reusable` 复用一致性用例）、S8 宽相确定性、`tests/determinism.rs::GOLDEN_TRACE_30`、S25–S27 并行调度 trace 一致性全绿；`cargo clippy --all-targets -- -D warnings` 零警告。pair 集合逐位不变 → 窄相输入与 `hvk-trace v1` 输出不变。
 - 结论：保留平铺排序式网格与 scratch 复用（结构性收益：每步分配从 O(cells) 降为 O(1) 甚至 0，条目连续内存利于缓存）；性能宣称仍限于"与旧实现输出逐位一致 + 基准趋势无回归偏正"。后续可再评估 cell key 位压缩 + radix sort 与增量式宽相（仅重算 AABB 变化 body）。
+
+## 14. 宽相 cell key radix sort 阶段（2026-11-30）
+
+### 14.1 落地范围
+
+- `src/phys_collide/broadphase.rs`：`BroadPhaseScratch.entries` 改为 `Vec<([u32; 3], u32)>`，cell 分量经符号偏置（`i32 as u32 ^ 0x8000_0000`，i32→u32 单调保序）；新增 `radix_sort_entries`（LSD：z' → y' → x'，每分量 4 次 8 位 256 桶稳定计数排序，共 12 pass）替换 `sort_unstable_by_key`。不做 u64 位压缩——3×32 位无法无损压入 u64，且改 clamp 范围会改变极端坐标分组语义。run 检测改 `[u32; 3]` 相等（与 i32 元组相等双射）→ 输出逐位不变。
+- `src/phys_world/world.rs`：`World` 新增 `broad_phase_entries: Vec<BodyAabb>` 缓冲，`contact_candidates_scratch` 与 `update_trigger_events` 复用（clear + extend），step 路径 entries 构建零分配；`contact_candidates(&self)` 公共路径不变。
+- 新增单元测试 `radix_sort_matches_tuple_order_and_is_stable`（LCG 确定性键，含 `i32::MIN`/`i32::MAX` 极值，radix 结果与比较排序逐位一致且稳定）。
+
+### 14.2 基线（改动前，同日同机）
+
+`broadphase_grid` full 0.241 ms/iter（§13 采样 0.232/0.220）；quick 0.014（§13 单次）/ §12.2 的 0.020。
+
+### 14.3 最终输出（改动后）
+
+quick `broadphase_grid`（4 次采样）：0.030（离群）/ 0.022 / 0.018 / 0.020 ms/iter，中位数 0.020。
+full `broadphase_grid`（2 次采样）：0.254 / 0.247 ms/iter。其余场景指标（`world_fall_n` 0.063/0.058、`world_fall_n_persistent_pool` 0.067/0.067、`world_stack_10` 0.013/0.014、`joint_chain_ragdoll` 0.044/0.039 ms/step）与 §13 噪声带同量级。
+
+### 14.4 对比与结论
+
+- `broadphase_grid` full：0.241（基线）→ 0.254/0.247 ms/iter，quick 中位数 0.020（§12.2 同值）。所有采样均在历史噪声带（full 0.219–0.387、quick 0.019–0.028）内，**未观察到稳定加速，也无回归**。当前基准规模（quick ~500 条目、full ~4k 条目）下，12 次 O(n+256) 稳定计数 pass 与比较式排序的差异不可分辨。
+- 确定性门禁：`cargo test --all-targets` 全绿（781 通过，含新增 radix 等价/稳定性用例与既有 6 个宽相测试）、S8 宽相确定性、`GOLDEN_TRACE_30`、S25–S27 全部通过 → pair 集合与 `hvk-trace v1` 输出逐位不变；`cargo clippy --all-targets -- -D warnings` 零警告。
+- 结论：**保留** radix sort 与 entries 缓冲复用。理由：输出逐位一致已由门禁锁定；排序 pass 数固定，条目规模增长时复杂度线性可预期；step 路径分配进一步降为 0（仅剩 pairs `to_vec` 的借用约束分配）。收益宣称如实记录为"噪声带内无可分辨差异"；若后续条目规模显著增大（更大宽相场景）可重新评估，必要时以比较式排序回退（改动局限在 `radix_sort_entries` 单个函数）。
