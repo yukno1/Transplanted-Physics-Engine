@@ -85,6 +85,11 @@ const MAX_CELLS_PER_BODY: usize = 4096;
 /// Flat buffers reused between broad-phase runs so repeated steps (e.g. every
 /// `World::step`) do not re-allocate per grid cell. Kept outside [`BroadPhase`]
 /// so the phase itself stays stateless and cloneable.
+///
+/// The scratch also caches the result of the last run: when called again with
+/// the same cell size and per-slot `(BodyId, Aabb)` inputs, the cached pair
+/// list is returned without rebuilding. This makes a `World::step` over a
+/// fully settled (sleeping) scene pay only an O(n) input comparison.
 #[derive(Clone, Debug)]
 pub struct BroadPhaseScratch {
     /// Flat `(cell, body index)` entries, radix-sorted per run. Cell
@@ -99,6 +104,13 @@ pub struct BroadPhaseScratch {
     large: Vec<u32>,
     /// Candidate pairs, canonically sorted at the end of the run.
     pairs: Vec<BodyPair>,
+    /// Cell size the cached state was built with (`0.0` = nothing cached).
+    /// A different cell size invalidates the cache.
+    cached_cell_size: f32,
+    /// Per-slot snapshot of the last run's inputs. A slot matches when both
+    /// the `BodyId` and the `Aabb` are bit-identical; any difference (including
+    /// a different body occupying the same slot) triggers a rebuild.
+    cached_inputs: Vec<(BodyId, Aabb)>,
 }
 
 impl Default for BroadPhaseScratch {
@@ -109,6 +121,8 @@ impl Default for BroadPhaseScratch {
             counts: [0; 256],
             large: Vec::new(),
             pairs: Vec::new(),
+            cached_cell_size: 0.0,
+            cached_inputs: Vec::new(),
         }
     }
 }
@@ -179,18 +193,32 @@ impl BroadPhase {
     ///
     /// The returned slice borrows the scratch and is invalidated by the next
     /// call with the same scratch. The output is identical to `find_pairs`.
+    ///
+    /// Incremental fast path: when the call repeats the previous run's inputs
+    /// exactly (same cell size, same per-slot `BodyId` and bit-identical
+    /// `Aabb` values), the previous pair list is returned as-is and only an
+    /// O(n) input comparison is paid. Any difference rebuilds from scratch;
+    /// a rebuilt result is always identical to a fresh `find_pairs`, so the
+    /// cache only affects cost, never output.
     pub fn find_pairs_scratch<'s>(
         &self,
         bodies: &[BodyAabb],
         scratch: &'s mut BroadPhaseScratch,
     ) -> &'s [BodyPair] {
         let cell_size = self.config.cell_size;
+
+        if scratch.cached_cell_size == cell_size && inputs_match(&scratch.cached_inputs, bodies) {
+            return &scratch.pairs;
+        }
+
         let BroadPhaseScratch {
             entries,
             temp,
             counts,
             large: large_bodies,
             pairs,
+            cached_cell_size,
+            cached_inputs,
         } = scratch;
 
         entries.clear();
@@ -252,8 +280,27 @@ impl BroadPhase {
 
         pairs.sort_unstable_by_key(|pair| (pair.a.value(), pair.b.value()));
         pairs.dedup();
+
+        // Snapshot the inputs so a repeat call can take the fast path. The
+        // buffer is resized once and updated in place to keep the steady state
+        // allocation-free.
+        *cached_cell_size = cell_size;
+        cached_inputs.clear();
+        cached_inputs.extend(bodies.iter().map(|entry| (entry.body, entry.aabb)));
+
         pairs
     }
+}
+
+/// Whether every slot of `bodies` matches the cached snapshot bit-for-bit.
+fn inputs_match(cached: &[(BodyId, Aabb)], bodies: &[BodyAabb]) -> bool {
+    if cached.len() != bodies.len() {
+        return false;
+    }
+    cached
+        .iter()
+        .zip(bodies.iter())
+        .all(|(cache, entry)| cache.0 == entry.body && cache.1 == entry.aabb)
 }
 
 /// Grid cell of a world coordinate.
@@ -390,6 +437,65 @@ mod tests {
                 .find_pairs_scratch(reduced, &mut scratch)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn incremental_fast_path_matches_rebuild_on_every_invalidation() {
+        let broadphase = BroadPhase::new(BroadPhaseConfig::with_cell_size(1.0));
+        let mut bodies = vec![
+            BodyAabb::new(BodyId::new(1), aabb(0.0, 1.0)),
+            BodyAabb::new(BodyId::new(2), aabb(0.5, 1.5)),
+            BodyAabb::new(BodyId::new(3), aabb(10.0, 11.0)),
+        ];
+        let mut scratch = BroadPhaseScratch::default();
+        let first = broadphase
+            .find_pairs_scratch(&bodies, &mut scratch)
+            .to_vec();
+
+        // Repeat call with identical inputs hits the fast path and must
+        // return the same pairs.
+        let repeated = broadphase
+            .find_pairs_scratch(&bodies, &mut scratch)
+            .to_vec();
+        assert_eq!(repeated, first);
+
+        // Moving one body's AABB invalidates the cache; the result matches a
+        // fresh rebuild.
+        bodies[2] = BodyAabb::new(BodyId::new(3), aabb(0.9, 1.4));
+        let moved = broadphase
+            .find_pairs_scratch(&bodies, &mut scratch)
+            .to_vec();
+        let mut fresh = BroadPhaseScratch::default();
+        assert_eq!(moved, broadphase.find_pairs(&bodies));
+        assert_eq!(
+            moved,
+            broadphase.find_pairs_scratch(&bodies, &mut fresh).to_vec()
+        );
+
+        // Swapping in a different body id at the same slot (slot reuse) also
+        // invalidates.
+        bodies[0] = BodyAabb::new(BodyId::new(7), aabb(0.0, 1.0));
+        let swapped = broadphase
+            .find_pairs_scratch(&bodies, &mut scratch)
+            .to_vec();
+        assert_eq!(swapped, broadphase.find_pairs(&bodies));
+
+        // A different cell size sharing the same scratch invalidates too.
+        let coarse = BroadPhase::new(BroadPhaseConfig::with_cell_size(50.0));
+        let coarse_pairs = coarse.find_pairs_scratch(&bodies, &mut scratch).to_vec();
+        assert_eq!(coarse_pairs, coarse.find_pairs(&bodies));
+
+        // Empty -> non-empty transitions stay consistent.
+        let empty: Vec<BodyAabb> = Vec::new();
+        assert!(
+            broadphase
+                .find_pairs_scratch(&empty, &mut scratch)
+                .is_empty()
+        );
+        let again = broadphase
+            .find_pairs_scratch(&bodies, &mut scratch)
+            .to_vec();
+        assert_eq!(again, broadphase.find_pairs(&bodies));
     }
 
     #[test]

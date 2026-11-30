@@ -598,3 +598,27 @@ full `broadphase_grid`（2 次采样）：0.254 / 0.247 ms/iter。其余场景�
 - `broadphase_grid` full：0.241（基线）→ 0.254/0.247 ms/iter，quick 中位数 0.020（§12.2 同值）。所有采样均在历史噪声带（full 0.219–0.387、quick 0.019–0.028）内，**未观察到稳定加速，也无回归**。当前基准规模（quick ~500 条目、full ~4k 条目）下，12 次 O(n+256) 稳定计数 pass 与比较式排序的差异不可分辨。
 - 确定性门禁：`cargo test --all-targets` 全绿（781 通过，含新增 radix 等价/稳定性用例与既有 6 个宽相测试）、S8 宽相确定性、`GOLDEN_TRACE_30`、S25–S27 全部通过 → pair 集合与 `hvk-trace v1` 输出逐位不变；`cargo clippy --all-targets -- -D warnings` 零警告。
 - 结论：**保留** radix sort 与 entries 缓冲复用。理由：输出逐位一致已由门禁锁定；排序 pass 数固定，条目规模增长时复杂度线性可预期；step 路径分配进一步降为 0（仅剩 pairs `to_vec` 的借用约束分配）。收益宣称如实记录为"噪声带内无可分辨差异"；若后续条目规模显著增大（更大宽相场景）可重新评估，必要时以比较式排序回退（改动局限在 `radix_sort_entries` 单个函数）。
+
+## 15. 增量式宽相第一步：无变化快路径（2026-11-30）
+
+### 15.1 落地范围
+
+- `src/phys_collide/broadphase.rs`：`BroadPhaseScratch` 新增持久缓存（`cached_cell_size` + 逐槽位 `cached_inputs: Vec<(BodyId, Aabb)>` 快照）。`find_pairs_scratch` 前置快路径：同 cell size 且全部槽位 `(BodyId, Aabb)` 逐位相等时直接返回上一步已排序去重的 pairs，仅付 O(n) 输入比较，跳过 entries 构建/radix sort/run 配对；任一差异走既有全量重建并在结束时更新快照（`clear + extend`，稳态零分配）。快路径只影响成本不影响输出（pair 集合是输入的纯函数，输出经规范排序 + dedup）。
+- 语义边界：浮点逐位相等作缓存有效性判断（确定性模拟下安全）；同槽位换 `BodyId`（槽位复用）与换 cell size 共用 scratch 均正确失效。`find_pairs` 无状态公共 API 不变。
+- 新增单元测试 `incremental_fast_path_matches_rebuild_on_every_invalidation`（重复调用快路径一致性、AABB 变化/换 id/换 cell_size/空非空转换全部与全新重建逐位一致）。
+- World 侧无需改动：step 内 `contact_candidates_scratch`（world.rs:2688）与 `update_trigger_events`（2694）共享持久 scratch，第二次调用在同一步 AABB 未变时命中快路径。
+
+### 15.2 基线（改动前，同日同机）
+
+`broadphase_grid` full 0.300 ms/iter（§14 采样 0.254/0.247，历史带 0.219–0.387）；`world_fall_n_persistent_pool` 0.089 ms/step；quick `broadphase_grid` §14 中位数 0.020。
+
+### 15.3 最终输出（改动后）
+
+full 两次采样：`broadphase_grid` 0.293/0.281 ms/iter；`world_fall_n_persistent_pool` 0.072/0.080 ms/step；其余 `world_fall_n` 调度变体 0.064–0.122 ms/step，与既有噪声带同量级。quick：`broadphase_grid` 0.022 ms/iter。
+
+### 15.4 对比与结论
+
+- `broadphase_grid` full：0.300（基线）→ 0.293/0.281 ms/iter，quick 0.022——均在历史噪声带内，无回归。现有基准场景（下落/堆叠）body 每步 AABB 变化，主路径不触发快路径；`world_fall_n_persistent_pool` 0.089 → 0.072/0.080 趋势偏正，但快路径在该场景的实际触发点（step 内第二次宽相调用）收益无法与调度噪声分离，不作单独归因。
+- 确定性门禁：`cargo test --all-targets` 全绿（782 通过，含新增快路径失效用例与既有 7 个宽相测试）、S8 宽相确定性、`GOLDEN_TRACE_30`、S25–S27 全部通过 → pair 集合与 `hvk-trace v1` 输出逐位不变；`cargo clippy --all-targets -- -D warnings` 零警告；改动文件无 fmt diff。
+- 结论：**保留**。结构性收益：睡眠/静止场景每步宽相成本从全量重建降为 O(n) 值比较（真实引擎场景的主要形态）；step 内第二次宽相调用（trigger 路径）在同步稳定时免费。收益宣称如实限于"门禁锁定的逐位一致 + 基准噪声带内无回归"。后续项（按需小步）：部分重建（仅变化 body 的 entries 增量插入有序数组）、持久 cell 哈希 + 逐 cell pair 缓存（完整 SDK `hknpBroadPhase` 语义）。
+- 过程备注：直接调用裸 `rustfmt`（不带 edition 参数）会按 2015 edition 默认格式化，与项目格式冲突；格式化改动文件应通过 `cargo fmt`（限定范围）或携带正确 edition 参数完成。

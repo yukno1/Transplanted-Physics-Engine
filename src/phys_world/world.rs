@@ -3196,10 +3196,7 @@ impl World {
             let mut current = BTreeSet::new();
             let pairs = self
                 .broad_phase
-                .find_pairs_scratch(
-                    &self.broad_phase_entries,
-                    &mut self.broad_phase_scratch,
-                )
+                .find_pairs_scratch(&self.broad_phase_entries, &mut self.broad_phase_scratch)
                 .to_vec();
             for pair in &pairs {
                 let (low, high) = if pair.a < pair.b {
@@ -3286,10 +3283,7 @@ impl World {
         );
         let pairs = self
             .broad_phase
-            .find_pairs_scratch(
-                &self.broad_phase_entries,
-                &mut self.broad_phase_scratch,
-            )
+            .find_pairs_scratch(&self.broad_phase_entries, &mut self.broad_phase_scratch)
             .to_vec();
         self.contact_candidates_from_pairs(&pairs)
     }
