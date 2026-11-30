@@ -5,8 +5,6 @@
 //! candidate pairs are produced per cell and deduplicated, so the result only
 //! depends on the input order and the cell size.
 
-use std::collections::BTreeMap;
-
 use crate::base_math::Aabb;
 use crate::phys_types::BodyId;
 
@@ -84,6 +82,19 @@ pub struct BroadPhase {
 /// of exploding the grid (matches the SDK's "large object" concern).
 const MAX_CELLS_PER_BODY: usize = 4096;
 
+/// Flat buffers reused between broad-phase runs so repeated steps (e.g. every
+/// `World::step`) do not re-allocate per grid cell. Kept outside [`BroadPhase`]
+/// so the phase itself stays stateless and cloneable.
+#[derive(Clone, Debug, Default)]
+pub struct BroadPhaseScratch {
+    /// Flat `(cell, body index)` entries, sorted per run.
+    entries: Vec<((i32, i32, i32), u32)>,
+    /// Oversized bodies handled by the linear-scan fallback.
+    large: Vec<u32>,
+    /// Candidate pairs, canonically sorted at the end of the run.
+    pairs: Vec<BodyPair>,
+}
+
 impl BroadPhase {
     /// Construct a broad phase with the given config.
     pub fn new(config: BroadPhaseConfig) -> Self {
@@ -102,9 +113,25 @@ impl BroadPhase {
     /// ignored. `DONT_COLLIDE` filtering belongs to the collision filter layer
     /// (not yet ported) and is intentionally left to the caller.
     pub fn find_pairs(&self, bodies: &[BodyAabb]) -> Vec<BodyPair> {
+        let mut scratch = BroadPhaseScratch::default();
+        self.find_pairs_scratch(bodies, &mut scratch).to_vec()
+    }
+
+    /// [`BroadPhase::find_pairs`] writing through reusable buffers.
+    ///
+    /// The returned slice borrows the scratch and is invalidated by the next
+    /// call with the same scratch. The output is identical to `find_pairs`.
+    pub fn find_pairs_scratch<'s>(
+        &self,
+        bodies: &[BodyAabb],
+        scratch: &'s mut BroadPhaseScratch,
+    ) -> &'s [BodyPair] {
         let cell_size = self.config.cell_size;
-        let mut cells: BTreeMap<(i32, i32, i32), Vec<u32>> = BTreeMap::new();
-        let mut large_bodies: Vec<u32> = Vec::new();
+
+        let entries = &mut scratch.entries;
+        let large_bodies = &mut scratch.large;
+        entries.clear();
+        large_bodies.clear();
 
         for (index, entry) in bodies.iter().enumerate() {
             if entry.aabb.is_empty() || !entry.aabb.is_valid() {
@@ -123,26 +150,39 @@ impl BroadPhase {
             for x in min.0..=max.0 {
                 for y in min.1..=max.1 {
                     for z in min.2..=max.2 {
-                        cells.entry((x, y, z)).or_default().push(index as u32);
+                        entries.push(((x, y, z), index as u32));
                     }
                 }
             }
         }
 
-        let mut pairs: Vec<BodyPair> = Vec::new();
-        for indices in cells.values() {
-            for (offset, &first) in indices.iter().enumerate() {
-                for &second in &indices[offset + 1..] {
-                    add_pair(&mut pairs, bodies, first, second);
+        // Sorting by `(cell, index)` groups each cell's bodies into one
+        // contiguous run; the run order is deterministic for a given input.
+        entries.sort_unstable_by_key(|&(cell, index)| (cell, index));
+
+        let pairs = &mut scratch.pairs;
+        pairs.clear();
+        let mut run_start = 0;
+        while run_start < entries.len() {
+            let cell = entries[run_start].0;
+            let mut run_end = run_start + 1;
+            while run_end < entries.len() && entries[run_end].0 == cell {
+                run_end += 1;
+            }
+            for offset in run_start..run_end {
+                let first = entries[offset].1;
+                for second in &entries[offset + 1..run_end] {
+                    add_pair(pairs, bodies, first, second.1);
                 }
             }
+            run_start = run_end;
         }
 
         // Bodies too large for the grid are paired against every other body.
-        for &large in &large_bodies {
+        for &large in large_bodies.iter() {
             for (index, _) in bodies.iter().enumerate() {
                 if index as u32 != large {
-                    add_pair(&mut pairs, bodies, large, index as u32);
+                    add_pair(pairs, bodies, large, index as u32);
                 }
             }
         }
@@ -258,5 +298,34 @@ mod tests {
         assert_eq!(pairs.len(), 2);
         assert_eq!(pairs[0], BodyPair::new(BodyId::new(1), BodyId::new(2)));
         assert_eq!(pairs[1], BodyPair::new(BodyId::new(1), BodyId::new(3)));
+    }
+
+    #[test]
+    fn scratch_path_matches_allocating_path_and_is_reusable() {
+        let broadphase = BroadPhase::new(BroadPhaseConfig::with_cell_size(1.0));
+        let bodies = vec![
+            BodyAabb::new(BodyId::new(1), aabb(-2.0, 2.0)),
+            BodyAabb::new(BodyId::new(2), aabb(-1.0, 1.0)),
+            BodyAabb::new(BodyId::new(3), aabb(10.0, 11.0)),
+            BodyAabb::new(BodyId::new(4), Aabb::EMPTY),
+        ];
+        let expected = broadphase.find_pairs(&bodies);
+        let mut scratch = BroadPhaseScratch::default();
+        let first = broadphase
+            .find_pairs_scratch(&bodies, &mut scratch)
+            .to_vec();
+        assert_eq!(first, expected);
+        // Reuse must produce the same output and not accumulate stale pairs.
+        let second = broadphase
+            .find_pairs_scratch(&bodies, &mut scratch)
+            .to_vec();
+        assert_eq!(second, expected);
+        // A smaller follow-up input must not leak pairs from the previous run.
+        let reduced = &bodies[2..];
+        assert!(
+            broadphase
+                .find_pairs_scratch(reduced, &mut scratch)
+                .is_empty()
+        );
     }
 }

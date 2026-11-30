@@ -13,8 +13,8 @@ use crate::phys_body::{
     world_inverse_inertia_from_mass_properties,
 };
 use crate::phys_collide::{
-    BodyAabb, BroadPhase, BroadPhaseConfig, CollisionFilter, closest_points,
-    collide_with_tolerance, leaf_key_at_local_point,
+    BodyAabb, BodyPair, BroadPhase, BroadPhaseConfig, BroadPhaseScratch, CollisionFilter,
+    closest_points, collide_with_tolerance, leaf_key_at_local_point,
 };
 use crate::phys_shape::{MassConfig, MassDistribution, MassProperties, Shape, ShapeMassCache};
 use crate::phys_solver::{
@@ -136,6 +136,9 @@ pub struct World {
     bodies: BodyManager,
     motions: MotionManager,
     broad_phase: BroadPhase,
+    /// Reusable broad-phase buffers, so each step does not re-allocate the
+    /// grid entries and candidate pair list.
+    broad_phase_scratch: BroadPhaseScratch,
     joints: Vec<Option<JointSlot>>,
     joint_count: usize,
     solver: Solver,
@@ -240,6 +243,7 @@ impl World {
             bodies: BodyManager::with_capacity(cinfo.body_buffer_capacity),
             motions: MotionManager::with_capacity(cinfo.motion_buffer_capacity),
             broad_phase: BroadPhase::new(BroadPhaseConfig::default()),
+            broad_phase_scratch: BroadPhaseScratch::default(),
             joints: Vec::new(),
             joint_count: 0,
             solver: Solver::new(solver_settings),
@@ -2677,7 +2681,7 @@ impl World {
             "invalid step delta time"
         );
 
-        let candidates = self.contact_candidates();
+        let candidates = self.contact_candidates_scratch();
         let contacts =
             collect_contacts_with_dispatch(&candidates, self.cinfo.collision_tolerance, dispatch);
         // Trigger overlap transitions are collected from broad-phase AABBs and
@@ -3185,7 +3189,11 @@ impl World {
                 .map(|body| BodyAabb::new(body.id, body.aabb))
                 .collect();
             let mut current = BTreeSet::new();
-            for pair in self.broad_phase.find_pairs(&entries) {
+            let pairs = self
+                .broad_phase
+                .find_pairs_scratch(&entries, &mut self.broad_phase_scratch)
+                .to_vec();
+            for pair in &pairs {
                 let (low, high) = if pair.a < pair.b {
                     (pair.a, pair.b)
                 } else {
@@ -3250,6 +3258,31 @@ impl World {
     }
 
     fn contact_candidates(&self) -> Vec<ContactCandidate> {
+        let entries: Vec<BodyAabb> = self
+            .bodies
+            .iter()
+            .map(|body| BodyAabb::new(body.id, body.aabb))
+            .collect();
+        let pairs = self.broad_phase.find_pairs(&entries);
+        self.contact_candidates_from_pairs(&pairs)
+    }
+
+    /// Step-path variant of [`World::contact_candidates`] reusing the
+    /// world-owned broad-phase scratch buffers to avoid per-step allocation.
+    fn contact_candidates_scratch(&mut self) -> Vec<ContactCandidate> {
+        let entries: Vec<BodyAabb> = self
+            .bodies
+            .iter()
+            .map(|body| BodyAabb::new(body.id, body.aabb))
+            .collect();
+        let pairs = self
+            .broad_phase
+            .find_pairs_scratch(&entries, &mut self.broad_phase_scratch)
+            .to_vec();
+        self.contact_candidates_from_pairs(&pairs)
+    }
+
+    fn contact_candidates_from_pairs(&self, pairs: &[BodyPair]) -> Vec<ContactCandidate> {
         // Constraints with `DISABLE_COLLISIONS` suppress contact generation
         // between their two bodies (the SDK's constraint-pair filter).
         let blocked: std::collections::HashSet<(BodyId, BodyId)> = self
@@ -3267,12 +3300,6 @@ impl World {
             })
             .collect();
 
-        let entries: Vec<BodyAabb> = self
-            .bodies
-            .iter()
-            .map(|body| BodyAabb::new(body.id, body.aabb))
-            .collect();
-        let pairs = self.broad_phase.find_pairs(&entries);
         let mut candidates = Vec::new();
         for pair in pairs {
             let key = if pair.a < pair.b {

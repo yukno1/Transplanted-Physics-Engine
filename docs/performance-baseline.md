@@ -504,3 +504,74 @@ joint_chain_ragdoll	0.019	ms/step	bodies=9 joints=8
 - 数学微基准（实现路径不同，仅作量级参考）：`math_vector4_add/mul` 0.0012 → 0.0009 us/iter；`math_vector4_dot3` 0.0012 → 0.0011 us/iter；`math_quaternion_mul` 0.0076 → 0.0023 us/iter；`math_matrix3_mul_vec` 0.0013 → 0.0014 us/iter；`math_aabb_include_point` 0.0025 → 0.0028 us/iter；`math_vector4_normalize3` 0.0013 → 0.0022 us/iter（`normalize3` 保持 SDK 标量顺序路径，属预期差异）。
 - 整场景 quick：`broadphase_grid` 0.019 → 0.020 ms/iter；`world_fall_n` 0.026 → 0.035 ms/step；`world_stack_10` 0.009 → 0.011 ms/step；`joint_chain_ragdoll` 0.016 → 0.019 ms/step；`raycast_world`/`shape_cast_world` 持平。调度器系列指标落在既有 §8–§10 记录的噪声带内（持久池 0.026 ms/step 与 §8/§9 同量级）。
 - 结论：数学热点未现回归，四元数乘法明显受益于 glam SIMD 路径；整场景 quick 指标较 §7.2 略高（0.3–0.9 ms/千步量级内的差异），但按 §5 与 §10 观测，场景指标单次采集噪声较大，不宜以单次差值断言回归。后续性能回归以本次 §12.2 作为 glam 时代 quick 基线参照；如需确认，可复跑 full 模式与多次采样取中位数。优化验收仍以"微基准趋势 + 世界 trace 逐位不变"为主。
+
+## 13. 宽相数据布局阶段（2026-11-30）：BTreeMap 网格 → 平铺排序式网格
+
+### 13.1 落地范围
+
+- `src/phys_collide/broadphase.rs`：`find_pairs` 删除每步新建的 `BTreeMap<(i32,i32,i32), Vec<u32>>`（每 cell 一次节点分配 + 一次 `Vec` 分配），改为平铺条目 `entries: Vec<((i32,i32,i32), u32)>`（每 body × cell 一条）+ `sort_unstable_by_key` + 等值 run 内两两配对；新增 `BroadPhaseScratch`（entries/large/pairs 三缓冲）与 `find_pairs_scratch`（返回借用 scratch 的切片），`find_pairs` 保持原签名委托临时 scratch。大物体 O(n) 回退与末尾 `(a,b)` 规范排序 + dedup 原样保留——输出集合与旧实现逐位一致。
+- `src/phys_world/world.rs`：`World` 新增 `broad_phase_scratch` 字段；step 主路径 `contact_candidates` 拆为 `contact_candidates_scratch`（`&mut self`，复用 scratch）与 `contact_candidates_from_pairs`（公共 `collect_contacts`/`collect_contacts_parallel` 的 `&self` 签名不变，走分配路径）；`update_trigger_events` 改用 scratch。不引入 `RefCell`，`World` 保持 `Sync`。
+- 每次宽相运行的分配从 O(cells) 降为 O(1)（step 路径进一步为 0），网格条目为连续内存，缓存局部性提升。
+
+### 13.2 基线（改动前，同日同机）
+
+full：`broadphase_grid` 0.273 ms/iter（历史噪声带 §3–§10 为 0.219–0.387）；`world_fall_n` 0.069、`world_fall_n_persistent_pool` 0.095、`world_stack_10` 0.016、`joint_chain_ragdoll` 0.043 ms/step。`cargo test --all-targets` 全绿（lib 604 + 集成）。
+
+### 13.3 最终输出（改动后）
+
+quick：
+
+```text
+# hvk-bench v1 quick=true
+# name	value	unit	detail
+math_vector4_add	0.0009	us/iter	iterations=100000
+math_vector4_mul	0.0009	us/iter	iterations=100000
+math_vector4_dot3	0.0011	us/iter	iterations=100000
+math_vector4_normalize3	0.0023	us/iter	iterations=100000
+math_quaternion_mul	0.0021	us/iter	iterations=100000
+math_matrix3_mul_vec	0.0012	us/iter	iterations=100000
+math_aabb_include_point	0.0024	us/iter	iterations=100000
+broadphase_grid	0.014	ms/iter	bodies=64 pairs=156
+world_fall_n	0.025	ms/step	bodies=16 contacts=15
+world_fall_n_parallel	0.040	ms/step	bodies=16 contacts=15
+world_fall_n_persistent_pool	0.018	ms/step	bodies=16 contacts=15 threads=4 task-graph
+world_fall_n_priority_pool	0.025	ms/step	bodies=16 contacts=15 threads=4 SchedulerConfig { executor: Pool, respect_priority: true, parallel_contact_rows: false, parallel_writeback: false }
+world_fall_n_work_stealing	0.023	ms/step	bodies=16 contacts=15 threads=4 SchedulerConfig { executor: WorkStealing, respect_priority: false, parallel_contact_rows: false, parallel_writeback: false }
+world_fall_n_priority_work_stealing	0.021	ms/step	bodies=16 contacts=15 threads=4 SchedulerConfig { executor: WorkStealing, respect_priority: true, parallel_contact_rows: false, parallel_writeback: false }
+world_fall_n_parallel_contact_rows	0.028	ms/step	bodies=16 contacts=15 threads=4 SchedulerConfig { executor: Pool, respect_priority: false, parallel_contact_rows: true, parallel_writeback: false }
+world_fall_n_parallel_writeback	0.027	ms/step	bodies=16 contacts=15 threads=4 SchedulerConfig { executor: Pool, respect_priority: false, parallel_contact_rows: false, parallel_writeback: true }
+world_fall_n_parallel_stages	0.027	ms/step	bodies=16 contacts=15 threads=4 SchedulerConfig { executor: WorkStealing, respect_priority: false, parallel_contact_rows: true, parallel_writeback: true }
+world_stack_10	0.007	ms/step	bodies=10 contacts=3
+raycast_world	0.003	ms/iter	bodies=17 hits=201
+shape_cast_world	0.001	ms/iter	bodies=1 hits=201
+joint_chain_ragdoll	0.018	ms/step	bodies=9 joints=8
+```
+
+full（两次采样）：
+
+```text
+# hvk-bench v1 quick=false（采样 1 / 采样 2）
+broadphase_grid	0.232 / 0.220	ms/iter	bodies=512 pairs=1906
+world_fall_n	0.062 / 0.060	ms/step	bodies=64 contacts=24
+world_fall_n_parallel	0.084 / 0.075	ms/step	bodies=64 contacts=24
+world_fall_n_persistent_pool	0.073 / 0.072	ms/step	bodies=64 contacts=24 threads=4 task-graph
+world_fall_n_priority_pool	0.067 / 0.072	ms/step	bodies=64 contacts=24 threads=4 SchedulerConfig { executor: Pool, respect_priority: true, parallel_contact_rows: false, parallel_writeback: false }
+world_fall_n_work_stealing	0.067 / 0.076	ms/step	bodies=64 contacts=24 threads=4 SchedulerConfig { executor: WorkStealing, respect_priority: false, parallel_contact_rows: false, parallel_writeback: false }
+world_fall_n_priority_work_stealing	0.069 / 0.069	ms/step	bodies=64 contacts=24 threads=4 SchedulerConfig { executor: WorkStealing, respect_priority: true, parallel_contact_rows: false, parallel_writeback: false }
+world_fall_n_parallel_contact_rows	0.082 / 0.113	ms/step	bodies=64 contacts=24 threads=4 SchedulerConfig { executor: Pool, respect_priority: false, parallel_contact_rows: true, parallel_writeback: false }
+world_fall_n_parallel_writeback	0.100 / 0.118	ms/step	bodies=64 contacts=24 threads=4 SchedulerConfig { executor: Pool, respect_priority: false, parallel_contact_rows: false, parallel_writeback: true }
+world_fall_n_parallel_stages	0.090 / 0.102	ms/step	bodies=64 contacts=24 threads=4 SchedulerConfig { executor: WorkStealing, respect_priority: false, parallel_contact_rows: true, parallel_writeback: true }
+world_stack_10	0.011 / 0.013	ms/step	bodies=10 contacts=8
+raycast_world	0.003 / 0.003	ms/iter	bodies=17 hits=2001
+shape_cast_world	0.001 / 0.001	ms/iter	bodies=1 hits=2001
+joint_chain_ragdoll	0.040 / 0.044	ms/step	bodies=25 joints=24
+```
+
+（两次 full 采样的其余数学微基准与 §12.2 同量级：`math_quaternion_mul` 0.0022/0.0021、`math_matrix3_mul_vec` 0.0012、`math_aabb_include_point` 0.0025/0.0024 us/iter。）
+
+### 13.4 对比与结论
+
+- `broadphase_grid` full：0.273 → 0.232/0.220 ms/iter；quick：§12.2 的 0.020 → 0.014 ms/iter。两次采样均落在历史噪声带低端（0.219–0.387）附近偏下位置，方向一致向好，但按 §5 约定不把单次/少次差值单独归因于本次改动。
+- `world_fall_n` 系列、`world_stack_10`、`joint_chain_ragdoll` 与既有噪声带同量级，未见回归。
+- 确定性门禁：`broadphase.rs` 单元测试（含新增 `scratch_path_matches_allocating_path_and_is_reusable` 复用一致性用例）、S8 宽相确定性、`tests/determinism.rs::GOLDEN_TRACE_30`、S25–S27 并行调度 trace 一致性全绿；`cargo clippy --all-targets -- -D warnings` 零警告。pair 集合逐位不变 → 窄相输入与 `hvk-trace v1` 输出不变。
+- 结论：保留平铺排序式网格与 scratch 复用（结构性收益：每步分配从 O(cells) 降为 O(1) 甚至 0，条目连续内存利于缓存）；性能宣称仍限于"与旧实现输出逐位一致 + 基准趋势无回归偏正"。后续可再评估 cell key 位压缩 + radix sort 与增量式宽相（仅重算 AABB 变化 body）。
