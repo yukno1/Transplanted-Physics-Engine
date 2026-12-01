@@ -125,6 +125,14 @@ pub struct BroadPhaseScratch {
     /// Whether `cell_pairs` holds a complete snapshot of the current entries.
     /// Built lazily so a fresh scratch (e.g. `find_pairs`) never pays for it.
     cell_pairs_built: bool,
+    /// Old `BodyId`s of the changed slots, sorted and deduplicated. Pairs
+    /// involving any of them are stale and removed on an incremental run.
+    changed_ids: Vec<BodyId>,
+    /// Pairs from the previous run that are still valid, kept in sorted order.
+    kept_pairs: Vec<BodyPair>,
+    /// Freshly generated pairs (affected cells + large-body fallback) before
+    /// they are merged into `pairs`.
+    new_pairs: Vec<BodyPair>,
 }
 
 impl Default for BroadPhaseScratch {
@@ -142,6 +150,9 @@ impl Default for BroadPhaseScratch {
             cell_pairs: Vec::new(),
             affected_cells: Vec::new(),
             cell_pairs_built: false,
+            changed_ids: Vec::new(),
+            kept_pairs: Vec::new(),
+            new_pairs: Vec::new(),
         }
     }
 }
@@ -244,6 +255,9 @@ impl BroadPhase {
             cell_pairs,
             affected_cells,
             cell_pairs_built,
+            changed_ids,
+            kept_pairs,
+            new_pairs,
         } = scratch;
 
         // A partial rebuild is only valid when the slot layout is unchanged
@@ -378,8 +392,26 @@ impl BroadPhase {
 
         // Pair generation depends only on the current entries and bodies; the
         // canonical sort below removes any difference in generation order.
-        pairs.clear();
         if use_cell_cache {
+            // Pairs involving an old ID of a changed slot are stale. Every
+            // cell containing a changed body (before or after the move) is in
+            // `affected_cells`, so no unaffected cell can reference it.
+            changed_ids.clear();
+            changed_ids.extend(
+                changed_slots
+                    .iter()
+                    .map(|&index| cached_inputs[index as usize].0),
+            );
+            changed_ids.sort_unstable();
+            changed_ids.dedup();
+            let is_stale = |pair: &BodyPair| {
+                changed_ids.binary_search(&pair.a).is_ok()
+                    || changed_ids.binary_search(&pair.b).is_ok()
+            };
+            kept_pairs.clear();
+            kept_pairs.extend(pairs.iter().copied().filter(|pair| !is_stale(pair)));
+
+            new_pairs.clear();
             // Recompute only the affected cells' lists in place, reusing each
             // list's allocation. All other cells keep their previous pairs.
             for &key in affected_cells.iter() {
@@ -398,12 +430,14 @@ impl BroadPhase {
                 };
                 cell_list.clear();
                 generate_run_pairs(bodies, &entries[start..end], &mut cell_list);
+                new_pairs.extend_from_slice(&cell_list);
                 match slot {
                     Ok(index) => cell_pairs[index] = (key, cell_list),
                     Err(index) => cell_pairs.insert(index, (key, cell_list)),
                 }
             }
         } else {
+            pairs.clear();
             // Build the cache only after a prior run (persistent scratch), so
             // the stateless `find_pairs` path never pays the per-cell setup.
             let build_cache = !cached_inputs.is_empty();
@@ -429,25 +463,38 @@ impl BroadPhase {
             if build_cache {
                 *cell_pairs_built = true;
             }
-        }
-
-        if *cell_pairs_built {
-            for (_, cell_list) in cell_pairs.iter() {
-                pairs.extend_from_slice(cell_list);
-            }
-        }
-
-        // Bodies too large for the grid are paired against every other body.
-        for &large in large_bodies.iter() {
-            for (index, _) in bodies.iter().enumerate() {
-                if index as u32 != large {
-                    add_pair(pairs, bodies, large, index as u32);
+            if *cell_pairs_built {
+                for (_, cell_list) in cell_pairs.iter() {
+                    pairs.extend_from_slice(cell_list);
                 }
             }
         }
 
-        pairs.sort_unstable_by_key(|pair| (pair.a.value(), pair.b.value()));
-        pairs.dedup();
+        // Bodies too large for the grid are paired against every other body.
+        let large_target = if use_cell_cache {
+            &mut *new_pairs
+        } else {
+            &mut *pairs
+        };
+        for &large in large_bodies.iter() {
+            for (index, _) in bodies.iter().enumerate() {
+                if index as u32 != large {
+                    add_pair(large_target, bodies, large, index as u32);
+                }
+            }
+        }
+
+        if use_cell_cache {
+            // Only the freshly generated slice is small enough to sort; the
+            // retained pairs are already canonical. The merge is linear and
+            // yields the same output as a full sort + dedup.
+            new_pairs.sort_unstable();
+            new_pairs.dedup();
+            merge_pair_lists(kept_pairs, new_pairs, pairs);
+        } else {
+            pairs.sort_unstable_by_key(|pair| (pair.a.value(), pair.b.value()));
+            pairs.dedup();
+        }
 
         // Snapshot the inputs so a repeat call can take the fast path. The
         // buffers are resized once and updated in place to keep the steady
@@ -515,6 +562,33 @@ fn generate_run_pairs(bodies: &[BodyAabb], run: &[([u32; 3], u32)], pairs: &mut 
             add_pair(pairs, bodies, first, second);
         }
     }
+}
+
+/// Merge two sorted, internally deduplicated pair lists into `out`, skipping
+/// duplicates across the inputs. `BodyPair`'s derived order is identical to
+/// `(a.value(), b.value())`, so the result matches a full sort + dedup.
+fn merge_pair_lists(left: &[BodyPair], right: &[BodyPair], out: &mut Vec<BodyPair>) {
+    out.clear();
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(left[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(right[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(left[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&left[i..]);
+    out.extend_from_slice(&right[j..]);
 }
 
 #[cfg(test)]
@@ -915,6 +989,114 @@ mod tests {
             broadphase.find_pairs(&bodies)
         );
         assert!(scratch.affected_cells.len() <= 4);
+    }
+
+    #[test]
+    fn incremental_pair_assembly_matches_fresh_rebuild() {
+        let broadphase = BroadPhase::new(BroadPhaseConfig::with_cell_size(1.0));
+        let mut bodies: Vec<BodyAabb> = (0..32)
+            .map(|index| {
+                BodyAabb::new(
+                    BodyId::new(index + 1),
+                    aabb(index as f32 * 0.5, index as f32 * 0.5 + 0.4),
+                )
+            })
+            .collect();
+        let mut scratch = BroadPhaseScratch::default();
+
+        // The per-cell cache is built on a persistent scratch's second run;
+        // an unchanged second input would take the fast path instead.
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        bodies[0] = BodyAabb::new(BodyId::new(1), aabb(0.1, 0.6));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert!(scratch.cell_pairs_built);
+
+        // From now on a single changed slot takes the incremental assembly
+        // path: check that every output is still byte-identical to the fresh
+        // alloc-free result.
+        bodies[0] = BodyAabb::new(BodyId::new(1), aabb(0.2, 0.9));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert_eq!(scratch.changed_slots.len(), 1);
+
+        // Redundant pairs also arise from unaffected bodies sharing an
+        // affected cell; the merge must deduplicate across both inputs.
+        bodies[1] = BodyAabb::new(BodyId::new(2), aabb(0.6, 1.1));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+
+        // Crossing cells, disappearing pairs, large-body fallback and slot
+        // ID reuse all invalidate pairs by the changed slot's old ID.
+        bodies[0] = BodyAabb::new(BodyId::new(1), aabb(2.2, 2.9));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        bodies[0] = BodyAabb::new(BodyId::new(1), Aabb::EMPTY);
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        bodies[3] = BodyAabb::new(BodyId::new(4), aabb(-50.0, 50.0));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        bodies[5] = BodyAabb::new(BodyId::new(500), aabb(2.5, 3.0));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+
+        // Exceeding the change threshold rebuilds globally; a following
+        // single-body change must return to the incremental path with a
+        // complete and still-correct pair list.
+        for (index, body) in bodies.iter_mut().enumerate().take(18).skip(6) {
+            *body = BodyAabb::new(
+                BodyId::new(index as u64 + 1),
+                aabb(index as f32 * 0.5 + 0.2, index as f32 * 0.5 + 0.6),
+            );
+        }
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        bodies[7] = BodyAabb::new(BodyId::new(8), aabb(3.6, 4.1));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert_eq!(scratch.changed_slots.len(), 1);
     }
 
     #[test]
