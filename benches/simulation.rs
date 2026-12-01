@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use proton::body::BodyCinfo;
-use proton::collide::{BodyAabb, BroadPhase, BroadPhaseConfig, closest_points, collide};
+use proton::collide::{
+    BodyAabb, BroadPhase, BroadPhaseConfig, BroadPhaseScratch, closest_points, collide,
+};
 use proton::math::Vec4Ext;
 use proton::math::{Aabb, Mat3, Quat, Transform, Vec4};
 use proton::np_types::{BodyId, MotionType};
@@ -43,6 +45,7 @@ fn main() {
 
     benchmark_math_micro(math_iterations);
     benchmark_broadphase(broadphase_count, broadphase_iterations);
+    benchmark_broadphase_scratch(broadphase_count, broadphase_iterations);
     benchmark_gjk(gjk_iterations);
     benchmark_narrowphase(narrowphase_iterations);
     benchmark_solver(solver_iterations);
@@ -225,6 +228,62 @@ fn benchmark_broadphase(count: usize, iterations: u32) {
     });
     report(
         "broadphase_grid",
+        elapsed,
+        iterations,
+        "ms/iter",
+        format!("bodies={count} pairs={pairs}"),
+    );
+}
+
+fn benchmark_broadphase_scratch(count: usize, iterations: u32) {
+    let base: Vec<BodyAabb> = (0..count)
+        .map(|index| {
+            let x = (index % 32) as f32 * 0.9;
+            let z = (index / 32) as f32 * 0.9;
+            BodyAabb::new(
+                BodyId::new(index as u64 + 1),
+                Aabb::new(
+                    Vec4::from_xyz(x - 0.5, -0.5, z - 0.5),
+                    Vec4::from_xyz(x + 0.5, 0.5, z + 0.5),
+                ),
+            )
+        })
+        .collect();
+    let broadphase = BroadPhase::new(BroadPhaseConfig::default());
+    let mut scratch = BroadPhaseScratch::default();
+    let mut pairs = 0;
+
+    let elapsed = measure(iterations, || {
+        let result = broadphase.find_pairs_scratch(black_box(&base), &mut scratch);
+        pairs = result.len();
+        pairs
+    });
+    report(
+        "broadphase_grid_scratch_static",
+        elapsed,
+        iterations,
+        "ms/iter",
+        format!("bodies={count} pairs={pairs}"),
+    );
+
+    let mut mutable = base.clone();
+    let mut step = 0u32;
+    let elapsed = measure(iterations, || {
+        step += 1;
+        let offset = (step % 16) as f32 * 0.9;
+        mutable[0] = BodyAabb::new(
+            BodyId::new(1),
+            Aabb::new(
+                Vec4::from_xyz(offset - 0.5, -0.5, -0.5),
+                Vec4::from_xyz(offset + 0.5, 0.5, 0.5),
+            ),
+        );
+        let result = broadphase.find_pairs_scratch(black_box(&mutable), &mut scratch);
+        pairs = result.len();
+        pairs
+    });
+    report(
+        "broadphase_grid_scratch_partial",
         elapsed,
         iterations,
         "ms/iter",

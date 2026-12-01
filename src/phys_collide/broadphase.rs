@@ -111,6 +111,12 @@ pub struct BroadPhaseScratch {
     /// the `BodyId` and the `Aabb` are bit-identical; any difference (including
     /// a different body occupying the same slot) triggers a rebuild.
     cached_inputs: Vec<(BodyId, Aabb)>,
+    /// Sorted slot indices whose inputs changed since the cached run. Used by
+    /// the partial rebuild path; empty when a full rebuild is required.
+    changed_slots: Vec<u32>,
+    /// Newly computed cell entries for the changed slots, sorted before being
+    /// merged into `entries`.
+    partial_entries: Vec<([u32; 3], u32)>,
 }
 
 impl Default for BroadPhaseScratch {
@@ -123,6 +129,8 @@ impl Default for BroadPhaseScratch {
             pairs: Vec::new(),
             cached_cell_size: 0.0,
             cached_inputs: Vec::new(),
+            changed_slots: Vec::new(),
+            partial_entries: Vec::new(),
         }
     }
 }
@@ -197,9 +205,10 @@ impl BroadPhase {
     /// Incremental fast path: when the call repeats the previous run's inputs
     /// exactly (same cell size, same per-slot `BodyId` and bit-identical
     /// `Aabb` values), the previous pair list is returned as-is and only an
-    /// O(n) input comparison is paid. Any difference rebuilds from scratch;
-    /// a rebuilt result is always identical to a fresh `find_pairs`, so the
-    /// cache only affects cost, never output.
+    /// O(n) input comparison is paid. When only a few slots changed, their
+    /// entries are rebuilt and merged into the previously sorted entries
+    /// instead of rebuilding the whole grid. Any other difference takes the
+    /// full path; every path produces the same canonically sorted pair set.
     pub fn find_pairs_scratch<'s>(
         &self,
         bodies: &[BodyAabb],
@@ -219,39 +228,122 @@ impl BroadPhase {
             pairs,
             cached_cell_size,
             cached_inputs,
+            changed_slots,
+            partial_entries,
         } = scratch;
 
-        entries.clear();
-        large_bodies.clear();
+        // A partial rebuild is only valid when the slot layout is unchanged
+        // (same cell size and length) and few slots differ. A changed `BodyId`
+        // counts as a change, so shifted slots after a mid-list removal are
+        // detected; once they exceed the threshold the full path takes over.
+        let mut partial = false;
+        if *cached_cell_size == cell_size && cached_inputs.len() == bodies.len() {
+            changed_slots.clear();
+            for (index, entry) in bodies.iter().enumerate() {
+                let cached = &cached_inputs[index];
+                if cached.0 != entry.body || cached.1 != entry.aabb {
+                    changed_slots.push(index as u32);
+                }
+            }
+            partial = !changed_slots.is_empty() && changed_slots.len() <= (bodies.len() / 8).max(8);
+        }
 
-        for (index, entry) in bodies.iter().enumerate() {
-            if entry.aabb.is_empty() || !entry.aabb.is_valid() {
-                continue;
-            }
-            let min = cell_coordinate(entry.aabb.min, cell_size);
-            let max = cell_coordinate(entry.aabb.max, cell_size);
-            let span_x = (max.0 - min.0 + 1) as usize;
-            let span_y = (max.1 - min.1 + 1) as usize;
-            let span_z = (max.2 - min.2 + 1) as usize;
-            let cell_count = span_x.saturating_mul(span_y).saturating_mul(span_z);
-            if cell_count > MAX_CELLS_PER_BODY {
-                large_bodies.push(index as u32);
-                continue;
-            }
-            for x in min.0..=max.0 {
-                for y in min.1..=max.1 {
-                    for z in min.2..=max.2 {
-                        let key = [sign_bias(x), sign_bias(y), sign_bias(z)];
-                        entries.push((key, index as u32));
+        if partial {
+            // Drop the stale entries of the changed bodies from the cached
+            // sorted arrays, then insert their freshly computed entries.
+            let is_changed = |index: u32| changed_slots.binary_search(&index).is_ok();
+            entries.retain(|&(_, index)| !is_changed(index));
+            large_bodies.retain(|&index| !is_changed(index));
+            partial_entries.clear();
+
+            for &index in changed_slots.iter() {
+                let entry = &bodies[index as usize];
+                if entry.aabb.is_empty() || !entry.aabb.is_valid() {
+                    continue;
+                }
+                let min = cell_coordinate(entry.aabb.min, cell_size);
+                let max = cell_coordinate(entry.aabb.max, cell_size);
+                let span_x = (max.0 - min.0 + 1) as usize;
+                let span_y = (max.1 - min.1 + 1) as usize;
+                let span_z = (max.2 - min.2 + 1) as usize;
+                let cell_count = span_x.saturating_mul(span_y).saturating_mul(span_z);
+                if cell_count > MAX_CELLS_PER_BODY {
+                    large_bodies.push(index);
+                    continue;
+                }
+                for x in min.0..=max.0 {
+                    for y in min.1..=max.1 {
+                        for z in min.2..=max.2 {
+                            let key = [sign_bias(x), sign_bias(y), sign_bias(z)];
+                            partial_entries.push((key, index));
+                        }
                     }
                 }
             }
+            partial_entries.sort_unstable_by_key(|&(key, index)| (key, index));
+
+            // Merge the two sorted runs into the radix swap buffer, then make
+            // the merged buffer the live entry list.
+            temp.clear();
+            temp.resize(entries.len() + partial_entries.len(), ([0; 3], 0));
+            let (mut left, mut right, mut out) = (0, 0, 0);
+            while left < entries.len() && right < partial_entries.len() {
+                if entries[left] <= partial_entries[right] {
+                    temp[out] = entries[left];
+                    left += 1;
+                } else {
+                    temp[out] = partial_entries[right];
+                    right += 1;
+                }
+                out += 1;
+            }
+            while left < entries.len() {
+                temp[out] = entries[left];
+                left += 1;
+                out += 1;
+            }
+            while right < partial_entries.len() {
+                temp[out] = partial_entries[right];
+                right += 1;
+                out += 1;
+            }
+            std::mem::swap(entries, temp);
+        } else {
+            entries.clear();
+            large_bodies.clear();
+
+            for (index, entry) in bodies.iter().enumerate() {
+                if entry.aabb.is_empty() || !entry.aabb.is_valid() {
+                    continue;
+                }
+                let min = cell_coordinate(entry.aabb.min, cell_size);
+                let max = cell_coordinate(entry.aabb.max, cell_size);
+                let span_x = (max.0 - min.0 + 1) as usize;
+                let span_y = (max.1 - min.1 + 1) as usize;
+                let span_z = (max.2 - min.2 + 1) as usize;
+                let cell_count = span_x.saturating_mul(span_y).saturating_mul(span_z);
+                if cell_count > MAX_CELLS_PER_BODY {
+                    large_bodies.push(index as u32);
+                    continue;
+                }
+                for x in min.0..=max.0 {
+                    for y in min.1..=max.1 {
+                        for z in min.2..=max.2 {
+                            let key = [sign_bias(x), sign_bias(y), sign_bias(z)];
+                            entries.push((key, index as u32));
+                        }
+                    }
+                }
+            }
+
+            // Radix sorting the sign-biased keys groups each cell's bodies
+            // into one contiguous run; the run order is deterministic.
+            radix_sort_entries(entries, temp, counts);
         }
 
-        // Radix sorting the sign-biased keys groups each cell's bodies into one
-        // contiguous run; the run order is deterministic for a given input.
-        radix_sort_entries(entries, temp, counts);
-
+        // Pair generation is identical for both paths: it only depends on the
+        // current entries and bodies, and the canonical sort below removes any
+        // difference in generation order.
         pairs.clear();
         let mut run_start = 0;
         while run_start < entries.len() {
@@ -282,11 +374,18 @@ impl BroadPhase {
         pairs.dedup();
 
         // Snapshot the inputs so a repeat call can take the fast path. The
-        // buffer is resized once and updated in place to keep the steady state
-        // allocation-free.
-        *cached_cell_size = cell_size;
-        cached_inputs.clear();
-        cached_inputs.extend(bodies.iter().map(|entry| (entry.body, entry.aabb)));
+        // buffers are resized once and updated in place to keep the steady
+        // state allocation-free.
+        if partial {
+            for &index in changed_slots.iter() {
+                let entry = &bodies[index as usize];
+                cached_inputs[index as usize] = (entry.body, entry.aabb);
+            }
+        } else {
+            *cached_cell_size = cell_size;
+            cached_inputs.clear();
+            cached_inputs.extend(bodies.iter().map(|entry| (entry.body, entry.aabb)));
+        }
 
         pairs
     }
@@ -496,6 +595,115 @@ mod tests {
             .find_pairs_scratch(&bodies, &mut scratch)
             .to_vec();
         assert_eq!(again, broadphase.find_pairs(&bodies));
+    }
+
+    #[test]
+    fn partial_rebuild_matches_fresh_rebuild() {
+        let broadphase = BroadPhase::new(BroadPhaseConfig::with_cell_size(1.0));
+        let mut bodies = vec![
+            BodyAabb::new(BodyId::new(1), aabb(0.0, 1.0)),
+            BodyAabb::new(BodyId::new(2), aabb(0.5, 1.5)),
+            BodyAabb::new(BodyId::new(3), aabb(2.0, 3.0)),
+            BodyAabb::new(BodyId::new(4), Aabb::EMPTY),
+        ];
+        let mut scratch = BroadPhaseScratch::default();
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+
+        // Moving one body across cells takes the partial path.
+        bodies[2] = BodyAabb::new(BodyId::new(3), aabb(0.9, 1.9));
+        let moved = broadphase
+            .find_pairs_scratch(&bodies, &mut scratch)
+            .to_vec();
+        assert_eq!(scratch.changed_slots, vec![2]);
+        assert_eq!(moved, broadphase.find_pairs(&bodies));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            moved
+        );
+
+        // Empty/non-empty transitions and the large-body fallback.
+        bodies[1] = BodyAabb::new(BodyId::new(2), Aabb::EMPTY);
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        bodies[0] = BodyAabb::new(BodyId::new(1), aabb(-20.0, 20.0));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+
+        // Adding a slot changes the length and forces a full rebuild.
+        bodies.push(BodyAabb::new(BodyId::new(5), aabb(0.2, 0.8)));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+
+        // Reusing a slot with a different id is a change, not a stale entry.
+        bodies[0] = BodyAabb::new(BodyId::new(9), aabb(0.0, 1.0));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+
+        // More than max(8, n/8) changed slots fall back to a full rebuild.
+        let many: Vec<BodyAabb> = (0..32)
+            .map(|index| {
+                BodyAabb::new(
+                    BodyId::new(100 + index),
+                    aabb(index as f32, index as f32 + 0.5),
+                )
+            })
+            .collect();
+        let mut many_scratch = BroadPhaseScratch::default();
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&many, &mut many_scratch)
+                .to_vec(),
+            broadphase.find_pairs(&many)
+        );
+        let mut shifted = many.clone();
+        for index in 0..9 {
+            shifted[index as usize] = BodyAabb::new(
+                BodyId::new(100 + index),
+                aabb(index as f32 + 0.25, index as f32 + 0.75),
+            );
+        }
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&shifted, &mut many_scratch)
+                .to_vec(),
+            broadphase.find_pairs(&shifted)
+        );
+        assert_eq!(many_scratch.changed_slots.len(), 9);
+
+        // A mid-list removal with a replacement at the end shifts every slot
+        // and must not reuse stale indexed entries.
+        let mut shifted = many.clone();
+        shifted.remove(0);
+        shifted.push(BodyAabb::new(BodyId::new(200), aabb(40.0, 41.0)));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&shifted, &mut many_scratch)
+                .to_vec(),
+            broadphase.find_pairs(&shifted)
+        );
     }
 
     #[test]

@@ -622,3 +622,26 @@ full 两次采样：`broadphase_grid` 0.293/0.281 ms/iter；`world_fall_n_persis
 - 确定性门禁：`cargo test --all-targets` 全绿（782 通过，含新增快路径失效用例与既有 7 个宽相测试）、S8 宽相确定性、`GOLDEN_TRACE_30`、S25–S27 全部通过 → pair 集合与 `hvk-trace v1` 输出逐位不变；`cargo clippy --all-targets -- -D warnings` 零警告；改动文件无 fmt diff。
 - 结论：**保留**。结构性收益：睡眠/静止场景每步宽相成本从全量重建降为 O(n) 值比较（真实引擎场景的主要形态）；step 内第二次宽相调用（trigger 路径）在同步稳定时免费。收益宣称如实限于"门禁锁定的逐位一致 + 基准噪声带内无回归"。后续项（按需小步）：部分重建（仅变化 body 的 entries 增量插入有序数组）、持久 cell 哈希 + 逐 cell pair 缓存（完整 SDK `hknpBroadPhase` 语义）。
 - 过程备注：直接调用裸 `rustfmt`（不带 edition 参数）会按 2015 edition 默认格式化，与项目格式冲突；格式化改动文件应通过 `cargo fmt`（限定范围）或携带正确 edition 参数完成。
+
+## 16. 增量式宽相第二步：可测量基准与部分重建（2026-12-01）
+
+### 16.1 落地范围
+
+- `benches/simulation.rs`：新增 `benchmark_broadphase_scratch`，与 `broadphase_grid` 同规模（full 512 body / 10 iter，quick 64 / 3 iter），复用同一个 `BroadPhaseScratch`。`broadphase_grid_scratch_static` 输入逐次不变（命中 §15 快路径）；`broadphase_grid_scratch_partial` 每步确定性地只移动 body 0 的 AABB（触发部分重建）。此前 `broadphase_grid` 调用无状态 `find_pairs`，每轮新建 scratch，增量路径在基准中从未被触发——这是 §15 收益无法测量的根因。
+- `src/phys_collide/broadphase.rs`：scratch 新增 `changed_slots: Vec<u32>` 与 `partial_entries: Vec<([u32;3], u32)>`。`find_pairs_scratch` 在 cell size/len 不变且变化槽位数 ≤ `max(8, n/8)` 时走部分重建：从既有有序 `entries` 剔除变化 body 条目、只为变化 body 计算 cell key、用小数组排序 + 归并到 radix 交换缓冲；否则全量重建。配对与规范排序逻辑两条路径共用，输出恒等。快照只更新变化槽位，稳态零分配。
+- 新增单元测试 `partial_rebuild_matches_fresh_rebuild`：跨 cell 移动、空↔非空、大物体回退、末尾新增、换 id、阈值回退（9/32 槽变化）、中间删除加末尾补位，逐次与全新 `find_pairs` 逐位比对，并断言部分路径/阈值回退确实走到。
+- World 与公共 API 均无改动。
+
+### 16.2 基线（改动前，同日同机）
+
+full 两次采样：`broadphase_grid` 0.279 / 0.267 ms/iter，`broadphase_grid_scratch_static` 0.000 / 0.000，`broadphase_grid_scratch_partial` 0.204 / 0.211 ms/iter；quick：`broadphase_grid` 0.022、`broadphase_grid_scratch_static` 0.000、`broadphase_grid_scratch_partial` 0.021 ms/iter。
+
+### 16.3 最终输出（改动后）
+
+full 两次采样：`broadphase_grid` 0.267 / 0.281 ms/iter，`broadphase_grid_scratch_static` 0.000 / 0.000，`broadphase_grid_scratch_partial` 0.112 / 0.121 ms/iter；quick：`broadphase_grid` 0.018、`broadphase_grid_scratch_static` 0.000、`broadphase_grid_scratch_partial` 0.008 ms/iter。pairs 数量不变（full 1906/1909、quick 156/159）。
+
+### 16.4 对比与结论
+
+- `broadphase_grid_scratch_partial`：full 0.204/0.211（基线）→ 0.112/0.121 ms/iter（约 1.8×），quick 0.021 → 0.008（约 2.6×）。这是本轮可归因的稳定收益：基准只改变一个 body，部分路径每步只重建该 body 的 cell 条目；`broadphase_grid`（每轮新建 scratch）与 `scratch_static` 无变化，说明收益来自部分重建而非环境波动。
+- 确定性门禁：`cargo test --all-targets` 全绿（783 通过，含新增部分重建用例与既有 9 个宽相测试）、S8 宽相确定性、`GOLDEN_TRACE_30`、S25–S27 全部通过 → pair 集合与 `hvk-trace v1` 输出逐位不变；`cargo clippy --all-targets -- -D warnings` 零警告；改动文件无 fmt diff（按 `rustfmt --edition 2024` 修复，见 §15 备注）。
+- 结论：**保留**。后续项（按需小步）：持久 cell 哈希 + 逐 cell pair 缓存（完整 SDK `hknpBroadPhase` 语义）；若继续做增量，应沿用本节新增的 scratch 持久基准验证，不要用每轮新建 scratch 的 `broadphase_grid`。
