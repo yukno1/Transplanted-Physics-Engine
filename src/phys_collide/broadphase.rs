@@ -117,6 +117,14 @@ pub struct BroadPhaseScratch {
     /// Newly computed cell entries for the changed slots, sorted before being
     /// merged into `entries`.
     partial_entries: Vec<([u32; 3], u32)>,
+    /// Per-cell pair lists, keyed by the sign-biased cell key in ascending
+    /// order. Unaffected cells reuse their list across partial rebuilds.
+    cell_pairs: Vec<([u32; 3], Vec<BodyPair>)>,
+    /// Keys whose pair lists must be recomputed on the current partial run.
+    affected_cells: Vec<[u32; 3]>,
+    /// Whether `cell_pairs` holds a complete snapshot of the current entries.
+    /// Built lazily so a fresh scratch (e.g. `find_pairs`) never pays for it.
+    cell_pairs_built: bool,
 }
 
 impl Default for BroadPhaseScratch {
@@ -131,6 +139,9 @@ impl Default for BroadPhaseScratch {
             cached_inputs: Vec::new(),
             changed_slots: Vec::new(),
             partial_entries: Vec::new(),
+            cell_pairs: Vec::new(),
+            affected_cells: Vec::new(),
+            cell_pairs_built: false,
         }
     }
 }
@@ -230,6 +241,9 @@ impl BroadPhase {
             cached_inputs,
             changed_slots,
             partial_entries,
+            cell_pairs,
+            affected_cells,
+            cell_pairs_built,
         } = scratch;
 
         // A partial rebuild is only valid when the slot layout is unchanged
@@ -248,10 +262,26 @@ impl BroadPhase {
             partial = !changed_slots.is_empty() && changed_slots.len() <= (bodies.len() / 8).max(8);
         }
 
+        // The cell pair cache is only useful for a persistent scratch; a
+        // fresh one (the stateless `find_pairs` API) skips its build cost.
+        let use_cell_cache = partial && *cell_pairs_built;
         if partial {
+            // Collect the cells of the changed bodies before dropping their
+            // entries: both old and new cells need their pair lists recomputed
+            // because a move within a cell can change overlap results too.
+            if use_cell_cache {
+                affected_cells.clear();
+            }
+            let is_changed = |index: u32| changed_slots.binary_search(&index).is_ok();
+            if use_cell_cache {
+                for &(key, index) in entries.iter() {
+                    if is_changed(index) {
+                        affected_cells.push(key);
+                    }
+                }
+            }
             // Drop the stale entries of the changed bodies from the cached
             // sorted arrays, then insert their freshly computed entries.
-            let is_changed = |index: u32| changed_slots.binary_search(&index).is_ok();
             entries.retain(|&(_, index)| !is_changed(index));
             large_bodies.retain(|&index| !is_changed(index));
             partial_entries.clear();
@@ -281,6 +311,11 @@ impl BroadPhase {
                 }
             }
             partial_entries.sort_unstable_by_key(|&(key, index)| (key, index));
+            if use_cell_cache {
+                affected_cells.extend(partial_entries.iter().map(|&(key, _)| key));
+                affected_cells.sort_unstable();
+                affected_cells.dedup();
+            }
 
             // Merge the two sorted runs into the radix swap buffer, then make
             // the merged buffer the live entry list.
@@ -341,24 +376,65 @@ impl BroadPhase {
             radix_sort_entries(entries, temp, counts);
         }
 
-        // Pair generation is identical for both paths: it only depends on the
-        // current entries and bodies, and the canonical sort below removes any
-        // difference in generation order.
+        // Pair generation depends only on the current entries and bodies; the
+        // canonical sort below removes any difference in generation order.
         pairs.clear();
-        let mut run_start = 0;
-        while run_start < entries.len() {
-            let cell = entries[run_start].0;
-            let mut run_end = run_start + 1;
-            while run_end < entries.len() && entries[run_end].0 == cell {
-                run_end += 1;
-            }
-            for offset in run_start..run_end {
-                let first = entries[offset].1;
-                for second in &entries[offset + 1..run_end] {
-                    add_pair(pairs, bodies, first, second.1);
+        if use_cell_cache {
+            // Recompute only the affected cells' lists in place, reusing each
+            // list's allocation. All other cells keep their previous pairs.
+            for &key in affected_cells.iter() {
+                let start = entries.partition_point(|&(cell, _)| cell < key);
+                let end = entries.partition_point(|&(cell, _)| cell <= key);
+                let slot = cell_pairs.binary_search_by_key(&key, |&(cell, _)| cell);
+                if start == end {
+                    if let Ok(index) = slot {
+                        cell_pairs.remove(index);
+                    }
+                    continue;
+                }
+                let mut cell_list = match slot {
+                    Ok(index) => std::mem::take(&mut cell_pairs[index].1),
+                    Err(_) => Vec::new(),
+                };
+                cell_list.clear();
+                generate_run_pairs(bodies, &entries[start..end], &mut cell_list);
+                match slot {
+                    Ok(index) => cell_pairs[index] = (key, cell_list),
+                    Err(index) => cell_pairs.insert(index, (key, cell_list)),
                 }
             }
-            run_start = run_end;
+        } else {
+            // Build the cache only after a prior run (persistent scratch), so
+            // the stateless `find_pairs` path never pays the per-cell setup.
+            let build_cache = !cached_inputs.is_empty();
+            if build_cache {
+                cell_pairs.clear();
+            }
+            let mut run_start = 0;
+            while run_start < entries.len() {
+                let cell = entries[run_start].0;
+                let mut run_end = run_start + 1;
+                while run_end < entries.len() && entries[run_end].0 == cell {
+                    run_end += 1;
+                }
+                if build_cache {
+                    let mut cell_list = Vec::new();
+                    generate_run_pairs(bodies, &entries[run_start..run_end], &mut cell_list);
+                    cell_pairs.push((cell, cell_list));
+                } else {
+                    generate_run_pairs(bodies, &entries[run_start..run_end], pairs);
+                }
+                run_start = run_end;
+            }
+            if build_cache {
+                *cell_pairs_built = true;
+            }
+        }
+
+        if *cell_pairs_built {
+            for (_, cell_list) in cell_pairs.iter() {
+                pairs.extend_from_slice(cell_list);
+            }
         }
 
         // Bodies too large for the grid are paired against every other body.
@@ -426,6 +502,18 @@ fn add_pair(pairs: &mut Vec<BodyPair>, bodies: &[BodyAabb], first: u32, second: 
     }
     if first.aabb.overlaps(&second.aabb) {
         pairs.push(BodyPair::new(first.body, second.body));
+    }
+}
+
+/// Generate the overlapping pairs inside one contiguous cell run.
+///
+/// Shared by the full build, the cached per-cell rebuild, and the uncached
+/// direct path so all three produce byte-identical pair lists.
+fn generate_run_pairs(bodies: &[BodyAabb], run: &[([u32; 3], u32)], pairs: &mut Vec<BodyPair>) {
+    for (offset, &(_, first)) in run.iter().enumerate() {
+        for &(_, second) in &run[offset + 1..] {
+            add_pair(pairs, bodies, first, second);
+        }
     }
 }
 
@@ -704,6 +792,129 @@ mod tests {
                 .to_vec(),
             broadphase.find_pairs(&shifted)
         );
+    }
+
+    #[test]
+    fn cell_pair_cache_matches_fresh_rebuild() {
+        let broadphase = BroadPhase::new(BroadPhaseConfig::with_cell_size(1.0));
+        let mut bodies: Vec<BodyAabb> = (0..16)
+            .map(|index| {
+                BodyAabb::new(
+                    BodyId::new(index + 1),
+                    aabb(index as f32, index as f32 + 0.6),
+                )
+            })
+            .collect();
+        let mut scratch = BroadPhaseScratch::default();
+
+        // A fresh scratch skips the per-cell setup; a persistent one builds
+        // the cache on its second run.
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert!(!scratch.cell_pairs_built);
+        bodies[0] = BodyAabb::new(
+            BodyId::new(1),
+            Aabb::new(
+                Vec4::from_xyz(0.1, -2.0, -2.0),
+                Vec4::from_xyz(0.9, -1.9, -1.9),
+            ),
+        );
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert!(scratch.cell_pairs_built);
+
+        // Crossing a cell boundary must invalidate both the old and new cell.
+        bodies[0] = BodyAabb::new(
+            BodyId::new(1),
+            Aabb::new(
+                Vec4::from_xyz(0.2, -2.0, -2.0),
+                Vec4::from_xyz(1.1, -1.9, -1.9),
+            ),
+        );
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert!(scratch.affected_cells.len() <= 4);
+
+        // Overlap changes within unchanged cells, a vanishing cell, the large
+        // body fallback and slot reuse all keep the cached lists in sync.
+        bodies[1] = BodyAabb::new(BodyId::new(2), aabb(1.0, 1.4));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        bodies[2] = BodyAabb::new(BodyId::new(3), aabb(1.2, 1.8));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        bodies[2] = BodyAabb::new(BodyId::new(3), aabb(1.6, 1.9));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        bodies[4] = BodyAabb::new(BodyId::new(5), Aabb::EMPTY);
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        bodies[3] = BodyAabb::new(BodyId::new(4), aabb(-20.0, 20.0));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        bodies[5] = BodyAabb::new(BodyId::new(100), aabb(5.0, 5.6));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+
+        // More than max(8, n/8) changes rebuild from scratch and leave a
+        // complete cell cache for the next incremental run.
+        for index in 6..15 {
+            bodies[index as usize] = BodyAabb::new(
+                BodyId::new(index + 1),
+                aabb(index as f32 + 0.3, index as f32 + 0.8),
+            );
+        }
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert!(scratch.cell_pairs_built);
+        bodies[6] = BodyAabb::new(BodyId::new(7), aabb(6.4, 6.9));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert!(scratch.affected_cells.len() <= 4);
     }
 
     #[test]
