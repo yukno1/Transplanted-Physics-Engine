@@ -692,3 +692,33 @@ full 两次采样：`broadphase_grid` 0.306 / 0.308 ms/iter，`broadphase_grid_s
 - `broadphase_grid_scratch_partial`：full 0.093/0.097（基线）→ 0.015/0.016 ms/iter（约 6×），quick 0.011 → 0.007。这是本轮明确可归因的收益：每步不再对全部 ~1900 个 pair 做 O(P log P) 排序，只剩 O(P) 旧 ID 过滤与受影响 cell 的小规模排序/归并；`broadphase_grid`（新建 scratch）0.286/0.289 → 0.306/0.308 处于历史噪声带，`scratch_static` 不变，排除环境波动。
 - 确定性门禁：`cargo test --all-targets` 全绿（785 通过，含新增增量组装用例与既有 10 个宽相测试）、S8 宽相确定性、`GOLDEN_TRACE_30`、S25–S27 全部通过 → pair 集合与 `hvk-trace v1` 输出逐位不变；`cargo clippy --all-targets -- -D warnings` 零警告；改动文件无 fmt diff（`rustfmt --edition 2024`）。
 - 结论：**保留**。后续项（按需小步）：① 更大变化阈值下的部分重建策略调优；② 完整 SDK `hknpBroadPhase` 的持久哈希布局（cell key 哈希 + 逐 cell 生命周期管理）；③ 将增量宽相接入 step 主路径的真实收益复测（当前 world trace 每步大量 body 移动，主要落在全量路径）。验证一律沿用 scratch 持久基准。
+
+## 19. 宽相路径命中率可观测化与 world step 复测（2026-12-01）
+
+### 19.1 落地范围
+
+- `src/phys_collide/broadphase.rs`：新增 `BroadPhaseRunStats`（`runs` / `unchanged_runs` / `partial_runs` / `full_runs` / `last_changed_slots` / `max_changed_slots`）与 `BroadPhaseScratch::stats()`；`find_pairs_scratch` 的三条路径各计一次数。统计是纯附加只读状态，不参与 pair 生成、排序或去重，也不进入 trace/快照。
+- `src/phys_collide/mod.rs` 导出该类型；`src/phys_world/world.rs` 新增 `World::broad_phase_stats()`，未扩展 `WorldStats`（避免破坏 `world.rs` 中 `WorldStats` 全字段字面量断言）。
+- `benches/simulation.rs` 仅在 `scratch_static` / `scratch_partial` / `world_fall_n` / `world_fall_n_persistent_pool` 的详情串追加统计，不改场景与计时区间。
+- 新增 `run_stats_track_fast_partial_and_full_paths`：逐步断言首次 full、输入不变 unchanged、单槽位 partial、10/16 超阈值 full 的精确计数，并同步比对输出与 `find_pairs` 一致。
+
+### 19.2 基线（改动前，同日同机）
+
+full 两次采样：`broadphase_grid` 0.304 / 0.282 ms/iter，`scratch_static` 0.000 / 0.000，`scratch_partial` 0.018 / 0.016，`world_fall_n` 0.067 / 0.070 ms/step；quick：`broadphase_grid` 0.022，`scratch_static` 0.000，`scratch_partial` 0.007，`world_fall_n` 0.028。
+
+### 19.3 最终输出与命中率（改动后）
+
+full 两次采样：`broadphase_grid` 0.300 / 0.295，`scratch_static` 0.000 / 0.000，`scratch_partial` 0.016 / 0.014，`world_fall_n` 0.077 / 0.066，`world_fall_n_persistent_pool` 0.088 / 0.062（改动前未单独采集该项，仅作参考）。quick：`broadphase_grid` 0.020，`scratch_static` 0.000，`scratch_partial` 0.007，`world_fall_n` 0.023。pairs/contacts 数量不变（full 1906/1909、contacts 24）。
+
+同一运行的路径计数（full，10 次迭代 / 60 步）：
+
+- `scratch_static`：`runs=11, unchanged=10, full=1` —— 首次建立后全部命中快路径。
+- `scratch_partial`：`runs=22, unchanged=10, partial=11, full=1` —— 静态段与单 body 移动段各走预期路径。
+- `world_fall_n` / `world_fall_n_persistent_pool`：`runs=60, unchanged=0, partial=0, full=60`，`last_changed_slots=64`（首次 65 = 含静态地面），`max_changed_slots=65`。
+
+### 19.4 结论与后续
+
+- 修正此前推断：每步只有 **1 次**宽相调用。`update_trigger_events` 在 `trigger_bodies` 为空时直接早退（`world.rs:3195`），不调用宽相；不存在「第二次调用命中快路径」的抵消效应。
+- `world_fall_n` 每步 64 个动态 body 的 AABB 全部变化，阈值仅 `max(8, 64/8)=8`，因此 60/60 步全部走全量路径，§16–§18 的增量优化在真实 world step 中**从未生效**。基准数值前后均在噪声带内，与此一致；本步只增加诊断，不宣称性能收益。
+- **否决单纯调大阈值**：把所有 body 变化都纳入 partial 只是让「全量重建」变成「所有 cell 都受影响 + 所有 pair 都要重新过滤/排序」的增量路径，理论上不省工作且多一层维护成本。下一步应转向能真正减少命中集合的方案（例如基于 cell 归属/AABB 裕度的变化判定，需先论证对逐位输出的影响），或完整 SDK 持久哈希布局；验证仍沿用 scratch 持久基准，并以本节的 world step 命中率作为接入判据。
+- 确定性门禁：`cargo test --all-targets` 全绿（786 通过，含新增统计用例）、S8 宽相确定性、`GOLDEN_TRACE_30`、S25–S27 全部通过；`cargo clippy --all-targets -- -D warnings` 零警告；改动文件无 fmt diff。

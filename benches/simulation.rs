@@ -263,7 +263,7 @@ fn benchmark_broadphase_scratch(count: usize, iterations: u32) {
         elapsed,
         iterations,
         "ms/iter",
-        format!("bodies={count} pairs={pairs}"),
+        format!("bodies={count} pairs={pairs} bp={:?}", scratch.stats()),
     );
 
     let mut mutable = base.clone();
@@ -287,7 +287,7 @@ fn benchmark_broadphase_scratch(count: usize, iterations: u32) {
         elapsed,
         iterations,
         "ms/iter",
-        format!("bodies={count} pairs={pairs}"),
+        format!("bodies={count} pairs={pairs} bp={:?}", scratch.stats()),
     );
 }
 
@@ -414,7 +414,10 @@ fn benchmark_world_fall(body_count: usize, steps: usize, threads: usize, name: &
         elapsed,
         steps as u32,
         "ms/step",
-        format!("bodies={body_count} contacts={contacts}"),
+        format!(
+            "bodies={body_count} contacts={contacts} bp={:?}",
+            world.broad_phase_stats()
+        ),
     );
 }
 
@@ -432,7 +435,10 @@ fn benchmark_world_fall_persistent_pool(body_count: usize, steps: usize, threads
         elapsed,
         steps as u32,
         "ms/step",
-        format!("bodies={body_count} contacts={contacts} threads={threads} task-graph"),
+        format!(
+            "bodies={body_count} contacts={contacts} threads={threads} task-graph bp={:?}",
+            world.broad_phase_stats()
+        ),
     );
 }
 

@@ -13,8 +13,8 @@ use crate::phys_body::{
     world_inverse_inertia_from_mass_properties,
 };
 use crate::phys_collide::{
-    BodyAabb, BodyPair, BroadPhase, BroadPhaseConfig, BroadPhaseScratch, CollisionFilter,
-    closest_points, collide_with_tolerance, leaf_key_at_local_point,
+    BodyAabb, BodyPair, BroadPhase, BroadPhaseConfig, BroadPhaseRunStats, BroadPhaseScratch,
+    CollisionFilter, closest_points, collide_with_tolerance, leaf_key_at_local_point,
 };
 use crate::phys_shape::{MassConfig, MassDistribution, MassProperties, Shape, ShapeMassCache};
 use crate::phys_solver::{
@@ -2446,6 +2446,14 @@ impl World {
     /// Contact points generated during the most recent step.
     pub fn last_contact_count(&self) -> usize {
         self.last_contact_count
+    }
+
+    /// Cumulative broad-phase rebuild path counters for the shared scratch.
+    ///
+    /// A step makes one broad-phase call for contact candidates; the trigger
+    /// path adds a second one only when trigger bodies exist.
+    pub fn broad_phase_stats(&self) -> BroadPhaseRunStats {
+        self.broad_phase_scratch.stats()
     }
 
     /// Constraint islands solved during the most recent step.

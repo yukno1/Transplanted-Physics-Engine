@@ -48,7 +48,9 @@ pub mod shape_cast;
 pub(crate) mod epa;
 pub(crate) mod support;
 
-pub use broadphase::{BodyAabb, BodyPair, BroadPhase, BroadPhaseConfig, BroadPhaseScratch};
+pub use broadphase::{
+    BodyAabb, BodyPair, BroadPhase, BroadPhaseConfig, BroadPhaseRunStats, BroadPhaseScratch,
+};
 pub use filter::{CollisionFilter, GroupCollisionFilter, PairCollisionFilter};
 pub use gjk::{GjkResult, closest_points, intersects};
 pub use manifold::{ContactPoint, Manifold};

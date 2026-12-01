@@ -82,6 +82,25 @@ pub struct BroadPhase {
 /// of exploding the grid (matches the SDK's "large object" concern).
 const MAX_CELLS_PER_BODY: usize = 4096;
 
+/// Snapshot of which rebuild path the last runs of a [`BroadPhaseScratch`]
+/// took. Counters are cumulative and are ignored by `find_pairs`, so they only
+/// affect diagnostics, never the generated pair set or its order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BroadPhaseRunStats {
+    /// Total number of `find_pairs_scratch` calls on this scratch.
+    pub runs: u64,
+    /// Calls that reused the cached pair list without rebuilding.
+    pub unchanged_runs: u64,
+    /// Calls that rebuilt only the changed slots' entries and pairs.
+    pub partial_runs: u64,
+    /// Calls that rebuilt the whole grid and pair list.
+    pub full_runs: u64,
+    /// Number of changed slots detected on the most recent call.
+    pub last_changed_slots: usize,
+    /// Largest number of changed slots detected on this scratch.
+    pub max_changed_slots: usize,
+}
+
 /// Flat buffers reused between broad-phase runs so repeated steps (e.g. every
 /// `World::step`) do not re-allocate per grid cell. Kept outside [`BroadPhase`]
 /// so the phase itself stays stateless and cloneable.
@@ -133,6 +152,8 @@ pub struct BroadPhaseScratch {
     /// Freshly generated pairs (affected cells + large-body fallback) before
     /// they are merged into `pairs`.
     new_pairs: Vec<BodyPair>,
+    /// Cumulative path counters; see [`BroadPhaseRunStats`].
+    stats: BroadPhaseRunStats,
 }
 
 impl Default for BroadPhaseScratch {
@@ -153,7 +174,15 @@ impl Default for BroadPhaseScratch {
             changed_ids: Vec::new(),
             kept_pairs: Vec::new(),
             new_pairs: Vec::new(),
+            stats: BroadPhaseRunStats::default(),
         }
+    }
+}
+
+impl BroadPhaseScratch {
+    /// Snapshot of the rebuild paths taken so far on this scratch.
+    pub fn stats(&self) -> BroadPhaseRunStats {
+        self.stats
     }
 }
 
@@ -239,6 +268,9 @@ impl BroadPhase {
         let cell_size = self.config.cell_size;
 
         if scratch.cached_cell_size == cell_size && inputs_match(&scratch.cached_inputs, bodies) {
+            scratch.stats.runs += 1;
+            scratch.stats.unchanged_runs += 1;
+            scratch.stats.last_changed_slots = 0;
             return &scratch.pairs;
         }
 
@@ -258,6 +290,7 @@ impl BroadPhase {
             changed_ids,
             kept_pairs,
             new_pairs,
+            stats,
         } = scratch;
 
         // A partial rebuild is only valid when the slot layout is unchanged
@@ -265,6 +298,7 @@ impl BroadPhase {
         // counts as a change, so shifted slots after a mid-list removal are
         // detected; once they exceed the threshold the full path takes over.
         let mut partial = false;
+        let mut changed_count = bodies.len();
         if *cached_cell_size == cell_size && cached_inputs.len() == bodies.len() {
             changed_slots.clear();
             for (index, entry) in bodies.iter().enumerate() {
@@ -273,8 +307,18 @@ impl BroadPhase {
                     changed_slots.push(index as u32);
                 }
             }
+            changed_count = changed_slots.len();
             partial = !changed_slots.is_empty() && changed_slots.len() <= (bodies.len() / 8).max(8);
         }
+
+        stats.runs += 1;
+        if partial {
+            stats.partial_runs += 1;
+        } else {
+            stats.full_runs += 1;
+        }
+        stats.last_changed_slots = changed_count;
+        stats.max_changed_slots = stats.max_changed_slots.max(changed_count);
 
         // The cell pair cache is only useful for a persistent scratch; a
         // fresh one (the stateless `find_pairs` API) skips its build cost.
@@ -1097,6 +1141,97 @@ mod tests {
             broadphase.find_pairs(&bodies)
         );
         assert_eq!(scratch.changed_slots.len(), 1);
+    }
+
+    #[test]
+    fn run_stats_track_fast_partial_and_full_paths() {
+        let broadphase = BroadPhase::new(BroadPhaseConfig::with_cell_size(1.0));
+        let mut bodies: Vec<BodyAabb> = (0..16)
+            .map(|index| {
+                BodyAabb::new(
+                    BodyId::new(index as u64 + 1),
+                    aabb(index as f32 * 3.0, index as f32 * 3.0 + 0.5),
+                )
+            })
+            .collect();
+        let mut scratch = BroadPhaseScratch::default();
+
+        // First run has no snapshot to compare against: full rebuild.
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert_eq!(
+            scratch.stats(),
+            BroadPhaseRunStats {
+                runs: 1,
+                full_runs: 1,
+                last_changed_slots: 16,
+                max_changed_slots: 16,
+                ..BroadPhaseRunStats::default()
+            }
+        );
+
+        // Identical inputs take the cached fast path.
+        broadphase.find_pairs_scratch(&bodies, &mut scratch);
+        assert_eq!(
+            scratch.stats(),
+            BroadPhaseRunStats {
+                runs: 2,
+                unchanged_runs: 1,
+                full_runs: 1,
+                last_changed_slots: 0,
+                max_changed_slots: 16,
+                ..BroadPhaseRunStats::default()
+            }
+        );
+
+        // One body moving within its cell is a partial rebuild.
+        bodies[0] = BodyAabb::new(BodyId::new(1), aabb(0.1, 0.4));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert_eq!(
+            scratch.stats(),
+            BroadPhaseRunStats {
+                runs: 3,
+                unchanged_runs: 1,
+                partial_runs: 1,
+                full_runs: 1,
+                last_changed_slots: 1,
+                max_changed_slots: 16,
+            }
+        );
+
+        // Ten of sixteen slots exceed the max(8, n/8) threshold: full rebuild.
+        for (index, body) in bodies.iter_mut().enumerate().skip(1).take(10) {
+            *body = BodyAabb::new(
+                BodyId::new(index as u64 + 1),
+                aabb(index as f32 * 3.0 + 0.1, index as f32 * 3.0 + 0.4),
+            );
+        }
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert_eq!(
+            scratch.stats(),
+            BroadPhaseRunStats {
+                runs: 4,
+                unchanged_runs: 1,
+                partial_runs: 1,
+                full_runs: 2,
+                last_changed_slots: 10,
+                max_changed_slots: 16,
+            }
+        );
     }
 
     #[test]
