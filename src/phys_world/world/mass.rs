@@ -15,6 +15,7 @@ use crate::phys_world::signals::{
 use super::World;
 
 impl World {
+    /// World-space mass properties of one body for shared-motion aggregation.
     fn body_world_mass_properties(body: &Body) -> Option<MassProperties> {
         if body.mass <= 0.0 || !body.mass.is_finite() {
             return None;

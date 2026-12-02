@@ -306,8 +306,6 @@ impl World {
         Some(group.motion_id)
     }
 
-    /// World-space mass properties of one body for shared-motion aggregation.
-
     pub fn destroy_body(&mut self, body_id: BodyId) -> bool {
         let Some(body) = self.bodies.get(body_id) else {
             return false;
@@ -334,7 +332,7 @@ impl World {
     /// Whether a dynamic body is currently asleep (deactivation subset).
     ///
     /// Static and keyframed bodies are never asleep. Bodies are awake unless
-    /// [`WorldCinfo::enable_sleeping`] put their island to sleep.
+    /// [`crate::phys_world::WorldCinfo::enable_sleeping`] put their island to sleep.
     pub fn body_is_sleeping(&self, body_id: BodyId) -> Option<bool> {
         let body = self.bodies.get(body_id)?;
         Some(body.is_dynamic() && self.is_sleeping(body_id))
@@ -406,8 +404,6 @@ impl World {
             }
         }
     }
-
-    /// Add a ball-and-socket joint (`addConstraint`).
 
     pub fn set_body_transform(&mut self, body_id: BodyId, transform: Transform) -> bool {
         let Some(body) = self.bodies.get(body_id) else {

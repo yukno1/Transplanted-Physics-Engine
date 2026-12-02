@@ -21,6 +21,9 @@ use crate::phys_world::constraint::{
 use super::{World, rotate_glam, transform_point_glam};
 
 impl World {
+    /// Add a ball-and-socket joint (`addConstraint`).
+    ///
+    /// Returns [`ConstraintId::INVALID`] when either body does not exist.
     pub fn create_ball_socket_constraint(&mut self, info: &BallAndSocketCinfo) -> ConstraintId {
         self.push_joint(WorldJoint::BallAndSocket(*info))
     }

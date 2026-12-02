@@ -97,9 +97,9 @@ pub(crate) struct ContactCandidate {
 }
 
 /// Physics world (`hknpWorld`).
-
-/// integrate over convex shapes using a deterministic single-threaded
-/// pipeline.
+///
+/// Integrates dynamic bodies over convex shapes using a deterministic
+/// single-threaded pipeline.
 pub struct World {
     cinfo: WorldCinfo,
     gravity: Vec4,

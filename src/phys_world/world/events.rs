@@ -203,6 +203,12 @@ impl World {
         self.solver_data_hooks.len()
     }
 
+    /// Leaf keys for one narrow-phase trigger pair.
+    ///
+    /// Witness points are resolved through the shared `phys-collide` helper so
+    /// world-level events and query-side diagnostics use the same leaf key
+    /// encoding. Convex hulls, meshes, height fields and compounds can produce
+    /// leaf keys; shapes without ported subdivision fall back to `INVALID`.
     fn trigger_pair_keys(&self, a: BodyId, b: BodyId) -> (ShapeKey, ShapeKey) {
         let (Some(body_a), Some(body_b)) = (self.bodies.get(a), self.bodies.get(b)) else {
             return (ShapeKey::INVALID, ShapeKey::INVALID);

@@ -763,3 +763,10 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 否决 1 cell 裕度：初次接入用 `1.0` cell（2 世界单位），包络不随 body 滑动，累积漂移导致 60 步中 6 次冲出包络，`world_fall_n` 反而涨到 0.169 / 0.201 ms/step；已回退为 8 cell（覆盖当前基准约 9 世界单位的 60 步漂移）。更长仿真或更大速度场景需要重新调裕度，命中率用 `BroadPhaseRunStats` 观测。
 - 未做：包络随 body 滑动但保持 cell 集合不变的增量维护（可进一步降低全量重建频率）；真实 `.hkx` 资产上的裕度标定。
 - 确定性门禁：`cargo test` 全绿（含 `GOLDEN_TRACE_30`、S8 宽相确定性、S25–S27、`tests/glam_parity.rs`）；`cargo clippy --all-targets -- -D warnings` 零警告；改动文件 fmt diff 为零（仓库中其他文件存在改动前既有 fmt diff，未触碰）。
+
+### 20.6 world 模块拆分回归确认（2026-12-02）
+
+- 提交 `133c9c3` 把 `src/phys_world/world.rs` 拆为 `src/phys_world/world/{mod,body,constraints,contacts,events,mass,step,tests}.rs`；本次收尾只做静态核对与文档修复：3 处拆分时错位的 doc comment 归位到 `mass.rs` / `constraints.rs` / `events.rs`，2 处跨模块链接改为完全限定路径，未改代码逻辑、遍历顺序或数值表达式。
+- 门禁：`cargo test` 817 通过 / 1 忽略（含 `GOLDEN_TRACE_30`、S8/S25–S27、`glam_parity`）、`cargo clippy --all-targets -- -D warnings` 零警告、`cargo build --release`、`RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`cargo bench --bench simulation -- --quick` 均成功；本次触及的 8 个文件 `rustfmt --edition 2024 --check` 无 diff。
+- `cargo fmt --all -- --check` 仍报出既有未触及文件的格式差异（`src/base_geometry/weld.rs`、`src/phys_body/body_manager.rs`、`src/phys_extensions/world_hash.rs`、`src/phys_solver/{constraint,solver}.rs`、`src/phys_world/cache.rs`、`tests/` 下 4 个文件），本次未做全仓库重排。
+- 本次为纯结构拆分与文档修复，不新增性能结论；§20.3–§20.5 的宽相包络数据与结论不变。quick 基准仅作冒烟，不用于性能对比。

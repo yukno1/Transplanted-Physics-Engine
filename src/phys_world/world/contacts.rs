@@ -30,12 +30,6 @@ impl World {
         )
     }
 
-    /// Leaf keys for one narrow-phase trigger pair.
-    ///
-    /// Witness points are resolved through the shared `phys-collide` helper so
-    /// world-level events and query-side diagnostics use the same leaf key
-    /// encoding. Convex hulls, meshes, height fields and compounds can produce
-
     fn contact_candidates(&self) -> Vec<ContactCandidate> {
         let entries: Vec<BodyAabb> = self
             .bodies

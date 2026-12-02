@@ -226,7 +226,7 @@ impl World {
         }
     }
 
-    /// Advance the world using the configured [`SchedulerConfig`].
+    /// Advance the world using the configured [`crate::phys_world::SchedulerConfig`].
     ///
     /// This selects between the FIFO pool and the optional work-stealing pool,
     /// and optionally orders same-level task submissions by priority. Physics
