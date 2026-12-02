@@ -1,0 +1,703 @@
+//! Step scheduling and the deterministic collide → solve → integrate pipeline.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::base_math::{Mat3, Vec4, Vec4Ext};
+use crate::phys_body::Motion;
+use crate::phys_collide::BroadPhaseRunStats;
+use crate::phys_solver::{
+    ContactConstraint, ContactImpulse, JointConstraint, JointImpulse, SolverBody, contact_tangents,
+};
+use crate::phys_types::{BodyId, MotionId};
+use crate::phys_world::cache::ContactKey;
+use crate::phys_world::contact_modifier::{ContactEditAction, ContactModifier, EditableContact};
+use crate::phys_world::events::PostCollideEvent;
+use crate::phys_world::island::build_islands;
+use crate::phys_world::signals::PostSolveEvent;
+use crate::phys_world::solver_data::{SolverDataHook, SolverDataView};
+use crate::phys_world::tasks::{
+    ParallelDispatch, PreparedContactPoint, PreparedContactRowGroup,
+    build_contact_rows as build_contact_rows_stage,
+    collect_contacts as collect_contacts_with_dispatch,
+    compute_writeback as compute_writeback_candidates,
+    solve_islands as solve_islands_with_dispatch,
+};
+use crate::phys_world::{ContactManifold, IslandInfo};
+
+use super::{World, inverse_transform_point_glam};
+
+impl World {
+    /// Manifolds generated during the most recent step.
+    pub fn last_manifold_count(&self) -> usize {
+        self.last_manifold_count
+    }
+
+    /// Contact points generated during the most recent step.
+    pub fn last_contact_count(&self) -> usize {
+        self.last_contact_count
+    }
+
+    /// Cumulative broad-phase rebuild path counters for the shared scratch.
+    pub fn broad_phase_stats(&self) -> BroadPhaseRunStats {
+        self.broad_phase_scratch.stats()
+    }
+
+    /// Constraint islands solved during the most recent step.
+    pub fn islands(&self) -> &[IslandInfo] {
+        &self.last_islands
+    }
+
+    /// Number of constraint islands in the most recent step.
+    pub fn last_island_count(&self) -> usize {
+        self.last_islands.len()
+    }
+
+    /// Drop the cached contact impulses used for warm starting.
+    pub fn clear_contact_cache(&mut self) {
+        self.contact_cache.clear();
+    }
+
+    fn prepare_contact_rows(
+        &self,
+        contacts: &[ContactManifold],
+        index_map: &HashMap<BodyId, usize>,
+        modifiers: &[Arc<dyn ContactModifier>],
+        hooks: &[Arc<dyn SolverDataHook>],
+        step_number: u64,
+        delta_time: f32,
+    ) -> Vec<PreparedContactRowGroup> {
+        let mut groups = Vec::with_capacity(contacts.len());
+        for contact in contacts {
+            let (Some(&solver_a), Some(&solver_b)) = (
+                index_map.get(&contact.body_a),
+                index_map.get(&contact.body_b),
+            ) else {
+                continue;
+            };
+            let Some(transform_b) = self.bodies.get(contact.body_b).map(|body| body.transform)
+            else {
+                continue;
+            };
+
+            let mut points = Vec::with_capacity(contact.manifold.points.len());
+            let mut dropped = 0usize;
+            for point in &contact.manifold.points {
+                let initial_normal = contact.manifold.normal;
+                let (initial_tangent_1, initial_tangent_2) = contact_tangents(initial_normal);
+                let mut editable = EditableContact {
+                    body_a: contact.body_a,
+                    body_b: contact.body_b,
+                    normal: initial_normal,
+                    position: point.position,
+                    penetration: (-point.distance).max(0.0),
+                    friction: 0.5,
+                    tangent_1: initial_tangent_1,
+                    tangent_2: initial_tangent_2,
+                    normal_impulse: 0.0,
+                    tangent_impulse_1: 0.0,
+                    tangent_impulse_2: 0.0,
+                };
+                let mut keep = true;
+                for modifier in modifiers {
+                    if modifier.modify(&mut editable) == ContactEditAction::Drop {
+                        keep = false;
+                        break;
+                    }
+                }
+                if !keep {
+                    dropped += 1;
+                    continue;
+                }
+
+                let lookup_key = ContactKey {
+                    body_a: contact.body_a,
+                    body_b: contact.body_b,
+                    local_point_b: inverse_transform_point_glam(&transform_b, editable.position),
+                    normal: editable.normal,
+                };
+                let cached = if self.cinfo.enable_warm_starting {
+                    self.contact_cache.match_impulse(lookup_key)
+                } else {
+                    ContactImpulse::default()
+                };
+                editable.normal_impulse = cached.normal;
+                editable.tangent_impulse_1 = cached.tangent_1;
+                editable.tangent_impulse_2 = cached.tangent_2;
+
+                if !hooks.is_empty() {
+                    let mut view = SolverDataView {
+                        body_a: contact.body_a,
+                        body_b: contact.body_b,
+                        normal: &mut editable.normal,
+                        tangent_1: &mut editable.tangent_1,
+                        tangent_2: &mut editable.tangent_2,
+                        penetration: &mut editable.penetration,
+                        friction: &mut editable.friction,
+                        normal_impulse: &mut editable.normal_impulse,
+                        tangent_impulse_1: &mut editable.tangent_impulse_1,
+                        tangent_impulse_2: &mut editable.tangent_impulse_2,
+                    };
+                    for hook in hooks {
+                        hook.modify(&mut view);
+                    }
+                }
+
+                points.push(PreparedContactPoint {
+                    position: editable.position,
+                    normal: editable.normal,
+                    penetration: editable.penetration,
+                    friction: editable.friction,
+                    normal_impulse: editable.normal_impulse,
+                    tangent_impulse_1: editable.tangent_impulse_1,
+                    tangent_impulse_2: editable.tangent_impulse_2,
+                });
+            }
+
+            groups.push(PreparedContactRowGroup {
+                body_a: contact.body_a,
+                body_b: contact.body_b,
+                solver_a,
+                solver_b,
+                transform_b,
+                step_number,
+                delta_time,
+                dropped,
+                points,
+            });
+        }
+        groups
+    }
+
+    fn build_contact_rows(
+        &self,
+        contacts: &[ContactManifold],
+        index_map: &HashMap<BodyId, usize>,
+        modifiers: &[Arc<dyn ContactModifier>],
+        hooks: &[Arc<dyn SolverDataHook>],
+        step_number: u64,
+        delta_time: f32,
+    ) -> (
+        Vec<ContactConstraint>,
+        Vec<ContactKey>,
+        Vec<ContactImpulse>,
+        Vec<PostCollideEvent>,
+    ) {
+        let groups = self.prepare_contact_rows(
+            contacts,
+            index_map,
+            modifiers,
+            hooks,
+            step_number,
+            delta_time,
+        );
+        build_contact_rows_stage(&groups, ParallelDispatch::Scoped(1))
+    }
+
+    /// Advance the world by `delta_time` using one thread.
+    ///
+    /// Shortcut for [`World::step_with_threads(delta_time, 1)`].
+    pub fn step(&mut self, delta_time: f32) {
+        self.step_with_threads(delta_time, 1);
+    }
+
+    /// Advance the world by `delta_time`, parallelizing narrow-phase contact
+    /// generation and per-island solving over `threads` workers.
+    ///
+    /// The pipeline remains gravity → broad phase → narrow phase → solve →
+    /// integrate. Broad phase and the sequential-impulse solver are unchanged;
+    /// independent compute stages are submitted as deterministic task-graph
+    /// chunks to a reusable worker pool and their results are re-sorted by
+    /// candidate / island index. Gravity, events, warm-start write-back,
+    /// sleeping and integration stay on the calling thread in the original
+    /// order, so the contact/manifold order and `hvk-trace v1` are identical to
+    /// the single-threaded path.
+    pub fn step_with_threads(&mut self, delta_time: f32, threads: usize) {
+        if threads > 1 {
+            let pool = self.ensure_thread_pool(threads);
+            self.step_with_dispatch(
+                delta_time,
+                ParallelDispatch::Pooled(pool.as_ref(), threads, false),
+                false,
+                false,
+            );
+        } else {
+            self.step_with_dispatch(delta_time, ParallelDispatch::Scoped(threads), false, false);
+        }
+    }
+
+    /// Advance the world using the configured [`SchedulerConfig`].
+    ///
+    /// This selects between the FIFO pool and the optional work-stealing pool,
+    /// and optionally orders same-level task submissions by priority. Physics
+    /// stages and result order are identical to [`World::step_with_threads`].
+    pub fn step_with_scheduler(&mut self, delta_time: f32, threads: usize) {
+        let parallel_contact_rows = self.scheduler.parallel_contact_rows;
+        let parallel_writeback = self.scheduler.parallel_writeback;
+        if threads <= 1 {
+            self.step_with_dispatch(
+                delta_time,
+                ParallelDispatch::Scoped(threads),
+                parallel_contact_rows,
+                parallel_writeback,
+            );
+            return;
+        }
+        let respect_priority = self.scheduler.respect_priority;
+        let executor = self.ensure_scheduler_executor(threads);
+        self.step_with_dispatch(
+            delta_time,
+            ParallelDispatch::Pooled(executor.as_ref(), threads, respect_priority),
+            parallel_contact_rows,
+            parallel_writeback,
+        );
+    }
+
+    fn step_with_dispatch(
+        &mut self,
+        delta_time: f32,
+        dispatch: ParallelDispatch<'_>,
+        parallel_contact_rows: bool,
+        parallel_writeback: bool,
+    ) {
+        debug_assert!(
+            delta_time >= 0.0 && delta_time.is_finite(),
+            "invalid step delta time"
+        );
+
+        let candidates = self.contact_candidates_scratch();
+        let contacts =
+            collect_contacts_with_dispatch(&candidates, self.cinfo.collision_tolerance, dispatch);
+        // Trigger overlap transitions are collected from broad-phase AABBs and
+        // emitted before contact rows are built; subscribers cannot mutate the
+        // world, so ordering relative to the solver is stable.
+        self.update_trigger_events();
+
+        let gravity = self.gravity;
+        if delta_time > 0.0 {
+            // Sleeping bodies do not accumulate gravity; they keep zero velocity.
+            let dynamic_motions: Vec<MotionId> = self
+                .bodies
+                .iter()
+                .filter(|body| body.is_dynamic() && !self.is_sleeping(body.id))
+                .map(|body| body.motion_id)
+                .collect();
+            for motion_id in dynamic_motions {
+                if let Some(motion) = self.motions.get_mut(motion_id) {
+                    motion.linear_velocity += gravity * delta_time;
+                }
+            }
+        }
+
+        // Solver bodies are ordered like the body manager; contacts reference
+        // these indices.
+        let body_ids: Vec<BodyId> = self.bodies.iter().map(|body| body.id).collect();
+        let index_map: HashMap<BodyId, usize> = body_ids
+            .iter()
+            .enumerate()
+            .map(|(index, body_id)| (*body_id, index))
+            .collect();
+        let mut solver_bodies: Vec<SolverBody> = Vec::with_capacity(body_ids.len());
+        for body in self.bodies.iter() {
+            let motion = self.motions.get(body.motion_id);
+            let (inverse_mass, inverse_inertia_world) = if body.is_dynamic() {
+                let matrix = motion
+                    .map(Self::motion_inverse_inertia_world)
+                    .unwrap_or(Mat3::ZERO);
+                (motion.map(Motion::inverse_mass).unwrap_or(0.0), matrix)
+            } else {
+                (0.0, Mat3::ZERO)
+            };
+            let linear_velocity = motion
+                .map(|motion| motion.linear_velocity)
+                .unwrap_or(Vec4::ZERO);
+            let angular_velocity = motion
+                .map(|motion| motion.angular_velocity)
+                .unwrap_or(Vec4::ZERO);
+            solver_bodies.push(SolverBody::new_with_inertia_matrix(
+                inverse_mass,
+                inverse_inertia_world,
+                body.transform.translation,
+                linear_velocity,
+                angular_velocity,
+            ));
+        }
+
+        // Contact rows are shared by both step paths; modifiers run once per
+        // step over a snapshot so parallel workers cannot see partial edits.
+        let modifier_snapshot = self.contact_modifiers.snapshot();
+        let hook_snapshot = self.solver_data_hooks.snapshot();
+        let prepared = if parallel_contact_rows {
+            Some(self.prepare_contact_rows(
+                &contacts,
+                &index_map,
+                &modifier_snapshot,
+                &hook_snapshot,
+                self.step_count + 1,
+                delta_time,
+            ))
+        } else {
+            None
+        };
+        let (constraints, contact_keys, mut contact_impulses, post_collide_events) =
+            if let Some(groups) = prepared.as_ref() {
+                build_contact_rows_stage(groups, dispatch)
+            } else {
+                self.build_contact_rows(
+                    &contacts,
+                    &index_map,
+                    &modifier_snapshot,
+                    &hook_snapshot,
+                    self.step_count + 1,
+                    delta_time,
+                )
+            };
+        self.last_manifold_count = post_collide_events.len();
+        self.last_contact_count = constraints.len();
+        for event in &post_collide_events {
+            self.post_collide_signal.emit(event);
+        }
+
+        let solver_joints = self.build_solver_joints(&index_map);
+        // Joint warm start state lives in the constraint slots; the pair list
+        // keeps the slot index of every solver joint.
+        let (joint_slots, solver_joints): (Vec<usize>, Vec<JointConstraint>) = {
+            let mut slots = Vec::with_capacity(solver_joints.len());
+            let mut joints = Vec::with_capacity(solver_joints.len());
+            for (slot, joint) in solver_joints {
+                slots.push(slot);
+                joints.push(joint);
+            }
+            (slots, joints)
+        };
+        let mut joint_impulses: Vec<JointImpulse> = joint_slots
+            .iter()
+            .map(|&slot| {
+                self.joints[slot]
+                    .as_ref()
+                    .map(|entry| entry.impulses)
+                    .unwrap_or_default()
+            })
+            .collect();
+
+        // Partition dynamic bodies into constraint islands and solve each one
+        // (contacts then joints) with its previous impulses as warm start.
+        let is_dynamic: Vec<bool> = solver_bodies.iter().map(SolverBody::is_dynamic).collect();
+        let contact_pairs: Vec<(usize, usize)> = constraints
+            .iter()
+            .map(|constraint| (constraint.body_a, constraint.body_b))
+            .collect();
+        let joint_pairs: Vec<(usize, usize)> =
+            solver_joints.iter().map(JointConstraint::bodies).collect();
+        let islands = build_islands(&body_ids, &is_dynamic, &contact_pairs, &joint_pairs);
+
+        self.last_islands = islands
+            .iter()
+            .map(|island| IslandInfo {
+                bodies: island
+                    .bodies
+                    .iter()
+                    .filter_map(|&index| body_ids.get(index).copied())
+                    .collect(),
+                dynamic_bodies: island.dynamic_bodies,
+                contacts: island.contacts.len(),
+                joints: island.joints.len(),
+            })
+            .collect();
+
+        // Wake propagation: an island holding an awake dynamic body or touching
+        // a keyframed body wakes all of its sleeping members (a sleeping body
+        // only ends up in an island via an active partner or keyframed body).
+        if self.cinfo.enable_sleeping {
+            let keyframed_members: Vec<bool> = islands
+                .iter()
+                .map(|island| {
+                    island.bodies.iter().any(|&index| {
+                        !is_dynamic[index]
+                            && self
+                                .bodies
+                                .get(body_ids[index])
+                                .map(|body| body.is_keyframed())
+                                .unwrap_or(false)
+                    })
+                })
+                .collect();
+            for (island_index, island) in islands.iter().enumerate() {
+                let has_awake = island
+                    .bodies
+                    .iter()
+                    .any(|&index| is_dynamic[index] && !self.is_sleeping(body_ids[index]));
+                if !has_awake && !keyframed_members[island_index] {
+                    continue;
+                }
+                for &index in &island.bodies {
+                    if !is_dynamic[index] {
+                        continue;
+                    }
+                    let body_id = body_ids[index];
+                    if let Some(state) = self.sleep_states.get_mut(&body_id) {
+                        if state.sleeping {
+                            state.sleeping = false;
+                            state.timer = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Islands are disjoint in solver-body space (static/keyframed members
+        // never change), so solving island chunks and merging by island index
+        // yields exactly the sequential impulses. Small island counts fall back
+        // to the serial sweep inside the scheduler.
+        let results = solve_islands_with_dispatch(
+            &self.solver,
+            &IslandSolveBuffers {
+                solver_bodies: &solver_bodies,
+                constraints: &constraints,
+                contact_impulses: &contact_impulses,
+                solver_joints: &solver_joints,
+                joint_impulses: &joint_impulses,
+            },
+            &islands,
+            delta_time,
+            dispatch,
+        );
+        for result in results {
+            for (index, body) in result.bodies {
+                solver_bodies[index] = body;
+            }
+            for (index, impulse) in result.contacts {
+                contact_impulses[index] = impulse;
+            }
+            for (index, impulse) in result.joints {
+                joint_impulses[index] = impulse;
+            }
+        }
+
+        // Store the solved joint rows back into the slots for the next step's
+        // warm start (a cold start when warm starting is disabled).
+        if self.cinfo.enable_warm_starting {
+            for (slot, impulse) in joint_slots.iter().zip(&joint_impulses) {
+                if let Some(Some(entry)) = self.joints.get_mut(*slot) {
+                    entry.impulses = *impulse;
+                }
+            }
+        } else {
+            for entry in self.joints.iter_mut().flatten() {
+                entry.impulses = JointImpulse::default();
+            }
+        }
+
+        if self.cinfo.enable_warm_starting {
+            self.contact_cache
+                .replace(contact_keys.iter().copied().zip(contact_impulses));
+        } else {
+            self.contact_cache.clear();
+        }
+
+        // Write solved velocities back to dynamic motions. The parallel path
+        // computes candidates from immutable snapshots but applies them in body
+        // slot order so shared motions keep the original last-write semantics.
+        let collect_sleep_timers = self.cinfo.enable_sleeping && delta_time > 0.0;
+        let (velocity_writes, timer_updates) = if parallel_writeback {
+            let motion_ids: Vec<Option<MotionId>> = body_ids
+                .iter()
+                .map(|&body_id| self.bodies.get(body_id).map(|body| body.motion_id))
+                .collect();
+            let sleeping: Vec<bool> = body_ids
+                .iter()
+                .map(|&body_id| {
+                    self.sleep_states
+                        .get(&body_id)
+                        .map(|state| state.sleeping)
+                        .unwrap_or(false)
+                })
+                .collect();
+            compute_writeback_candidates(
+                &solver_bodies,
+                &body_ids,
+                &motion_ids,
+                &is_dynamic,
+                &sleeping,
+                self.cinfo.sleeping_linear_threshold,
+                self.cinfo.sleeping_angular_threshold,
+                collect_sleep_timers,
+                dispatch,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        if parallel_writeback {
+            for candidate in velocity_writes {
+                if let Some(motion) = self.motions.get_mut(candidate.motion_id) {
+                    motion.linear_velocity = candidate.linear_velocity;
+                    motion.angular_velocity = candidate.angular_velocity;
+                }
+            }
+        } else {
+            for (index, body_id) in body_ids.iter().enumerate() {
+                let Some(body) = self.bodies.get(*body_id) else {
+                    continue;
+                };
+                let solved = solver_bodies[index];
+                if solved.inverse_mass > 0.0 {
+                    if let Some(motion) = self.motions.get_mut(body.motion_id) {
+                        motion.linear_velocity = solved.linear_velocity;
+                        motion.angular_velocity = solved.angular_velocity;
+                    }
+                }
+            }
+        }
+
+        // Update deactivation timers and put fully low-energy islands to sleep.
+        if collect_sleep_timers {
+            if parallel_writeback {
+                for candidate in timer_updates {
+                    let state = self.sleep_states.entry(candidate.body_id).or_default();
+                    if candidate.low_energy {
+                        state.timer += delta_time;
+                    } else {
+                        state.timer = 0.0;
+                    }
+                }
+            } else {
+                for (index, &body_id) in body_ids.iter().enumerate() {
+                    if !is_dynamic[index] {
+                        continue;
+                    }
+                    let state = self.sleep_states.entry(body_id).or_default();
+                    if state.sleeping {
+                        continue;
+                    }
+                    let solved = solver_bodies[index];
+                    let low_energy = solved.linear_velocity.dot3(solved.linear_velocity)
+                        < self.cinfo.sleeping_linear_threshold
+                            * self.cinfo.sleeping_linear_threshold
+                        && solved.angular_velocity.dot3(solved.angular_velocity)
+                            < self.cinfo.sleeping_angular_threshold
+                                * self.cinfo.sleeping_angular_threshold;
+                    if low_energy {
+                        state.timer += delta_time;
+                    } else {
+                        state.timer = 0.0;
+                    }
+                }
+            }
+
+            // An island sleeps only when every dynamic member is low-energy and
+            // no keyframed body keeps it active.
+            let mut newly_sleeping: Vec<BodyId> = Vec::new();
+            let mut sleep_joint_slots: Vec<usize> = Vec::new();
+            for island in &islands {
+                let ready = island.bodies.iter().all(|&index| {
+                    if !is_dynamic[index] {
+                        // Keyframed members count as active; statics do not.
+                        return self
+                            .bodies
+                            .get(body_ids[index])
+                            .map(|body| !body.is_keyframed())
+                            .unwrap_or(true);
+                    }
+                    self.sleep_states
+                        .get(&body_ids[index])
+                        .map(|state| state.timer >= self.cinfo.time_to_sleep)
+                        .unwrap_or(false)
+                });
+                if !ready {
+                    continue;
+                }
+                for &index in &island.bodies {
+                    if !is_dynamic[index] {
+                        continue;
+                    }
+                    let body_id = body_ids[index];
+                    if let Some(state) = self.sleep_states.get_mut(&body_id) {
+                        if !state.sleeping {
+                            state.sleeping = true;
+                            newly_sleeping.push(body_id);
+                        }
+                    }
+                }
+                for &joint_index in &island.joints {
+                    if let Some(&slot) = joint_slots.get(joint_index) {
+                        sleep_joint_slots.push(slot);
+                    }
+                }
+            }
+            for body_id in newly_sleeping {
+                if let Some(motion_id) = self.bodies.get(body_id).map(|body| body.motion_id) {
+                    if let Some(motion) = self.motions.get_mut(motion_id) {
+                        motion.linear_velocity = Vec4::ZERO;
+                        motion.angular_velocity = Vec4::ZERO;
+                    }
+                }
+            }
+            // Sleeping islands lose their contact rows anyway (the narrow phase
+            // skips them); stale joint warm-start impulses are cleared too.
+            for slot in sleep_joint_slots {
+                if let Some(Some(entry)) = self.joints.get_mut(slot) {
+                    entry.impulses = JointImpulse::default();
+                }
+            }
+        }
+
+        // Integrate and refresh body transforms/AABBs for the next step.
+        // Sleeping bodies keep their frozen pose.
+        let dynamic_bodies: Vec<(BodyId, MotionId)> = self
+            .bodies
+            .iter()
+            .filter(|body| body.is_dynamic() && !self.is_sleeping(body.id))
+            .map(|body| (body.id, body.motion_id))
+            .collect();
+        // A shared motion must be integrated once even when several bodies
+        // reference it; all members then get the same refreshed transform.
+        let mut integrated: Vec<MotionId> = Vec::new();
+        for (_, motion_id) in &dynamic_bodies {
+            if integrated.contains(motion_id) {
+                continue;
+            }
+            integrated.push(*motion_id);
+            let Some(motion) = self.motions.get_mut(*motion_id) else {
+                continue;
+            };
+            motion.integrate(delta_time);
+            let transform = motion.transform();
+            for body in self.bodies.iter_mut() {
+                if body.motion_id == *motion_id {
+                    body.set_transform(transform);
+                }
+            }
+        }
+
+        self.step_count += 1;
+        self.last_delta_time = delta_time;
+
+        // `hknpWorldEx::postSolve`: notify after the step's state is stable.
+        let event = PostSolveEvent {
+            step_count: self.step_count,
+            delta_time,
+            manifold_count: self.last_manifold_count,
+            contact_count: self.last_contact_count,
+            island_count: self.last_islands.len(),
+        };
+        self.post_solve_signal.emit(&event);
+    }
+}
+
+pub(crate) struct IslandSolveResult {
+    /// Stable island index used to restore deterministic merge order.
+    pub(crate) index: usize,
+    pub(crate) bodies: Vec<(usize, SolverBody)>,
+    pub(crate) contacts: Vec<(usize, ContactImpulse)>,
+    pub(crate) joints: Vec<(usize, JointImpulse)>,
+}
+
+/// Immutable solver inputs snapshot for one step's island schedule.
+pub(crate) struct IslandSolveBuffers<'a> {
+    pub(crate) solver_bodies: &'a [SolverBody],
+    pub(crate) constraints: &'a [ContactConstraint],
+    pub(crate) contact_impulses: &'a [ContactImpulse],
+    pub(crate) solver_joints: &'a [JointConstraint],
+    pub(crate) joint_impulses: &'a [JointImpulse],
+}
