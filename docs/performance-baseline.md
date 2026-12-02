@@ -770,3 +770,41 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 门禁：`cargo test` 817 通过 / 1 忽略（含 `GOLDEN_TRACE_30`、S8/S25–S27、`glam_parity`）、`cargo clippy --all-targets -- -D warnings` 零警告、`cargo build --release`、`RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`cargo bench --bench simulation -- --quick` 均成功；本次触及的 8 个文件 `rustfmt --edition 2024 --check` 无 diff。
 - `cargo fmt --all -- --check` 仍报出既有未触及文件的格式差异（`src/base_geometry/weld.rs`、`src/phys_body/body_manager.rs`、`src/phys_extensions/world_hash.rs`、`src/phys_solver/{constraint,solver}.rs`、`src/phys_world/cache.rs`、`tests/` 下 4 个文件），本次未做全仓库重排。
 - 本次为纯结构拆分与文档修复，不新增性能结论；§20.3–§20.5 的宽相包络数据与结论不变。quick 基准仅作冒烟，不用于性能对比。
+
+## 21. 增量式宽相第六步：包络滑动增量维护（2026-12-02）
+
+### 21.1 落地范围
+
+- `src/phys_collide/broadphase.rs`：
+  - `BroadPhaseRunStats` 新增 `slide_runs`（纯诊断，不影响 pair 集与顺序）。
+  - 覆盖探测从 `envelope_changed_count -> Option<usize>` 改为三态 `envelope_coverage -> EnvelopeCoverage`：`Hit(changed)` / `Escaped`（冲出包络的槽位收集于 `BroadPhaseScratch::missed_slots`）/ `Invalid`（envelope 失效、cell_size、槽位数、`BodyId` 变化或空/无效当前 AABB，与滑动前回落语义一致）。
+  - 新增滑动路径 `BroadPhaseScratch::slide_envelopes`：对每个冲出槽位把包络重新外扩到当前 AABB（`env_new = aabb + margin`），只把 `cellrange(env_new) \ cellrange(env_old)` 的新增 cell 生成 entries（复用 partial 路径的 `partial_entries` / `affected_cells` / `temp` 缓冲），按 `(key, slot)` 排序后与 `envelope_entries` 做一次**跳重复的线性归并**（陈旧 cell 与旧 slide 遗留的重复项在归并中丢弃）；对每个新增 cell 用 `partition_point` 取共置槽位，滑动槽与其余槽生成候选对，批量按当前 `BodyId` 排序、`dedup_by_key` 去重后与 `candidate_pairs` 线性归并去重（`candidate_merge` 换冲缓冲）。命中路径、输出重过滤与 `cached_inputs` 推进逻辑与原 envelope hit 完全一致。
+  - 滑动拒绝（返回 `false` → 全量重建）仅两种情形：新包络跨越大体阈值（small→large），或新包络回到 small 而槽位原为 large（large→small）。保持 large 的槽位滑动只更新包络 AABB（其候选集天然是"与所有人成对"超集）。
+  - **取消槽数量阈值**：与 partial 的 `max(8, n/8)` 不同，滑动成本是 O(entries) 归并 + 新增 shell，与滑动槽位数无关；均匀漂移场景（如全体同速下落）所有槽位同时冲出，数量阈值会让滑动被拒而退化回全量重建，故 `Escaped` 一律尝试滑动。
+- `benches/simulation.rs`：新增 `broadphase_grid_envelope_slide`（512/64 body、0.5 单位/步单向漂移、full 120 步 / quick 40 步，Drift 总量远超 8 cell 包络），Detail 串带 `BroadPhaseRunStats`（含 `slide_runs`）。
+- 单元测试：更新 `envelope_falls_back_when_inputs_leave_the_envelope` → `envelope_slides_when_inputs_leave_the_envelope`（移出包络改为滑动命中、仅 `BodyId` 变化回落）；新增长漂移（40 步 × 0.1，`full_runs==1`、6 次滑动/34 次命中）、往复抖动（24 步双向跳变，练习跳重复归并）、large body 保持 large 的滑动与 small→large 拒绝回落共 3 个测试。
+
+### 21.2 基线（改动前，同日同机）
+
+- `broadphase_grid_envelope_slide`（无滑动实现，escape → 带包络构建的全量重建）：0.505 ms/iter，`full_runs=4`（漂移每 ~32 步冲出 16 单位包络一次）。
+- 参照：`broadphase_grid` 0.309–0.326 ms/iter（无包络全量路径，不含包络构建）、`broadphase_grid_envelope` 0.063–0.071 ms/iter、`world_fall_n` 0.059 ms/step（包络覆盖全程漂移，无 escape）。
+
+### 21.3 最终输出（改动后）
+
+- `broadphase_grid_envelope_slide` 0.208 ms/iter（约 2.4×），`full_runs=1`、`slide_runs=3`、`envelope_runs=118`；pairs=1906 与基线及 `broadphase_grid` 一致。escape 步从"全量重建 + 包络重建"（radix 12 遍 + 候选全量重生成）降为"O(entries) 归并 + shell 生成 + 候选增量归并"。
+- quick 冒烟：`broadphase_grid_envelope_slide` 0.004 ms/iter，`full_runs=1`、`slide_runs=1`。
+- `world_fall_n` / `world_fall_n_persistent_pool` 0.060 / 0.068 ms/step，`full_runs=1`、`slide_runs=0`（8 cell 包络覆盖 `world_fall_n` 全程漂移，§20.3 结论不变）。
+
+### 21.4 逐位等价论证
+
+- 不变量：对每个槽位，**当前包络的 cell 集合 ⊆ `envelope_entries` 已记录的 cell 集合**。全量构建与每次滑动都维持它：滑动把包络改为 `env_new` 并把 `cellrange(env_new) \ cellrange(env_old)` 的 entries 插入。若两个当前 AABB 重叠，公共点 p 的 cell 同时属于两个包络的 cell 集合，因而两个槽位在 `envelope_entries` 中都有该 cell 的 entry，pair 已在候选集中（构建时生成，或滑动时对新增 cell 全量配对生成）。
+- 陈旧 entry / 候选是无害超集：输出恒为"全候选按当前 AABB 重过滤"，候选列表按当前 `BodyId` 排序去重（`BodyId` 变化在探测阶段即 `Invalid` 回落全量，故 snapshot 序 = 当前序），与全量路径的排序去重结果逐位一致。
+- 滑动批内同一 pair 可在多个共享 cell 各生成一次，`sort + dedup_by_key` 折叠；归并跳过与现有列表相等的项，列表保持严格去重。
+- large body 滑动不改候选集（pair-with-everyone 与槽位位置无关）；类别互转、`BodyId`/槽位数/cell_size 变化、空/无效 AABB、NaN 一律 `Invalid` 或拒绝滑动回落全量重建，不累积近似。
+
+### 21.5 结论与后续
+
+- **保留**：escape 场景结构性收益明确（0.505 → 0.208 ms/iter，全量重建 4 → 1 次），`world_fall_n` 等包络命中场景不受影响。
+- 已知代价：`envelope_entries` 与候选列表只加不减，随漂移累积陈旧项（上限为曾共享 cell 的不同 id 对数），全量重建（结构变化、large 类别互转）时重置；本步用 `slide_runs` / 重过滤耗时观测，暂不做启发式压缩。
+- 未做：命中路径的主动 recenter（包络在未冲出时提前跟随 body，可进一步减少 escape 频率，但增加常步成本）；真实 `.hkx` 资产上的裕度标定仍受外部阻塞。
+- 确定性门禁：`cargo test` 全绿（含 `GOLDEN_TRACE_30`、S8 宽相确定性、S25–S27、`glam_parity`）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 fmt 无 diff（仓库既有 fmt diff 未触碰）；release build、严格 `cargo doc`、`bench --quick` 通过。

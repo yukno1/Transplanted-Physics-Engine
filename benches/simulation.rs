@@ -47,6 +47,8 @@ fn main() {
     benchmark_broadphase(broadphase_count, broadphase_iterations);
     benchmark_broadphase_scratch(broadphase_count, broadphase_iterations);
     benchmark_broadphase_envelope(broadphase_count, broadphase_iterations);
+    let slide_iterations = if quick { 40 } else { 120 };
+    benchmark_broadphase_envelope_slide(broadphase_count, slide_iterations);
     benchmark_gjk(gjk_iterations);
     benchmark_narrowphase(narrowphase_iterations);
     benchmark_solver(solver_iterations);
@@ -335,6 +337,57 @@ fn benchmark_broadphase_envelope(count: usize, iterations: u32) {
     });
     report(
         "broadphase_grid_envelope",
+        elapsed,
+        iterations,
+        "ms/iter",
+        format!("bodies={count} pairs={pairs} bp={:?}", scratch.stats()),
+    );
+}
+
+/// All bodies drift far past their envelopes over a long unidirectional run:
+/// each escape is either a full rebuild (pre-slide behavior) or an envelope
+/// slide that re-centers the widened box and adds the newly covered cells.
+fn benchmark_broadphase_envelope_slide(count: usize, iterations: u32) {
+    let base: Vec<BodyAabb> = (0..count)
+        .map(|index| {
+            let x = (index % 32) as f32 * 0.9;
+            let z = (index / 32) as f32 * 0.9;
+            BodyAabb::new(
+                BodyId::new(index as u64 + 1),
+                Aabb::new(
+                    Vec4::from_xyz(x - 0.5, -0.5, z - 0.5),
+                    Vec4::from_xyz(x + 0.5, 0.5, z + 0.5),
+                ),
+            )
+        })
+        .collect();
+    let broadphase = BroadPhase::new(BroadPhaseConfig::default().with_envelope_margin_cells(8.0));
+    let mut scratch = BroadPhaseScratch::default();
+    let mut bodies = base.clone();
+    broadphase.find_pairs_scratch(black_box(&bodies), &mut scratch);
+    let mut pairs = 0;
+    let mut step = 0u32;
+
+    let elapsed = measure(iterations, || {
+        step += 1;
+        let drift = step as f32 * 0.5;
+        for (index, body) in bodies.iter_mut().enumerate() {
+            let x = (index % 32) as f32 * 0.9 + drift;
+            let z = (index / 32) as f32 * 0.9;
+            *body = BodyAabb::new(
+                BodyId::new(index as u64 + 1),
+                Aabb::new(
+                    Vec4::from_xyz(x - 0.5, -0.5, z - 0.5),
+                    Vec4::from_xyz(x + 0.5, 0.5, z + 0.5),
+                ),
+            );
+        }
+        let result = broadphase.find_pairs_scratch(black_box(&bodies), &mut scratch);
+        pairs = result.len();
+        pairs
+    });
+    report(
+        "broadphase_grid_envelope_slide",
         elapsed,
         iterations,
         "ms/iter",
