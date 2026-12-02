@@ -245,7 +245,9 @@ impl World {
         Self {
             bodies: BodyManager::with_capacity(cinfo.body_buffer_capacity),
             motions: MotionManager::with_capacity(cinfo.motion_buffer_capacity),
-            broad_phase: BroadPhase::new(BroadPhaseConfig::default()),
+            broad_phase: BroadPhase::new(
+                BroadPhaseConfig::default().with_envelope_margin_cells(8.0),
+            ),
             broad_phase_scratch: BroadPhaseScratch::default(),
             broad_phase_entries: Vec::new(),
             joints: Vec::new(),

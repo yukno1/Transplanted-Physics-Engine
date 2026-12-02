@@ -49,11 +49,20 @@ impl BodyPair {
 pub struct BroadPhaseConfig {
     /// Uniform cell edge length in world units.
     pub cell_size: f32,
+    /// Optional AABB envelope margin, expressed in cells. When set, the
+    /// scratch caches a widened AABB per slot and the cell-sharing candidate
+    /// pairs of that envelope; a run whose inputs still fit the envelope can
+    /// reuse those candidates instead of rebuilding the grid. `None` keeps
+    /// the original exact-match / partial / full paths only.
+    pub envelope_margin_cells: Option<f32>,
 }
 
 impl Default for BroadPhaseConfig {
     fn default() -> Self {
-        Self { cell_size: 2.0 }
+        Self {
+            cell_size: 2.0,
+            envelope_margin_cells: None,
+        }
     }
 }
 
@@ -68,7 +77,24 @@ impl BroadPhaseConfig {
             cell_size > 0.0 && cell_size.is_finite(),
             "invalid broad-phase cell size"
         );
-        Self { cell_size }
+        Self {
+            cell_size,
+            envelope_margin_cells: None,
+        }
+    }
+
+    /// Enable the envelope fast path with a margin of `margin_cells` cells.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds for a negative or non-finite margin.
+    pub fn with_envelope_margin_cells(mut self, margin_cells: f32) -> Self {
+        debug_assert!(
+            margin_cells >= 0.0 && margin_cells.is_finite(),
+            "invalid broad-phase envelope margin"
+        );
+        self.envelope_margin_cells = Some(margin_cells);
+        self
     }
 }
 
@@ -95,6 +121,11 @@ pub struct BroadPhaseRunStats {
     pub partial_runs: u64,
     /// Calls that rebuilt the whole grid and pair list.
     pub full_runs: u64,
+    /// Calls that reused the envelope candidate list and re-filtered it with
+    /// the current AABBs.
+    pub envelope_runs: u64,
+    /// Whether the most recent call took the envelope path.
+    pub last_envelope_hit: bool,
     /// Number of changed slots detected on the most recent call.
     pub last_changed_slots: usize,
     /// Largest number of changed slots detected on this scratch.
@@ -152,6 +183,21 @@ pub struct BroadPhaseScratch {
     /// Freshly generated pairs (affected cells + large-body fallback) before
     /// they are merged into `pairs`.
     new_pairs: Vec<BodyPair>,
+    /// Widened AABBs the cached candidate list was built for. `Aabb::empty()`
+    /// marks a slot that can never satisfy the envelope coverage test.
+    envelopes: Vec<Aabb>,
+    /// Cell-sharing candidate pairs from the envelope grid, stored as slot
+    /// index pairs ordered canonically by the `BodyId`s of the rebuild
+    /// snapshot, then sorted/deduped by those ids. Re-filtered with the
+    /// current AABBs on a hit.
+    candidate_pairs: Vec<(u32, u32)>,
+    /// Entries of the envelope grid. Kept separate from `entries` so a later
+    /// partial rebuild still sees the current-grid layout.
+    envelope_entries: Vec<([u32; 3], u32)>,
+    /// Oversized envelope bodies, separate from `large`.
+    envelope_large: Vec<u32>,
+    /// Whether `envelopes` / `candidate_pairs` describe a completed full run.
+    envelope_valid: bool,
     /// Cumulative path counters; see [`BroadPhaseRunStats`].
     stats: BroadPhaseRunStats,
 }
@@ -174,6 +220,11 @@ impl Default for BroadPhaseScratch {
             changed_ids: Vec::new(),
             kept_pairs: Vec::new(),
             new_pairs: Vec::new(),
+            envelopes: Vec::new(),
+            candidate_pairs: Vec::new(),
+            envelope_entries: Vec::new(),
+            envelope_large: Vec::new(),
+            envelope_valid: false,
             stats: BroadPhaseRunStats::default(),
         }
     }
@@ -183,6 +234,30 @@ impl BroadPhaseScratch {
     /// Snapshot of the rebuild paths taken so far on this scratch.
     pub fn stats(&self) -> BroadPhaseRunStats {
         self.stats
+    }
+
+    /// If the cached envelope still covers every input slot, return the
+    /// number of slots whose AABB changed since the full rebuild snapshot.
+    /// `None` means the envelope cannot be trusted for this input.
+    fn envelope_changed_count(&self, cell_size: f32, bodies: &[BodyAabb]) -> Option<usize> {
+        if !self.envelope_valid
+            || self.cached_cell_size != cell_size
+            || self.envelopes.len() != bodies.len()
+            || self.cached_inputs.len() != bodies.len()
+        {
+            return None;
+        }
+        let mut changed = 0usize;
+        for (index, entry) in bodies.iter().enumerate() {
+            let (cached_id, cached_aabb) = self.cached_inputs[index];
+            if cached_id != entry.body || !self.envelopes[index].contains(&entry.aabb) {
+                return None;
+            }
+            if cached_aabb != entry.aabb {
+                changed += 1;
+            }
+        }
+        Some(changed)
     }
 }
 
@@ -270,9 +345,44 @@ impl BroadPhase {
         if scratch.cached_cell_size == cell_size && inputs_match(&scratch.cached_inputs, bodies) {
             scratch.stats.runs += 1;
             scratch.stats.unchanged_runs += 1;
+            scratch.stats.last_envelope_hit = false;
             scratch.stats.last_changed_slots = 0;
             return &scratch.pairs;
         }
+
+        // Envelope fast path: every current AABB still fits the widened box
+        // cached by the last full rebuild, so its cell-sharing candidate set
+        // is a superset of the current overlapping pairs. Re-filter with the
+        // current AABBs; the candidate list is already canonical.
+        if let Some(changed) = self
+            .config
+            .envelope_margin_cells
+            .and_then(|_| scratch.envelope_changed_count(cell_size, bodies))
+        {
+            scratch.stats.runs += 1;
+            scratch.stats.envelope_runs += 1;
+            scratch.stats.last_envelope_hit = true;
+            scratch.stats.last_changed_slots = changed;
+            scratch.pairs.clear();
+            for &(first, second) in scratch.candidate_pairs.iter() {
+                let (first, second) = (first as usize, second as usize);
+                if bodies[first].aabb.overlaps(&bodies[second].aabb) {
+                    scratch
+                        .pairs
+                        .push(BodyPair::new(bodies[first].body, bodies[second].body));
+                }
+            }
+            // Advance the exact snapshot so the envelope coverage test is
+            // relative to the previous step rather than the last full rebuild.
+            // The partial path is disabled while the envelope is enabled, so
+            // the grid snapshot it would otherwise depend on stays consistent.
+            scratch.cached_inputs.clear();
+            scratch
+                .cached_inputs
+                .extend(bodies.iter().map(|entry| (entry.body, entry.aabb)));
+            return &scratch.pairs;
+        }
+        scratch.stats.last_envelope_hit = false;
 
         let BroadPhaseScratch {
             entries,
@@ -290,6 +400,11 @@ impl BroadPhase {
             changed_ids,
             kept_pairs,
             new_pairs,
+            envelopes,
+            candidate_pairs,
+            envelope_entries,
+            envelope_large,
+            envelope_valid,
             stats,
         } = scratch;
 
@@ -299,7 +414,14 @@ impl BroadPhase {
         // detected; once they exceed the threshold the full path takes over.
         let mut partial = false;
         let mut changed_count = bodies.len();
-        if *cached_cell_size == cell_size && cached_inputs.len() == bodies.len() {
+        // With the envelope enabled the envelope hit already handles small
+        // changes, and it advances `cached_inputs` without touching the grid.
+        // A partial run would then mix a newer input snapshot with the older
+        // entry layout, so full rebuilds are the only non-envelope fallback.
+        if self.config.envelope_margin_cells.is_none()
+            && *cached_cell_size == cell_size
+            && cached_inputs.len() == bodies.len()
+        {
             changed_slots.clear();
             for (index, entry) in bodies.iter().enumerate() {
                 let cached = &cached_inputs[index];
@@ -314,6 +436,10 @@ impl BroadPhase {
         stats.runs += 1;
         if partial {
             stats.partial_runs += 1;
+            // The envelope candidates describe the last full-rebuild snapshot;
+            // after this partial run the live grid snapshot has advanced, so
+            // the candidates must be rebuilt by a later full run before reuse.
+            *envelope_valid = false;
         } else {
             stats.full_runs += 1;
         }
@@ -432,6 +558,24 @@ impl BroadPhase {
             // Radix sorting the sign-biased keys groups each cell's bodies
             // into one contiguous run; the run order is deterministic.
             radix_sort_entries(entries, temp, counts);
+
+            // Rebuild the optional envelope cache from this full snapshot.
+            *envelope_valid = match self.config.envelope_margin_cells {
+                Some(margin_cells) => build_envelope_cache(
+                    bodies,
+                    cell_size,
+                    margin_cells * cell_size,
+                    &mut EnvelopeBuffers {
+                        envelopes,
+                        candidate_pairs,
+                        entries: envelope_entries,
+                        large: envelope_large,
+                        temp,
+                        counts,
+                    },
+                ),
+                None => false,
+            };
         }
 
         // Pair generation depends only on the current entries and bodies; the
@@ -556,6 +700,119 @@ impl BroadPhase {
 
         pairs
     }
+}
+
+/// Reusable buffers for an envelope rebuild, grouped to keep the helper's
+/// argument list small.
+struct EnvelopeBuffers<'a> {
+    envelopes: &'a mut Vec<Aabb>,
+    candidate_pairs: &'a mut Vec<(u32, u32)>,
+    entries: &'a mut Vec<([u32; 3], u32)>,
+    large: &'a mut Vec<u32>,
+    temp: &'a mut Vec<([u32; 3], u32)>,
+    counts: &'a mut [usize; 256],
+}
+
+/// Append a slot-index pair ordered canonically by the current `BodyId`s.
+fn push_candidate_pair(bodies: &[BodyAabb], first: u32, second: u32, out: &mut Vec<(u32, u32)>) {
+    let a = bodies[first as usize].body;
+    let b = bodies[second as usize].body;
+    if a <= b {
+        out.push((first, second));
+    } else {
+        out.push((second, first));
+    }
+}
+
+/// Rebuild the widened AABBs and the cell-sharing candidate set from a full
+/// run. Candidates are a superset of every pair that can overlap while the
+/// current AABBs stay inside their envelopes, so a later run only has to
+/// re-filter them with the current AABBs to reproduce the full pair set.
+fn build_envelope_cache(
+    bodies: &[BodyAabb],
+    cell_size: f32,
+    margin: f32,
+    buffers: &mut EnvelopeBuffers<'_>,
+) -> bool {
+    let EnvelopeBuffers {
+        envelopes,
+        candidate_pairs,
+        entries: envelope_entries,
+        large: envelope_large,
+        temp,
+        counts,
+    } = buffers;
+    envelopes.clear();
+    for entry in bodies.iter() {
+        if entry.aabb.is_empty() || !entry.aabb.is_valid() {
+            envelopes.push(Aabb::empty());
+        } else {
+            let mut widened = entry.aabb;
+            widened.expand_by(margin);
+            envelopes.push(widened);
+        }
+    }
+
+    envelope_entries.clear();
+    envelope_large.clear();
+    for (index, aabb) in envelopes.iter().enumerate() {
+        if aabb.is_empty() || !aabb.is_valid() {
+            continue;
+        }
+        let min = cell_coordinate(aabb.min, cell_size);
+        let max = cell_coordinate(aabb.max, cell_size);
+        let span_x = (max.0 - min.0 + 1) as usize;
+        let span_y = (max.1 - min.1 + 1) as usize;
+        let span_z = (max.2 - min.2 + 1) as usize;
+        let cell_count = span_x.saturating_mul(span_y).saturating_mul(span_z);
+        if cell_count > MAX_CELLS_PER_BODY {
+            envelope_large.push(index as u32);
+            continue;
+        }
+        for x in min.0..=max.0 {
+            for y in min.1..=max.1 {
+                for z in min.2..=max.2 {
+                    let key = [sign_bias(x), sign_bias(y), sign_bias(z)];
+                    envelope_entries.push((key, index as u32));
+                }
+            }
+        }
+    }
+    radix_sort_entries(envelope_entries, temp, counts);
+
+    candidate_pairs.clear();
+    let mut run_start = 0;
+    while run_start < envelope_entries.len() {
+        let cell = envelope_entries[run_start].0;
+        let mut run_end = run_start + 1;
+        while run_end < envelope_entries.len() && envelope_entries[run_end].0 == cell {
+            run_end += 1;
+        }
+        for offset in run_start..run_end {
+            for other in (offset + 1)..run_end {
+                push_candidate_pair(
+                    bodies,
+                    envelope_entries[offset].1,
+                    envelope_entries[other].1,
+                    candidate_pairs,
+                );
+            }
+        }
+        run_start = run_end;
+    }
+    for &large in envelope_large.iter() {
+        for index in 0..bodies.len() {
+            if index as u32 != large {
+                push_candidate_pair(bodies, large, index as u32, candidate_pairs);
+            }
+        }
+    }
+    candidate_pairs.sort_unstable_by_key(|&(first, second)| {
+        (bodies[first as usize].body, bodies[second as usize].body)
+    });
+    candidate_pairs
+        .dedup_by_key(|pair| (bodies[pair.0 as usize].body, bodies[pair.1 as usize].body));
+    true
 }
 
 /// Whether every slot of `bodies` matches the cached snapshot bit-for-bit.
@@ -1203,6 +1460,8 @@ mod tests {
                 unchanged_runs: 1,
                 partial_runs: 1,
                 full_runs: 1,
+                envelope_runs: 0,
+                last_envelope_hit: false,
                 last_changed_slots: 1,
                 max_changed_slots: 16,
             }
@@ -1228,6 +1487,8 @@ mod tests {
                 unchanged_runs: 1,
                 partial_runs: 1,
                 full_runs: 2,
+                envelope_runs: 0,
+                last_envelope_hit: false,
                 last_changed_slots: 10,
                 max_changed_slots: 16,
             }
@@ -1276,5 +1537,139 @@ mod tests {
         assert!(sign_bias(i32::MIN) < sign_bias(-1));
         assert!(sign_bias(-1) < sign_bias(0));
         assert!(sign_bias(0) < sign_bias(i32::MAX));
+    }
+
+    #[test]
+    fn envelope_path_matches_full_rebuild_while_drifting() {
+        let broadphase =
+            BroadPhase::new(BroadPhaseConfig::with_cell_size(1.0).with_envelope_margin_cells(1.0));
+        let mut bodies: Vec<BodyAabb> = (0..16)
+            .map(|index| {
+                let base = index as f32 * 0.3;
+                BodyAabb::new(BodyId::new(index as u64 + 1), aabb(base, base + 0.4))
+            })
+            .collect();
+        let mut scratch = BroadPhaseScratch::default();
+
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert_eq!(scratch.stats().full_runs, 1);
+        assert_eq!(scratch.stats().envelope_runs, 0);
+
+        for step in 1..=20 {
+            for (index, body) in bodies.iter_mut().enumerate() {
+                let base = index as f32 * 0.3 + step as f32 * 0.04;
+                *body = BodyAabb::new(BodyId::new(index as u64 + 1), aabb(base, base + 0.4));
+            }
+            assert_eq!(
+                broadphase
+                    .find_pairs_scratch(&bodies, &mut scratch)
+                    .to_vec(),
+                broadphase.find_pairs(&bodies),
+                "step {step}"
+            );
+            assert!(scratch.stats().last_envelope_hit, "step {step}");
+            assert_eq!(scratch.stats().envelope_runs, step as u64);
+        }
+        assert_eq!(scratch.stats().full_runs, 1);
+        assert_eq!(scratch.stats().partial_runs, 0);
+
+        // The exact snapshot advanced with each envelope hit, so a repeat
+        // call takes the exact-match fast path.
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert_eq!(scratch.stats().unchanged_runs, 1);
+        assert_eq!(scratch.stats().envelope_runs, 20);
+    }
+
+    #[test]
+    fn envelope_falls_back_when_inputs_leave_the_envelope() {
+        let broadphase =
+            BroadPhase::new(BroadPhaseConfig::with_cell_size(1.0).with_envelope_margin_cells(1.0));
+        let mut bodies: Vec<BodyAabb> = (0..16)
+            .map(|index| {
+                let base = index as f32 * 0.3;
+                BodyAabb::new(BodyId::new(index as u64 + 1), aabb(base, base + 0.4))
+            })
+            .collect();
+        let mut scratch = BroadPhaseScratch::default();
+        broadphase.find_pairs_scratch(&bodies, &mut scratch);
+
+        // One body leaves its envelope: incremental paths take over.
+        let first = bodies[0];
+        bodies[0] = BodyAabb::new(first.body, aabb(50.0, 51.0));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert!(!scratch.stats().last_envelope_hit);
+        assert_eq!(scratch.stats().envelope_runs, 0);
+
+        // A different `BodyId` in the same slot also invalidates the envelope.
+        bodies[0] = BodyAabb::new(BodyId::new(1000), aabb(50.0, 51.0));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert!(!scratch.stats().last_envelope_hit);
+        assert_eq!(scratch.stats().envelope_runs, 0);
+    }
+
+    #[test]
+    fn envelope_cache_handles_large_bodies_empty_and_non_finite_aabbs() {
+        let broadphase =
+            BroadPhase::new(BroadPhaseConfig::with_cell_size(0.01).with_envelope_margin_cells(1.0));
+        let mut bodies = vec![
+            BodyAabb::new(BodyId::new(1), aabb(-100.0, 100.0)),
+            BodyAabb::new(BodyId::new(2), aabb(-0.5, 0.5)),
+            BodyAabb::new(BodyId::new(3), Aabb::empty()),
+        ];
+        let mut scratch = BroadPhaseScratch::default();
+        broadphase.find_pairs_scratch(&bodies, &mut scratch);
+
+        // An empty slot cannot satisfy envelope coverage, but output stays exact.
+        bodies[1] = BodyAabb::new(BodyId::new(2), aabb(-0.4, 0.6));
+        assert_eq!(
+            broadphase
+                .find_pairs_scratch(&bodies, &mut scratch)
+                .to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert!(!scratch.stats().last_envelope_hit);
+
+        // Drop the empty slot; a small drift now uses the envelope path even
+        // though the first body still takes the large-object fallback.
+        bodies.pop();
+        let mut fresh = BroadPhaseScratch::default();
+        broadphase.find_pairs_scratch(&bodies, &mut fresh);
+        // The snapshot AABB is now -0.4..0.6; one cell of margin at
+        // cell_size 0.01 covers this small drift.
+        bodies[1] = BodyAabb::new(BodyId::new(2), aabb(-0.39, 0.6));
+        assert_eq!(
+            broadphase.find_pairs_scratch(&bodies, &mut fresh).to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert!(fresh.stats().last_envelope_hit);
+
+        // NaN coordinates must fall back rather than trusting the envelope.
+        let nan = Aabb::from_corners(glam::Vec3A::splat(f32::NAN), glam::Vec3A::splat(f32::NAN));
+        bodies.push(BodyAabb::new(BodyId::new(4), nan));
+        assert_eq!(
+            broadphase.find_pairs_scratch(&bodies, &mut fresh).to_vec(),
+            broadphase.find_pairs(&bodies)
+        );
+        assert!(!fresh.stats().last_envelope_hit);
     }
 }

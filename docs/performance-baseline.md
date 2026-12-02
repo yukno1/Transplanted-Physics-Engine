@@ -722,3 +722,44 @@ full 两次采样：`broadphase_grid` 0.300 / 0.295，`scratch_static` 0.000 / 0
 - `world_fall_n` 每步 64 个动态 body 的 AABB 全部变化，阈值仅 `max(8, 64/8)=8`，因此 60/60 步全部走全量路径，§16–§18 的增量优化在真实 world step 中**从未生效**。基准数值前后均在噪声带内，与此一致；本步只增加诊断，不宣称性能收益。
 - **否决单纯调大阈值**：把所有 body 变化都纳入 partial 只是让「全量重建」变成「所有 cell 都受影响 + 所有 pair 都要重新过滤/排序」的增量路径，理论上不省工作且多一层维护成本。下一步应转向能真正减少命中集合的方案（例如基于 cell 归属/AABB 裕度的变化判定，需先论证对逐位输出的影响），或完整 SDK 持久哈希布局；验证仍沿用 scratch 持久基准，并以本节的 world step 命中率作为接入判据。
 - 确定性门禁：`cargo test --all-targets` 全绿（786 通过，含新增统计用例）、S8 宽相确定性、`GOLDEN_TRACE_30`、S25–S27 全部通过；`cargo clippy --all-targets -- -D warnings` 零警告；改动文件无 fmt diff。
+
+## 20. 增量式宽相第五步：AABB 裕度包络命中（2026-12-02）
+
+### 20.1 落地范围
+
+- `src/phys_collide/broadphase.rs`：`BroadPhaseConfig` 新增 opt-in 字段 `envelope_margin_cells: Option<f32>`（默认 `None` 保持既有路径）与 builder `with_envelope_margin_cells`。`BroadPhaseScratch` 新增 widened AABB、cell-sharing 候选对（槽位索引对，按 `BodyId` 规范排序 + 去重）、包络网格 entries/temp/counts 缓冲；候选构建集中在 `build_envelope_cache`（缓冲由 `EnvelopeBuffers` 聚合）。`BroadPhaseRunStats` 新增 `envelope_runs` / `last_envelope_hit`，纯诊断。
+- 判定顺序：精确输入命中 → 包络命中 → 全量重建。启用包络时 **partial 路径关闭**：包络命中每步推进精确快照但不重建网格，若再走 partial 会把较新的输入快照与较旧的 entry 布局混用；因此包络失效只能由全量重建兜底。
+- 包络命中不重建网格、不逐 cell 生成 pair、不对全量 pair 排序，只用当前 AABB 重过滤缓存的候选对；候选对已按 `(a, b)` 规范排序去重，过滤保序。
+- `src/phys_world/world.rs`：`World::new` 采用 `with_envelope_margin_cells(8.0)`（默认 cell_size 2.0，即每轴外扩 16 世界单位）。`benches/simulation.rs` 新增 `broadphase_grid_envelope`（512/64 body 全体小幅漂移），Detail 串经 `Debug` 自动带出命中率。
+- 新增 3 个单元测试：连续 20 步漂移逐位一致 + 计数、移出包络/换 `BodyId` 回落、large body / 空 AABB / NaN 回落。
+
+### 20.2 基线（改动前，同日同机）
+
+full 两次采样：`broadphase_grid` 0.392 / 0.394 ms/iter，`scratch_static` 0.001 / 0.001，`scratch_partial` 0.025 / 0.020，`world_fall_n` 0.092 / 0.093 ms/step，`world_fall_n_persistent_pool` 0.141 / 0.111。quick：`broadphase_grid` 0.030，`scratch_static` 0.000，`scratch_partial` 0.012，`world_fall_n` 0.033，`persistent_pool` 0.029。
+
+路径计数（改动前，full）：`world_fall_n` 60 步 `runs=60, unchanged=0, partial=0, full=60`（§19 的结论）。
+
+### 20.3 最终输出与命中率（改动后）
+
+full（8 cell 裕度，三次采样）：`broadphase_grid_envelope` 0.075 / 0.071 / 0.068 ms/iter；`world_fall_n` 0.079 / 0.086 / 0.076 ms/step；`world_fall_n_persistent_pool` 0.096 / 0.104 / 0.094。作为环境噪声参照，同三次运行的 `broadphase_grid` 0.442 / 0.404 / 0.353、`scratch_partial` 0.033 / 0.031 / 0.019。pairs/contacts 数量不变（full 1906 / 1909、contacts 24）。
+
+quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step（基线 0.033），`persistent_pool` 0.022（基线 0.029）。
+
+路径计数（改动后，full）：
+
+- `world_fall_n` / `world_fall_n_persistent_pool`：`runs=60, unchanged=0, partial=0, full=1, envelope=59`，`last_changed_slots=64`，`max_changed_slots=65`。§19 中 60/60 全量路径的问题已消除。
+- `broadphase_grid_envelope`：`runs=12, full=1, envelope=11`，`pairs=1906`，与 `broadphase_grid` 输出一致。
+- `scratch_static` / `scratch_partial`（默认 `None`）：命中率与 §19 完全相同，未受 opt-in 改动影响。
+
+### 20.4 逐位等价论证
+
+- 包络 = 快照 AABB 每轴外扩 `margin_cells × cell_size`；当前 AABB 被包络包含 ⟹ 当前网格 cell 集合是包络 cell 集合的子集。若 A、B 当前重叠，则必有公共点落在二者的公共 cell 中，其 pair 必在包络候选集合内。
+- 包络命中时对候选逐个用当前 AABB 做 `Aabb::overlaps`，与全量路径 `add_pair` 的判定相同；候选本身已按 `(a, b)` 规范排序去重，过滤保序，因此输出与 `find_pairs` 全量路径逐位一致。
+- large body、空/无效 AABB、NaN、`BodyId` 变化、slot 数变化、cell_size 变化均使包络失效并回落全量路径，不累积近似；测试逐项覆盖。
+
+### 20.5 结论与后续
+
+- **保留**，但如实限定收益：`world_fall_n` 的全量路径从 60 次降到 1 次，full 场景耗时从 0.092 / 0.093 降到 0.076–0.086 ms/step（约 7–17%，采样噪声较大，不承诺固定百分比）；隔离的宽相基准从 0.353–0.442 降到 0.068–0.075 ms/iter，结构性收益明确。
+- 否决 1 cell 裕度：初次接入用 `1.0` cell（2 世界单位），包络不随 body 滑动，累积漂移导致 60 步中 6 次冲出包络，`world_fall_n` 反而涨到 0.169 / 0.201 ms/step；已回退为 8 cell（覆盖当前基准约 9 世界单位的 60 步漂移）。更长仿真或更大速度场景需要重新调裕度，命中率用 `BroadPhaseRunStats` 观测。
+- 未做：包络随 body 滑动但保持 cell 集合不变的增量维护（可进一步降低全量重建频率）；真实 `.hkx` 资产上的裕度标定。
+- 确定性门禁：`cargo test` 全绿（含 `GOLDEN_TRACE_30`、S8 宽相确定性、S25–S27、`tests/glam_parity.rs`）；`cargo clippy --all-targets -- -D warnings` 零警告；改动文件 fmt diff 为零（仓库中其他文件存在改动前既有 fmt diff，未触碰）。

@@ -46,6 +46,7 @@ fn main() {
     benchmark_math_micro(math_iterations);
     benchmark_broadphase(broadphase_count, broadphase_iterations);
     benchmark_broadphase_scratch(broadphase_count, broadphase_iterations);
+    benchmark_broadphase_envelope(broadphase_count, broadphase_iterations);
     benchmark_gjk(gjk_iterations);
     benchmark_narrowphase(narrowphase_iterations);
     benchmark_solver(solver_iterations);
@@ -284,6 +285,56 @@ fn benchmark_broadphase_scratch(count: usize, iterations: u32) {
     });
     report(
         "broadphase_grid_scratch_partial",
+        elapsed,
+        iterations,
+        "ms/iter",
+        format!("bodies={count} pairs={pairs} bp={:?}", scratch.stats()),
+    );
+}
+
+/// All bodies drift a little every iteration: without the envelope this is
+/// the full path; with it, every iteration re-filters the cached candidates.
+fn benchmark_broadphase_envelope(count: usize, iterations: u32) {
+    let base: Vec<BodyAabb> = (0..count)
+        .map(|index| {
+            let x = (index % 32) as f32 * 0.9;
+            let z = (index / 32) as f32 * 0.9;
+            BodyAabb::new(
+                BodyId::new(index as u64 + 1),
+                Aabb::new(
+                    Vec4::from_xyz(x - 0.5, -0.5, z - 0.5),
+                    Vec4::from_xyz(x + 0.5, 0.5, z + 0.5),
+                ),
+            )
+        })
+        .collect();
+    let broadphase = BroadPhase::new(BroadPhaseConfig::default().with_envelope_margin_cells(1.0));
+    let mut scratch = BroadPhaseScratch::default();
+    let mut bodies = base.clone();
+    broadphase.find_pairs_scratch(black_box(&bodies), &mut scratch);
+    let mut pairs = 0;
+    let mut step = 0u32;
+
+    let elapsed = measure(iterations, || {
+        step += 1;
+        let drift = (step % 8) as f32 * 0.02;
+        for (index, body) in bodies.iter_mut().enumerate() {
+            let x = (index % 32) as f32 * 0.9 + drift;
+            let z = (index / 32) as f32 * 0.9;
+            *body = BodyAabb::new(
+                BodyId::new(index as u64 + 1),
+                Aabb::new(
+                    Vec4::from_xyz(x - 0.5, -0.5, z - 0.5),
+                    Vec4::from_xyz(x + 0.5, 0.5, z + 0.5),
+                ),
+            );
+        }
+        let result = broadphase.find_pairs_scratch(black_box(&bodies), &mut scratch);
+        pairs = result.len();
+        pairs
+    });
+    report(
+        "broadphase_grid_envelope",
         elapsed,
         iterations,
         "ms/iter",
