@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::base_math::{DVec4, Mat3Ext, Transform, Vec4};
 use crate::base_thread::{TaskExecutor, ThreadPool, WorkStealingPool};
-use crate::phys_body::{Body, BodyManager, Motion, MotionManager};
+use crate::phys_body::{Body, BodyManager, MaterialLibrary, Motion, MotionManager};
 use crate::phys_collide::{
     BodyAabb, BroadPhase, BroadPhaseConfig, BroadPhaseScratch, CollisionFilter,
 };
@@ -16,7 +16,7 @@ use crate::phys_shape::{Shape, ShapeMassCache};
 use crate::phys_solver::{Solver, SolverSettings};
 use crate::phys_types::{BodyId, MotionId, ShapeKey};
 
-use crate::phys_world::cache::ContactImpulseCache;
+use crate::phys_world::cache::{ContactImpulseCache, RestitutionCache};
 use crate::phys_world::constraint::JointSlot;
 use crate::phys_world::contact_modifier::ContactModifierRegistry;
 use crate::phys_world::events::TriggerEventMerger;
@@ -127,6 +127,15 @@ pub struct World {
     /// Whether `dynamic_executor` was provided by the caller.
     executor_is_explicit: bool,
     contact_cache: ContactImpulseCache,
+    /// `hknpWorld::m_materialLibrary` subset — materials resolved by body
+    /// `material_id` during contact-row construction.
+    material_library: MaterialLibrary,
+    /// Restitution velocity property per body pair (`hknpRestitutionModifier`
+    /// collision-cache property subset); rebuilt every step.
+    restitution_cache: RestitutionCache,
+    /// Bodies whose contacts applied restitution in the previous step
+    /// (`hknpCollisionControl::APPLIED_RESTITUTION` subset).
+    restitution_applied_bodies: BTreeSet<BodyId>,
     sleep_states: HashMap<BodyId, SleepState>,
     last_islands: Vec<IslandInfo>,
     /// `hknpWorld::m_collisionFilter` — optional collision filter consulted
@@ -186,6 +195,12 @@ impl fmt::Debug for World {
                     .map(|executor| executor.name()),
             )
             .field("contact_cache", &self.contact_cache)
+            .field("material_library", &self.material_library)
+            .field("restitution_cache", &self.restitution_cache)
+            .field(
+                "restitution_applied_bodies",
+                &self.restitution_applied_bodies.len(),
+            )
             .field("sleep_states", &self.sleep_states)
             .field("last_islands", &self.last_islands)
             .field("collision_filter", &self.collision_filter.is_some())
@@ -231,6 +246,9 @@ impl World {
             dynamic_executor: None,
             executor_is_explicit: false,
             contact_cache: ContactImpulseCache::default(),
+            material_library: MaterialLibrary::new(),
+            restitution_cache: RestitutionCache::default(),
+            restitution_applied_bodies: BTreeSet::new(),
             sleep_states: HashMap::new(),
             last_islands: Vec::new(),
             collision_filter: None,
@@ -362,6 +380,21 @@ impl World {
     /// The current collision filter, if any (`getCollisionFilter`).
     pub fn collision_filter(&self) -> Option<&Arc<dyn CollisionFilter>> {
         self.collision_filter.as_ref()
+    }
+
+    /// Replace the material library (`hknpWorld::setMaterialLibrary` subset).
+    ///
+    /// The library is resolved by [`crate::phys_types::MaterialId`]
+    /// during contact-row construction; invalid or out-of-range ids fall back
+    /// to the default preset. The default library reproduces the SDK presets,
+    /// so replacing it is the only way friction/restitution values change.
+    pub fn set_material_library(&mut self, library: MaterialLibrary) {
+        self.material_library = library;
+    }
+
+    /// The current material library (`hknpWorld::getMaterialLibrary` subset).
+    pub fn material_library(&self) -> &MaterialLibrary {
+        &self.material_library
     }
 
     /// Number of live bodies.

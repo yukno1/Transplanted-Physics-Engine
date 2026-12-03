@@ -21,7 +21,7 @@ use crate::base_thread::{Priority, TaskExecutor, TaskGraph};
 use crate::phys_solver::{ContactConstraint, ContactImpulse, Solver, SolverBody, contact_tangents};
 use crate::phys_types::{BodyId, MotionId};
 use crate::phys_world::ContactManifold;
-use crate::phys_world::cache::ContactKey;
+use crate::phys_world::cache::{ContactKey, RestitutionVelocities};
 use crate::phys_world::events::{PostCollideContactPoint, PostCollideEvent};
 use crate::phys_world::island::Island;
 use crate::phys_world::world::{
@@ -103,6 +103,23 @@ pub(crate) struct PreparedContactPoint {
     pub(crate) normal_impulse: f32,
     pub(crate) tangent_impulse_1: f32,
     pub(crate) tangent_impulse_2: f32,
+    /// Restitution velocity offset (always `<= 0`, `0` when inactive).
+    pub(crate) restitution_velocity: f32,
+    /// Friction effective-mass multiplier (`1.0` unless restitution applied).
+    pub(crate) friction_scale: f32,
+}
+
+/// Restitution bookkeeping of one manifold
+/// (`hknpRestitutionModifier::checkContactsForRestitution` outputs). The
+/// per-point velocity offsets and the friction multiplier travel with
+/// [`PreparedContactPoint`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreparedRestitution {
+    /// Whether any point applied restitution (marks both bodies for the
+    /// next step's TOI fallback).
+    pub(crate) applied: bool,
+    /// Current pair velocities to store for the next step (`Property`).
+    pub(crate) store: Option<RestitutionVelocities>,
 }
 
 /// One manifold worth of prepared contact points.
@@ -117,6 +134,7 @@ pub(crate) struct PreparedContactRowGroup {
     pub(crate) delta_time: f32,
     pub(crate) dropped: usize,
     pub(crate) points: Vec<PreparedContactPoint>,
+    pub(crate) restitution: PreparedRestitution,
 }
 
 struct ContactRowChunk {
@@ -146,7 +164,7 @@ fn finalize_contact_rows_chunk(
 
     for group in &groups[start..end] {
         let mut points = Vec::with_capacity(group.points.len());
-        for point in &group.points {
+        for point in group.points.iter() {
             let mut normal = point.normal;
             if normal.length3() > 1e-10 {
                 normal = normal.normalize_or_zero3();
@@ -159,14 +177,17 @@ fn finalize_contact_rows_chunk(
             let penetration = point.penetration.max(0.0);
             let constraint_point = point.position - normal * (penetration * 0.5);
 
-            chunk.constraints.push(ContactConstraint::new(
+            let mut constraint = ContactConstraint::new(
                 group.solver_a,
                 group.solver_b,
                 normal,
                 constraint_point,
                 penetration,
                 point.friction,
-            ));
+            );
+            constraint.restitution_velocity = point.restitution_velocity;
+            constraint.friction_scale = point.friction_scale;
+            chunk.constraints.push(constraint);
             chunk.contact_keys.push(ContactKey {
                 body_a: group.body_a,
                 body_b: group.body_b,

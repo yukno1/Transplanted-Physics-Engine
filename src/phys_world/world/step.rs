@@ -1,23 +1,23 @@
 //! Step scheduling and the deterministic collide → solve → integrate pipeline.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::base_math::{Mat3, Vec4, Vec4Ext};
 use crate::phys_body::Motion;
+use crate::phys_body::material::{combined_dynamic_friction, combined_restitution};
 use crate::phys_collide::BroadPhaseRunStats;
 use crate::phys_solver::{
     ContactConstraint, ContactImpulse, JointConstraint, JointImpulse, SolverBody, contact_tangents,
 };
-use crate::phys_types::{BodyId, MotionId};
-use crate::phys_world::cache::ContactKey;
+use crate::phys_types::{BodyId, MaterialId, MotionId};
+use crate::phys_world::cache::{ContactKey, RestitutionVelocities};
 use crate::phys_world::contact_modifier::{ContactEditAction, ContactModifier, EditableContact};
-use crate::phys_world::events::PostCollideEvent;
 use crate::phys_world::island::build_islands;
 use crate::phys_world::signals::PostSolveEvent;
 use crate::phys_world::solver_data::{SolverDataHook, SolverDataView};
 use crate::phys_world::tasks::{
-    ParallelDispatch, PreparedContactPoint, PreparedContactRowGroup,
+    ParallelDispatch, PreparedContactPoint, PreparedContactRowGroup, PreparedRestitution,
     build_contact_rows as build_contact_rows_stage,
     collect_contacts as collect_contacts_with_dispatch,
     compute_writeback as compute_writeback_candidates,
@@ -26,6 +26,13 @@ use crate::phys_world::tasks::{
 use crate::phys_world::{ContactManifold, IslandInfo};
 
 use super::{World, inverse_transform_point_glam};
+
+/// `hknpRestitutionModifier` friction scaling when restitution was applied
+/// (`scaleFriction(jac, effMassFactor = 0.25, rhsFactor = 0.0)`).
+const RESTITUTION_FRICTION_EFF_MASS_FACTOR: f32 = 0.25;
+
+/// `hknpRestitutionModifier::s_contactRestingVelocityFactor`.
+const CONTACT_RESTING_VELOCITY_FACTOR: f32 = 1.0;
 
 impl World {
     /// Manifolds generated during the most recent step.
@@ -53,11 +60,14 @@ impl World {
         self.last_islands.len()
     }
 
-    /// Drop the cached contact impulses used for warm starting.
+    /// Drop the cached contact impulses used for warm starting and the
+    /// restitution velocity properties.
     pub fn clear_contact_cache(&mut self) {
         self.contact_cache.clear();
+        self.restitution_cache.clear();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_contact_rows(
         &self,
         contacts: &[ContactManifold],
@@ -66,6 +76,7 @@ impl World {
         hooks: &[Arc<dyn SolverDataHook>],
         step_number: u64,
         delta_time: f32,
+        solver_bodies: &[SolverBody],
     ) -> Vec<PreparedContactRowGroup> {
         let mut groups = Vec::with_capacity(contacts.len());
         for contact in contacts {
@@ -80,8 +91,82 @@ impl World {
                 continue;
             };
 
+            // Material resolution (`hknpMaterialLibrary` + combine rules); the
+            // combined values are per manifold, like the SDK's collision cache.
+            let material_a = self
+                .bodies
+                .get(contact.body_a)
+                .map(|body| body.material_id)
+                .unwrap_or(MaterialId::PRESET_DEFAULT);
+            let material_b = self
+                .bodies
+                .get(contact.body_b)
+                .map(|body| body.material_id)
+                .unwrap_or(MaterialId::PRESET_DEFAULT);
+            let combined_friction = combined_dynamic_friction(
+                &self.material_library.get(material_a),
+                &self.material_library.get(material_b),
+            );
+            let restitution = combined_restitution(
+                &self.material_library.get(material_a),
+                &self.material_library.get(material_b),
+            );
+
+            // Restitution check state (`checkContactsForRestitution`). A pair
+            // with zero combined restitution skips everything, including the
+            // property store, exactly like the SDK's early return.
+            let restitution_state = if restitution > 0.0 {
+                let body_a = &solver_bodies[solver_a];
+                let body_b = &solver_bodies[solver_b];
+                let old = self.restitution_cache.get((contact.body_a, contact.body_b));
+                let neg_contact_resting_velocity =
+                    -CONTACT_RESTING_VELOCITY_FACTOR * self.gravity.length3() * delta_time;
+                let applied_last_step = self.restitution_applied_bodies.contains(&contact.body_a)
+                    || self.restitution_applied_bodies.contains(&contact.body_b);
+                let previous_a = self
+                    .bodies
+                    .get(contact.body_a)
+                    .and_then(|body| self.motions.get(body.motion_id))
+                    .map(|motion| {
+                        (
+                            motion.previous_linear_velocity,
+                            motion.previous_angular_velocity,
+                        )
+                    })
+                    .unwrap_or((Vec4::ZERO, Vec4::ZERO));
+                let previous_b = self
+                    .bodies
+                    .get(contact.body_b)
+                    .and_then(|body| self.motions.get(body.motion_id))
+                    .map(|motion| {
+                        (
+                            motion.previous_linear_velocity,
+                            motion.previous_angular_velocity,
+                        )
+                    })
+                    .unwrap_or((Vec4::ZERO, Vec4::ZERO));
+                Some(RestitutionCheck {
+                    relative_linear: body_a.linear_velocity - body_b.linear_velocity,
+                    angular_a: body_a.angular_velocity,
+                    angular_b: body_b.angular_velocity,
+                    position_a: body_a.position,
+                    position_b: body_b.position,
+                    restitution,
+                    old,
+                    neg_contact_resting_velocity,
+                    applied_last_step,
+                    previous_a,
+                    previous_b,
+                    previous_step_delta_time: self.last_delta_time,
+                })
+            } else {
+                None
+            };
+
             let mut points = Vec::with_capacity(contact.manifold.points.len());
             let mut dropped = 0usize;
+            let mut restitution_applies: Vec<bool> =
+                Vec::with_capacity(contact.manifold.points.len());
             for point in &contact.manifold.points {
                 let initial_normal = contact.manifold.normal;
                 let (initial_tangent_1, initial_tangent_2) = contact_tangents(initial_normal);
@@ -91,7 +176,7 @@ impl World {
                     normal: initial_normal,
                     position: point.position,
                     penetration: (-point.distance).max(0.0),
-                    friction: 0.5,
+                    friction: combined_friction,
                     tangent_1: initial_tangent_1,
                     tangent_2: initial_tangent_2,
                     normal_impulse: 0.0,
@@ -143,6 +228,19 @@ impl World {
                     }
                 }
 
+                // Restitution velocity offset (`checkContactsForRestitution`
+                // per-point criteria, evaluated on the post-modifier geometry).
+                let (restitution_velocity, applied) = match &restitution_state {
+                    Some(state) => state.check_point(
+                        editable.position,
+                        editable.normal,
+                        point.distance,
+                        delta_time,
+                    ),
+                    None => (0.0, false),
+                };
+                restitution_applies.push(applied);
+
                 points.push(PreparedContactPoint {
                     position: editable.position,
                     normal: editable.normal,
@@ -151,8 +249,26 @@ impl World {
                     normal_impulse: editable.normal_impulse,
                     tangent_impulse_1: editable.tangent_impulse_1,
                     tangent_impulse_2: editable.tangent_impulse_2,
+                    restitution_velocity,
+                    friction_scale: 1.0,
                 });
             }
+
+            // `scaleFriction(jac, 0.25, 0.0)` runs manifold-wide when any point
+            // applied restitution.
+            let any_applied = restitution_applies.iter().any(|&applied| applied);
+            let friction_scale = if any_applied {
+                RESTITUTION_FRICTION_EFF_MASS_FACTOR
+            } else {
+                1.0
+            };
+            for point in &mut points {
+                point.friction_scale = friction_scale;
+            }
+            let restitution_data = PreparedRestitution {
+                applied: any_applied,
+                store: restitution_state.map(|state| state.store()),
+            };
 
             groups.push(PreparedContactRowGroup {
                 body_a: contact.body_a,
@@ -164,34 +280,10 @@ impl World {
                 delta_time,
                 dropped,
                 points,
+                restitution: restitution_data,
             });
         }
         groups
-    }
-
-    fn build_contact_rows(
-        &self,
-        contacts: &[ContactManifold],
-        index_map: &HashMap<BodyId, usize>,
-        modifiers: &[Arc<dyn ContactModifier>],
-        hooks: &[Arc<dyn SolverDataHook>],
-        step_number: u64,
-        delta_time: f32,
-    ) -> (
-        Vec<ContactConstraint>,
-        Vec<ContactKey>,
-        Vec<ContactImpulse>,
-        Vec<PostCollideEvent>,
-    ) {
-        let groups = self.prepare_contact_rows(
-            contacts,
-            index_map,
-            modifiers,
-            hooks,
-            step_number,
-            delta_time,
-        );
-        build_contact_rows_stage(&groups, ParallelDispatch::Scoped(1))
     }
 
     /// Advance the world by `delta_time` using one thread.
@@ -327,33 +419,42 @@ impl World {
         // step over a snapshot so parallel workers cannot see partial edits.
         let modifier_snapshot = self.contact_modifiers.snapshot();
         let hook_snapshot = self.solver_data_hooks.snapshot();
-        let prepared = if parallel_contact_rows {
-            Some(self.prepare_contact_rows(
-                &contacts,
-                &index_map,
-                &modifier_snapshot,
-                &hook_snapshot,
-                self.step_count + 1,
-                delta_time,
-            ))
-        } else {
-            None
-        };
+        let prepared = self.prepare_contact_rows(
+            &contacts,
+            &index_map,
+            &modifier_snapshot,
+            &hook_snapshot,
+            self.step_count + 1,
+            delta_time,
+            &solver_bodies,
+        );
         let (constraints, contact_keys, mut contact_impulses, post_collide_events) =
-            if let Some(groups) = prepared.as_ref() {
-                build_contact_rows_stage(groups, dispatch)
+            if parallel_contact_rows {
+                build_contact_rows_stage(&prepared, dispatch)
             } else {
-                self.build_contact_rows(
-                    &contacts,
-                    &index_map,
-                    &modifier_snapshot,
-                    &hook_snapshot,
-                    self.step_count + 1,
-                    delta_time,
-                )
+                build_contact_rows_stage(&prepared, ParallelDispatch::Scoped(1))
             };
         self.last_manifold_count = post_collide_events.len();
         self.last_contact_count = constraints.len();
+
+        // Restitution bookkeeping: rebuild the applied-restitution body set and
+        // the per-pair velocity property for the next step's check.
+        let mut applied_bodies = BTreeSet::new();
+        for group in &prepared {
+            if group.restitution.applied {
+                applied_bodies.insert(group.body_a);
+                applied_bodies.insert(group.body_b);
+            }
+        }
+        self.restitution_applied_bodies = applied_bodies;
+        self.restitution_cache
+            .replace(prepared.iter().filter_map(|group| {
+                group
+                    .restitution
+                    .store
+                    .map(|store| ((group.body_a, group.body_b), store))
+            }));
+
         for event in &post_collide_events {
             self.post_collide_signal.emit(event);
         }
@@ -691,6 +792,115 @@ pub(crate) struct IslandSolveResult {
     pub(crate) bodies: Vec<(usize, SolverBody)>,
     pub(crate) contacts: Vec<(usize, ContactImpulse)>,
     pub(crate) joints: Vec<(usize, JointImpulse)>,
+}
+
+/// Per-manifold restitution check inputs (`hknpRestitutionModifier::
+/// checkContactsForRestitution` inputs captured once per manifold).
+struct RestitutionCheck {
+    /// Current (post-gravity) solver velocities of the pair.
+    relative_linear: Vec4,
+    angular_a: Vec4,
+    angular_b: Vec4,
+    position_a: Vec4,
+    position_b: Vec4,
+    /// Combined material restitution of the pair (always `> 0` here).
+    restitution: f32,
+    /// Previous-step velocities stored in the pair's property.
+    old: RestitutionVelocities,
+    /// `negContactRestingVelocity = -factor * nominalGravityLength * dt`.
+    neg_contact_resting_velocity: f32,
+    /// `(bodyA.control | bodyB.control) & APPLIED_RESTITUTION` subset.
+    applied_last_step: bool,
+    /// Previous-step integration velocities of the two motions
+    /// (`getPreviousStepVelocity` subset).
+    previous_a: (Vec4, Vec4),
+    previous_b: (Vec4, Vec4),
+    /// `solverInfo.m_prevStepIntegrationDeltaTime` subset.
+    previous_step_delta_time: f32,
+}
+
+impl RestitutionCheck {
+    /// Per-point velocity from arbitrary velocity inputs against the current
+    /// manifold geometry (`hknpStreamContactJacobianUtil::getContactVelocities`
+    /// subset).
+    fn point_velocity(
+        &self,
+        relative_linear: Vec4,
+        angular_a: Vec4,
+        angular_b: Vec4,
+        position: Vec4,
+        normal: Vec4,
+    ) -> f32 {
+        let arm_a = angular_a.cross3(position - self.position_a);
+        let arm_b = angular_b.cross3(position - self.position_b);
+        normal.dot3(relative_linear + arm_a - arm_b)
+    }
+
+    /// Evaluate the per-point restitution criteria and return the velocity
+    /// offset (`<= 0`) plus whether restitution applies.
+    fn check_point(
+        &self,
+        position: Vec4,
+        normal: Vec4,
+        distance: f32,
+        delta_time: f32,
+    ) -> (f32, bool) {
+        let new_velocity = self.point_velocity(
+            self.relative_linear,
+            self.angular_a,
+            self.angular_b,
+            position,
+            normal,
+        );
+        let old_velocity = self.point_velocity(
+            self.old.relative_linear,
+            self.old.angular_a,
+            self.old.angular_b,
+            position,
+            normal,
+        );
+        // Criteria: the previous normal velocity exceeded one step's gravity
+        // acceleration; the current velocity slowed by at least 10%; the
+        // distance closes within one substep at the previous velocity.
+        let mut apply = old_velocity < self.neg_contact_resting_velocity
+            && new_velocity > old_velocity * 0.9
+            && distance < -old_velocity * delta_time;
+        let impact_velocity = if self.applied_last_step {
+            // Conservative TOI estimate using the previous step's integration
+            // velocities, so repeated restitution does not gain energy.
+            let integration_velocity = self.point_velocity(
+                self.previous_a.0 - self.previous_b.0,
+                self.previous_a.1,
+                self.previous_b.1,
+                position,
+                normal,
+            );
+            let old_distance = distance - integration_velocity * self.previous_step_delta_time;
+            let old_movement = old_velocity * self.previous_step_delta_time;
+            let toi = (old_distance / -old_movement).min(1.0);
+            apply &= old_distance > 0.0 && old_movement < 0.0;
+            let blended = old_velocity * (1.0 - toi) + new_velocity * toi;
+            apply &= blended < self.neg_contact_resting_velocity;
+            blended
+        } else {
+            old_velocity
+        };
+        let restitution_velocity = if apply {
+            (impact_velocity - self.neg_contact_resting_velocity) * self.restitution
+        } else {
+            0.0
+        };
+        (restitution_velocity, apply)
+    }
+
+    /// Current pair velocities to persist for the next step (`Property` store).
+    fn store(&self) -> RestitutionVelocities {
+        RestitutionVelocities {
+            relative_linear: self.relative_linear,
+            angular_a: self.angular_a,
+            angular_b: self.angular_b,
+        }
+    }
 }
 
 /// Immutable solver inputs snapshot for one step's island schedule.

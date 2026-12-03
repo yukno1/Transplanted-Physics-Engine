@@ -69,6 +69,12 @@ pub struct Motion {
     pub inverse_inertia: Vec4,
     /// Full world-space inverse inertia matrix used by the matrix solver path.
     pub inverse_inertia_world: Mat3,
+    /// Velocity used for the previous integration step
+    /// (`hknpMotion::getPreviousStepVelocity` subset). Captured at
+    /// [`Motion::integrate`] time; consumed by the restitution TOI fallback.
+    pub previous_linear_velocity: Vec4,
+    /// Angular velocity of the previous integration step (world space).
+    pub previous_angular_velocity: Vec4,
 }
 
 impl Motion {
@@ -83,6 +89,8 @@ impl Motion {
             mass: 0.0,
             inverse_inertia: Vec4::ZERO,
             inverse_inertia_world: Mat3::ZERO,
+            previous_linear_velocity: Vec4::ZERO,
+            previous_angular_velocity: Vec4::ZERO,
         }
     }
 
@@ -104,6 +112,8 @@ impl Motion {
             mass,
             inverse_inertia: Vec4::ZERO,
             inverse_inertia_world: Mat3::ZERO,
+            previous_linear_velocity: Vec4::ZERO,
+            previous_angular_velocity: Vec4::ZERO,
         }
     }
 
@@ -164,6 +174,11 @@ impl Motion {
         if !self.is_dynamic() || delta_time == 0.0 {
             return;
         }
+
+        // `setPreviousStepVelocity`: the velocity used for this integration,
+        // consumed by the next step's restitution TOI fallback.
+        self.previous_linear_velocity = self.linear_velocity;
+        self.previous_angular_velocity = self.angular_velocity;
 
         self.position += self.linear_velocity * delta_time;
 

@@ -91,6 +91,65 @@ impl ContactImpulseCache {
     }
 }
 
+/// Previous-step velocity property of one body pair
+/// (`hknpRestitutionModifier::Property` subset).
+///
+/// The restitution modifier stores the pair's motion velocities each step and
+/// recomputes per-point velocities against the current manifold geometry, so
+/// only these three vectors need to persist.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RestitutionVelocities {
+    /// `motionA.getLinearVelocity() - motionB.getLinearVelocity()`.
+    pub(crate) relative_linear: Vec4,
+    /// `motionA.getAngularVelocityLocal()` (world space in this port).
+    pub(crate) angular_a: Vec4,
+    /// `motionB.getAngularVelocityLocal()` (world space in this port).
+    pub(crate) angular_b: Vec4,
+}
+
+/// Per-world restitution velocity cache, keyed by the manifold body pair.
+///
+/// Entries only exist for pairs whose combined material restitution is
+/// non-zero (the SDK modifier early-returns and never updates the property
+/// otherwise). The cache is rebuilt every step from the manifolds that ran
+/// the restitution check, which prunes vanished pairs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RestitutionCache {
+    entries: Vec<((BodyId, BodyId), RestitutionVelocities)>,
+}
+
+impl RestitutionCache {
+    /// Get the stored velocities for `pair`, or zeros for a new pair
+    /// (`allocateProperty` + `memZeroOne` semantics).
+    pub(crate) fn get(&self, pair: (BodyId, BodyId)) -> RestitutionVelocities {
+        self.entries
+            .iter()
+            .find(|entry| entry.0 == pair)
+            .map(|entry| entry.1)
+            .unwrap_or_default()
+    }
+
+    /// Replace the cache with this step's restitution pairs.
+    pub(crate) fn replace(
+        &mut self,
+        entries: impl Iterator<Item = ((BodyId, BodyId), RestitutionVelocities)>,
+    ) {
+        self.entries.clear();
+        self.entries.extend(entries);
+    }
+
+    /// Drop all cached velocities.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Number of cached pairs.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +239,31 @@ mod tests {
         );
         cache.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn restitution_cache_defaults_to_zero_and_prunes() {
+        let pair = (BodyId::new(1), BodyId::new(2));
+        let other = (BodyId::new(3), BodyId::new(4));
+        let mut cache = RestitutionCache::default();
+        assert_eq!(cache.get(pair), RestitutionVelocities::default());
+        cache.replace([other].into_iter().map(|p| {
+            (
+                p,
+                RestitutionVelocities {
+                    relative_linear: Vec4::from_xyz(0.0, -2.0, 0.0),
+                    angular_a: Vec4::ZERO,
+                    angular_b: Vec4::ZERO,
+                },
+            )
+        }));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(
+            cache.get(other).relative_linear,
+            Vec4::from_xyz(0.0, -2.0, 0.0)
+        );
+        // A pair that skips the restitution check loses its property.
+        cache.replace(std::iter::empty());
+        assert_eq!(cache.get(other), RestitutionVelocities::default());
     }
 }

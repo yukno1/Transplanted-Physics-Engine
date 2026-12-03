@@ -87,8 +87,10 @@
 //! transitions are available through
 //! [`World::record_trigger_transition_with_keys`].
 //!
-//! Material libraries, restitution, broad-phase layers, command queues and
-//! general event modifiers remain future work.
+//! Material libraries ([`World::set_material_library`]) and restitution (the
+//! `hknpRestitutionModifier` subset) landed with the material-library stage;
+//! broad-phase layers, command queues and general event modifiers remain
+//! future work.
 //!
 //! # Not ported in this phase
 //!

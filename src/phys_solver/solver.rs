@@ -40,10 +40,13 @@
 //! # Not ported in this phase
 //!
 //! The full constraint-atom system (`Solver/ConstraintAtom`, 49 files),
-//! restitution/mass modifiers, packed `hknpHalf` inertia storage,
-//! deactivation, and the SDK's determinism-check instrumentation. Material-
-//! driven friction/restitution arrive with the material library; multi-point
-//! manifolds are already handled (each manifold point becomes its own row).
+//! mass modifiers, packed `hknpHalf` inertia storage,
+//! deactivation, and the SDK's determinism-check instrumentation. The
+//! restitution velocity offset ([`ContactConstraint::restitution_velocity`])
+//! and the friction effective-mass scale arrive from the world's material
+//! library (see `phys_body::material`); static/dynamic friction switching is
+//! not ported. Multi-point manifolds are already handled (each manifold point
+//! becomes its own row).
 
 use crate::base_math::{Mat3, Mat3Ext, Vec4, Vec4Ext};
 use crate::phys_body::inverse_inertia_is_diagonal;
@@ -172,6 +175,18 @@ pub struct ContactConstraint {
     pub penetration: f32,
     /// Coulomb friction coefficient.
     pub friction: f32,
+    /// Restitution velocity offset (`hknpRestitutionModifier`'s
+    /// `JacModNormalVel::m_deltaNormalVel` subset, always `<= 0`).
+    ///
+    /// The solver adds it to the measured normal velocity, so an approaching
+    /// contact is resolved with the extra separation speed the modifier
+    /// estimated from the previous step's impact velocity. `0` keeps the row
+    /// bit-identical to the non-restitution path.
+    pub restitution_velocity: f32,
+    /// Friction effective-mass multiplier (`hknpContactJacobianUtil::scaleFriction`
+    /// subset): `0.25` for manifolds where restitution was applied, otherwise
+    /// `1.0`.
+    pub friction_scale: f32,
 }
 
 impl ContactConstraint {
@@ -197,6 +212,8 @@ impl ContactConstraint {
             point,
             penetration: penetration.max(0.0),
             friction: friction.max(0.0),
+            restitution_velocity: 0.0,
+            friction_scale: 1.0,
         }
     }
 }
@@ -397,8 +414,16 @@ impl Solver {
 
                 let relative =
                     velocity_at(bodies, body_a, point) - velocity_at(bodies, body_b, point);
-                let normal_velocity = normal.dot3(relative);
+                // Restitution offset (`hknpStreamContactSolver::calcNormalVelDiff`:
+                // `velocity = measured + normalVelOffset`); 0 keeps the row
+                // bit-identical to the non-restitution path.
+                let normal_velocity = normal.dot3(relative) + contact.restitution_velocity;
                 let bias = (contact.penetration * bias_scale).min(self.settings.max_recovery_speed);
+                // The modifier also reduces the penetration rhs by the
+                // restitution amount (`rhs = max(rhs + restitutionVelocity *
+                // rhsFactor * dt, 0)`); `settings.baumgarte` stands in for the
+                // SDK's `tauDivDamp` factor.
+                let bias = (bias + contact.restitution_velocity * self.settings.baumgarte).max(0.0);
                 let normal_mass = effective_mass(bodies, body_a, body_b, normal, point);
                 if normal_mass <= 1e-12 {
                     continue;
@@ -421,7 +446,11 @@ impl Solver {
                         (&mut accumulated.tangent_1, tangent_1),
                         (&mut accumulated.tangent_2, tangent_2),
                     ] {
-                        let tangent_mass = effective_mass(bodies, body_a, body_b, tangent, point);
+                        // `scaleFriction(jac, 0.25, 0.0)`: the friction effective
+                        // mass is scaled when restitution was applied (the
+                        // friction rhs factor is already zero in this solver).
+                        let tangent_mass = effective_mass(bodies, body_a, body_b, tangent, point)
+                            * contact.friction_scale;
                         if tangent_mass <= 1e-12 {
                             continue;
                         }

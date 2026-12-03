@@ -10,6 +10,7 @@
 //! | [`BodyManager`] | `hknpBodyManager` | index pool with 8-bit serial, reuses slots |
 //! | [`Motion`] | `hknpMotion` | orientation, center of mass, linear/angular velocity, mass/inertia |
 //! | [`MotionManager`] | `hknpMotionManager` | motion slot pool, static motion lives at id 0 |
+//! | [`Material`] / [`MaterialLibrary`] | `hknpMaterial` / `hknpMaterialLibrary` | friction/restitution values, combine policies, preset ids |
 //!
 //! The C++ runtime stores raw pointers (`m_shape`, body/motion buffers) and
 //! relies on `hknpThreadSafeObjectPool` free lists. Here bodies and motions live
@@ -28,8 +29,11 @@
 //! - `mass`/`inverse_inertia` are stored as plain `f32`/`Vec4`; the SDK's
 //!   packed `hknpHalf` representation and `hknpMotionPropertiesLibrary` are
 //!   deferred to the mass-properties/solver work.
-//! - Attached bodies (`allocateAttachedBody`), drag, deactivation, solver ids,
-//!   space-splitter cells and previous-step velocity bookkeeping are not ported.
+//! - Attached bodies (`allocateAttachedBody`), drag, deactivation, solver ids
+//!   and space-splitter cells are not ported. Previous-step velocities
+//!   ([`Motion::previous_linear_velocity`] / [`Motion::previous_angular_velocity`])
+//!   exist for the restitution TOI fallback; the SDK's integration-velocity
+//!   export machinery does not.
 //! - `hknpBodyManager` body slots carry an 8-bit serial (`hknpBodyIndex`); a stale
 //!   `BodyId` after slot reuse is rejected, matching the C++ validity rule.
 //!   `MotionId` is a plain u32 slot index in the SDK, so stale motion ids are
@@ -37,10 +41,15 @@
 
 pub mod body;
 pub mod body_manager;
+pub mod material;
 pub mod motion;
 pub mod motion_manager;
 
 pub use body::{Body, BodyCinfo};
 pub use body_manager::BodyManager;
+pub use material::{
+    CombinePolicy, Material, MaterialLibrary, combine_values, combined_dynamic_friction,
+    combined_restitution, combined_static_friction,
+};
 pub use motion::{Motion, inverse_inertia_is_diagonal, world_inverse_inertia_from_mass_properties};
 pub use motion_manager::MotionManager;

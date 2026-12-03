@@ -838,3 +838,44 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 已知代价：面枚举每查询即时分配（box 6 面 24 顶点）；如后续 profile 显示热点，可引入 scratch 复用或面缓存，验收以逐位输出不变为准。
 - 未做：GSK 特征缓存跨步复用（SDK 用碰撞缓存存 GSK 特征并随新变换重算接触，本移植沿用"每步重生成 + warm-start 匹配"的既有简化）；welding modifier 与材质库（restitution/摩擦系数）仍为独立后续项。
 - 确定性门禁：`cargo test` 33 个二进制 838 通过 / 1 忽略 / 0 失败（含 `GOLDEN_TRACE_30`、S8/S25–S27、`glam_parity` 与新增 face-clip/capsule/面枚举/S11–S12 测试）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --check` 无 diff（仓库既有 fmt diff 未触碰）；release build、严格 `cargo doc` 通过。
+
+## 23. 材质库 + restitution：hknpMaterial 子集与 RestitutionModifier 判据（2026-12-03）
+
+### 23.1 落地范围
+
+- `phys_body/material.rs`（新增）：`CombinePolicy`（5 种，枚举值与 SDK 一致，默认优先级表全零、tie-break 取枚举值大者）、`Material`（dynamic/static friction、restitution、两个 combine policy，默认值照抄 `hknpMaterial()`）、`MaterialLibrary`（4 个 `PRESET_*` 预置，INVALID/越界 id 回退默认预设）；`combine_values`/`combined_dynamic_friction`/`combined_static_friction`/`combined_restitution` 按 `hknpMaterial.inl` 直译（`(priority<<16)|policy` 取 max + sqrt/min/max/mean/mul）。
+- `World` 新增 `material_library: MaterialLibrary` 与 `set_material_library`/`material_library()`；`prepare_contact_rows` 按 body pair 解析材质并合成 dynamic friction 替换固定 0.5（每 manifold 一次，对齐 SDK 碰撞缓存层合成），ContactModifier/SolverDataHook 仍在其后生效。
+- restitution（`hknpRestitutionModifier::checkContactsForRestitution` 逐式子集）：
+  - `Motion` 新增 `previous_linear_velocity`/`previous_angular_velocity`（`setPreviousStepVelocity` 子集，积分时捕获）；pair 级 `RestitutionCache`（`Property` 子集：上一步 relative linear + angular A/B，仅合成 restitution > 0 的 pair 存取与更新，随流形消失 prune）；`World::restitution_applied_bodies`（`APPLIED_RESTITUTION` 子集，逐步重建）。
+  - `ContactConstraint` 新增 `restitution_velocity`（≤ 0，`JacModNormalVel::m_deltaNormalVel` 子集）与 `friction_scale`；求解器法向行改为 `velocity = measured + offset`、`rhs = max(rhs + offset·baumgarte, 0)`（rhsFactor·dt → baumgarte 的单位映射），摩擦有效质量乘 `friction_scale`（`scaleFriction(jac, 0.25, 0)` 子集，rhsFactor 部分在本求解器中本为零，无操作）。
+  - 行构建逐点判据（合成为 0 时整块跳过，与 SDK 早退一致）：旧法向速度 < −1.0·重力模长·dt；新速度 > 旧 × 0.9；距离 < −旧速度·dt；`applied_last_step` 时走 TOI 回退（上一步积分速度、`toi = min(oldDist/−oldMov, 1)`、有效性与 `< negResting` 复查）；命中点 `restitutionVelocity = (impact − negResting) × e`；任一点命中则整 manifold 摩擦缩放 0.25。
+- 新增集成测试 `tests/material_library.rs` 6 个（预设解析、MIN/MAX 策略滑行距离对比、INVALID 回退逐位一致、modifier 覆盖、run-vs-run 逐位）、`tests/restitution.rs` 5 个（0.8 弹跳与能量不增、0 restitution 无弹跳（Baumgarte 上限内）、静止不抖动、run-vs-run 与 1/4 线程逐位一致）。
+
+### 23.2 逐位一致性说明
+
+- 默认材质库下合成摩擦 = min(0.5, 0.5) = 0.5、合成 restitution = 0 → 行构建的 `friction` 值与改动前逐位相同，restitution 块整体跳过（无缓存读写、无速度计算）；`GOLDEN_TRACE_30` 场景 30 步内无接触，黄金轨迹不变。
+- 合成 restitution > 0 的 pair 才进入判据并改变数值，这是本阶段的**故意变更**（与 §22 同理）；世界层 `hvk-trace v1` 约定不变。
+- 单位映射偏差：SDK `rhs = max(rhs + restitutionVelocity·rhsFactor·dt, 0)` 中 `rhsFactor = tauDivDamp·invDt`，本移植 rhs 与速度同单位，映射为 `+ offset·baumgarte`；无子步/`JH_ACCURATE_DISTANCE`/积分速度导出机制，`normalVelOffset` 的积分因子取 1。
+
+### 23.3 基线对比（quick 模式，同机，改动后单次采集）
+
+| 基准 | §12 quick 基线 | 本次 quick | 说明 |
+|---|---|---|---|
+| `world_fall_n` | 0.035 ms/step | 0.030 ms/step | 纯球体，restitution 块跳过，噪声带内 |
+| `world_stack_10` | 0.011 ms/step | 0.008 ms/step | 噪声带内 |
+| `broadphase_grid` | 0.020 ms/iter | 0.027 ms/iter | 未触及路径，单次采集噪声较大（§12.3 已注明） |
+| `narrowphase_box_pairs` | 0.001 ms/iter | 0.003 ms/iter | §22 face-clip 多点流形的既有差异，与本阶段无关 |
+
+- 单次 quick 采集噪声较大，不做逐项归因；可确认的是默认路径未新增每步开销（材质查表仅在行构建每 manifold 一次，restitution 块在合成 restitution = 0 时零成本跳过）。
+
+### 23.4 偏差记录
+
+- 静摩擦：`Material.static_friction` 保留并按 MAX 合成，求解器仍用单一摩擦系数（box clamp），静/动摩擦切换未移植。
+- `APPLIED_RESTITUTION` 存于 `World::restitution_applied_bodies`（BTreeSet，逐步重建）而非 `hknpBody::m_collisionControl` 位；语义等价（逐步清除并按本步命中重置），无积分速度导出（`getExportIntegrationVelocity`）机制。
+- pair 失去接触即失去 `Property`（缓存逐步重建），SDK 的碰撞缓存可在流形短暂消失后保留属性；`prevStepIntegrationDeltaTime` 取 `World::last_delta_time`。
+- 距离判据用原始流形点距离（modifier 修改位置/穿透后的最终几何仅用于速度测量），分离距离在行构建处已丢失符号（`penetration = (−distance).max(0)`）；穿透为主、容差内分离点极少的现役流形生成器下影响可忽略。
+- 材质变更无需 `rebuildBodyCollisionCaches` 失效机制：本移植每步重生成流形，材质库替换在下一步立即生效。
+
+### 23.5 确定性门禁
+
+- `cargo test` 全绿（640 lib + 集成，含 `GOLDEN_TRACE_30`、S8/S25–S27、`glam_parity` 与新增 11 个集成测试）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --check` 无 diff（仓库既有 fmt diff 未触碰）；release build、严格 `cargo doc`、`bench --quick` 通过。
