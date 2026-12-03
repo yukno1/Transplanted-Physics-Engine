@@ -30,7 +30,7 @@
 use glam::Vec4;
 
 use crate::base_math::{Mat3Ext, Transform, Vec4Ext};
-use crate::phys_shape::{Shape, convex_radius_of, polytope_faces};
+use crate::phys_shape::{Shape, convex_radius_of, has_polytope_faces, polytope_faces};
 
 use crate::phys_collide::manifold::{ContactPoint, Manifold};
 
@@ -64,6 +64,11 @@ pub(crate) fn face_clip_manifold(
     contact_direction: Vec4,
     tolerance: f32,
 ) -> Option<Manifold> {
+    // Allocation-free decline for face-less shapes (spheres, capsules,
+    // face-less hulls) before enumerating either side.
+    if !has_polytope_faces(shape_a) || !has_polytope_faces(shape_b) {
+        return None;
+    }
     let faces_a = polytope_faces(shape_a)?;
     let faces_b = polytope_faces(shape_b)?;
     if faces_a.is_empty() || faces_b.is_empty() {

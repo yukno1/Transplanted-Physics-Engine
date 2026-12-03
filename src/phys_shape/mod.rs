@@ -134,6 +134,31 @@ pub fn polytope_faces(shape: &dyn Shape) -> Option<Vec<ShapeFace>> {
     }
 }
 
+/// Allocation-free check for whether [`polytope_faces`] would return faces.
+///
+/// Callers that only want to reject face-less shapes cheaply (e.g. the
+/// face-clip manifold generator declining sphere pairs) should use this first
+/// and enumerate the actual faces afterwards.
+pub fn has_polytope_faces(shape: &dyn Shape) -> bool {
+    match shape.shape_type() {
+        ShapeType::Box | ShapeType::Triangle => true,
+        ShapeType::Cylinder => {
+            shape
+                .as_any()
+                .downcast_ref::<CylinderShape>()
+                .is_some_and(|cylinder| {
+                    let segment = cylinder.point_b - cylinder.point_a;
+                    segment.dot3(segment) > 0.0
+                })
+        }
+        ShapeType::Convex => shape
+            .as_any()
+            .downcast_ref::<ConvexHullShape>()
+            .is_some_and(|hull| !hull.faces().is_empty()),
+        _ => false,
+    }
+}
+
 /// Convex radius of a shape (`0.0` when the shape carries none).
 pub fn convex_radius_of(shape: &dyn Shape) -> f32 {
     match shape.shape_type() {
