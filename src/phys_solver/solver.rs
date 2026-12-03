@@ -42,8 +42,8 @@
 //! The full constraint-atom system (`Solver/ConstraintAtom`, 49 files),
 //! restitution/mass modifiers, packed `hknpHalf` inertia storage,
 //! deactivation, and the SDK's determinism-check instrumentation. Material-
-//! driven friction/restitution and multi-point manifolds arrive with the
-//! material library and the extended manifold work.
+//! driven friction/restitution arrive with the material library; multi-point
+//! manifolds are already handled (each manifold point becomes its own row).
 
 use crate::base_math::{Mat3, Mat3Ext, Vec4, Vec4Ext};
 use crate::phys_body::inverse_inertia_is_diagonal;

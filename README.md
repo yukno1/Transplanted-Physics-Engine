@@ -795,6 +795,23 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 - 世界 trigger 自动检测仍是 AABB 粗筛，叶 key 改由共享 `leaf_key_at_local_point` 解析（含 mesh/height-field/compound；非凸形状用对端中心投影回退）；角色 query tracker 是独立流，两者 Updated 语义互斥不双发。`record_trigger_transition_with_keys` 允许调用方显式注入叶级事件。
 - 验证：monitor 阶段顺序/默认 no-op、solver-data 改摩擦与 1/4 线程逐位一致、hull 面法线与 key、叶级 trigger 显式转换与 canonical 化；`fmt` / `clippy -D warnings` / `test` / 严格 `doc` / release build / `bench --quick` 全绿。
 
+### 后续子集：多点接触流形（✅ 已完成，2026-12-03）
+
+交付（`phys-shape` 6 个、`phys-collide` 13 个新单元测试，门面集成测试新增 S11/S12）：
+
+| 模块 | 内容 |
+|---|---|
+| `phys-shape` | `ShapeFace` + `polytope_faces`：Box 固定轴序 6 面、Cylinder 2 端盖 + 环序侧四边形、Triangle 单面、带面 ConvexHull；`has_polytope_faces` 零分配预检 |
+| `phys-collide/face_clip.rs` | face-clip 流形生成：参考面/入射面对齐阈值（0.995 / 0.98，edge-edge 回落单点）、Sutherland-Hodgman 侧平面裁剪、凸半径圆角修正（`distance -= rA + rB`）、确定性 ≤4 点缩减（最深点 + 切向极值） |
+| `phys-collide/narrowphase.rs` | 分派对齐 SDK 生成器表：sphere-sphere 解析不变；capsule-capsule 直译 `hkLineSegmentUtil::capsuleCapsuleManifold`（≤3 点，含平行分支标志位流动与 `calculatePerpendicularVector`）；其余凸-凸 face-clip + GJK/EPA 单点回退 |
+
+决策与偏差：
+
+- SDK 默认生成器 `hknpFaceClipConvexConvexManifoldGenerator` 的实现 cpp **不在源码分发中**（仅 capsule 特化可直译），face-clip 为 Rust 侧实现、对齐 SDK 可观测语义（`hknpManifold` ≤4 点槽、tolerance 过滤、B→A 法线、位置在 B）。
+- 凸半径圆角沿流形法线应用（非各形状自身入射面法线）；>4 点缩减用"最深点 + 两切向极值"确定性策略（SDK 四点缩减内部不可比对）；GSK 特征缓存跨步复用不做（沿用每步重生成 + warm-start 匹配）。
+- 数值基线故意变更：面接触每流形 1 → 最多 4 行；既有确定性测试（run-vs-run 逐位）不受影响，`GOLDEN_TRACE_30` 场景 30 步内未接触、轨迹逐位不变。下游建行/缓存/事件/modifier/hook 逐点路径零改动复用。
+- 验证：盒-面 4 点、倾斜盒多点、圆角修正、退化回退、sphere 不变、cylinder 侧面多点、capsule 平行/交叉/容差场景、S11 平面盒-地多点稳定、S12 双盒堆叠稳定；性能对比与逐位说明见 `docs/performance-baseline.md` §22；`fmt` / `clippy -D warnings` / `test`（838 通过 / 1 忽略）/ 严格 `doc` / release build 全绿。
+
 ---
 
 ## 5. 关键技术难点与对策
@@ -943,13 +960,14 @@ CI：当前**未配置**（仓库内无 `.github/`），上述检查需在本地
 - [x] 宽相 AABB 裕度包络阶段（2026-12-02）：`BroadPhaseConfig::with_envelope_margin_cells` opt-in 包络候选缓存，包络命中时用当前 AABB 重过滤并推进精确快照；启用时关闭 partial 以避免输入快照与网格布局错配，`World` 默认 8 cell 裕度；`world_fall_n` 全量路径 60/60 → 1/60，full 0.092 / 0.093 → 0.076–0.086 ms/step；新增 3 个逐位一致与回落测试，详见 `docs/performance-baseline.md` §20
 - [x] 宽相包络滑动阶段（2026-12-02）：`envelope_coverage` 三态探测 + `slide_envelopes` 增量滑动——body 冲出包络时把包络重新外扩到当前 AABB，新增 cell 的 entries 与候选对按"跳重复线性归并"只加不减地并入缓存（陈旧项无害，输出仍为全候选重过滤）；无槽数量阈值（均匀漂移全体同时冲出也走滑动），仅 large 类别互转/结构变化回落全量；escape 场景基准 0.505 → 0.208 ms/iter、全量重建 4 → 1 次，`world_fall_n` 不受影响；新增/更新 4 个测试，详见 `docs/performance-baseline.md` §21
 - [x] world 模块拆分收敛（2026-12-02）：`src/phys_world/world.rs`（5222 行）拆为 `src/phys_world/world/{mod,body,constraints,contacts,events,mass,step,tests}.rs`，公共 API、字段与方法集合无变化（跨模块共享方法改为 `pub(super)`）；整理拆分遗留的 3 处文档注释归属与 2 处跨模块文档链接。`cargo test` 817 通过 / 1 忽略（含 `GOLDEN_TRACE_30`、S8/S25–S27、`glam_parity`）、`cargo clippy --all-targets -- -D warnings` 零警告、release build、严格 `cargo doc`、`bench --quick` 全绿；触及文件 `rustfmt --check` 无 diff，仓库既有未触及文件的 fmt diff 未改动，详见 `docs/performance-baseline.md` §20.6
+- [x] 多点接触流形（2026-12-03）：凸体名义面枚举（`ShapeFace`/`polytope_faces`/`has_polytope_faces`）、face-clip 生成器（参考面/入射面裁剪 + 圆角修正 + 确定性 ≤4 点缩减）与 capsule-capsule 3 点特化（`hkLineSegmentUtil::capsuleCapsuleManifold` 直译）；无面/edge-edge/裁剪退化回落 GJK/EPA 单点，下游逐点路径零改动复用；`cargo test` 838 通过 / 1 忽略，详见 §4「多点接触流形」与 `docs/performance-baseline.md` §22
 - [ ] 后续：packfile 正文仍需外部 `hkCompatFormats.dll` 或等效转换器（源码分发内无解析器），真实 `.hkx` 资产与 DLL 转换结果等价性未验证；真实 VDB 流/可视化、`hknpSolverData` block-stream 内存级直写、`RayCasting` 独立刚体路线（SDK 无此类）仍未移植；形状质量属性附加信号与完整 `hknpMassDistribution` 仍缺真实资产 golden 校验；SDK 二进制 `hknpShapeKey` 位布局、GSK 内部实现与 `hkgpConvexHull` 随机简化/布尔运算未移植；C++ 黄金轨迹仍未验证，本子集不宣称与 C++ 或真实资产逐位等价。SIMD 路线：已评估不采用自研 SIMD 后端，数学层依赖 glam（x86_64 上内部 SSE2），仅个别 Ext 辅助被基准证明为热点且过 `glam_parity` 位级门后再局部优化（见 `docs/performance-baseline.md` §11）
 
 仓库现状（2026-11-25）：
 
 - 工具链：`rustc 1.102.0-nightly`（性能基线采集版本；README 快速开始仍以 MSRV 1.85 为准）；manifest `rust-version = "1.85"`、`edition = "2024"`
 - 命名迁移（2026-11-16 完成）：门面 crate 位于根并改名 `proton-engine`（lib 名 `proton`）；14 个模块目录与代码引用由 `hk-*` / `hknp-*` 改为 `base-*` / `phys-*`（2026-11-24 起不再有子 crate manifest）（`hk_types → base_types` 等），C++ 符号名（`hknpWorld`、`hkVector4f`、`HK_ASSERT` 等）保持不变；clippy 与全量测试通过
-- git：Phase 12/13/14/15 均已提交（`faf2ce5 CharacterControl`）；Phase 16 为 `37497d6`（hkx 对象加载子集）、Phase 17 为 `a8873e2`（generic Value 树桥接物理对象）、compendium 为 `f2ce9d8`、2014 legacy tagfile 为 `504dfff`、Ragdoll 调度层为 `728e672`、Ragdoll 状态机为 `f24ab05`、penetration utility 为 `d70f86d`、约束松弛/at-rest 为 `31eed77`、hkx 嗅探/patching 为 `1357eab`、Climbing/trigger 为 `381d0c2`、CharacterControl listener/phantom 为 `0cc9743`、Ragdoll 扩展余项为 `4914e50`；hkx packfile 适配 + 函数/type-change patching 为 `5478d25`、Ragdoll 细节补齐为 `74b7217`、Ragdoll 深度补齐为 `93fde26`、质量属性后续边界为 `742210e`、CharacterControl 剩余项为 `d114a1a`；CharacterControl 补齐与余项已提交（`ec8d120`、`c501758`）；base-geometry 补齐已提交（`ae4a916`）；查询精度补齐已提交（`0e54310`）；大世界与位级对齐已提交（`84421d0`）；性能与 SIMD 阶段已提交（`eaf28f1`），单 crate 化已提交（`80b874b`）；多线程仿真调度阶段已提交（`f3f823e`）；调度器深化阶段已提交（`0a75687`）；阶段级并行扩展已提交（`b26d45a`）；宽相数据布局/radix sort/增量宽相四步/路径统计见 `docs/performance-baseline.md` §13–§20；world 模块拆分为 `133c9c3`
+- git：Phase 12/13/14/15 均已提交（`faf2ce5 CharacterControl`）；Phase 16 为 `37497d6`（hkx 对象加载子集）、Phase 17 为 `a8873e2`（generic Value 树桥接物理对象）、compendium 为 `f2ce9d8`、2014 legacy tagfile 为 `504dfff`、Ragdoll 调度层为 `728e672`、Ragdoll 状态机为 `f24ab05`、penetration utility 为 `d70f86d`、约束松弛/at-rest 为 `31eed77`、hkx 嗅探/patching 为 `1357eab`、Climbing/trigger 为 `381d0c2`、CharacterControl listener/phantom 为 `0cc9743`、Ragdoll 扩展余项为 `4914e50`；hkx packfile 适配 + 函数/type-change patching 为 `5478d25`、Ragdoll 细节补齐为 `74b7217`、Ragdoll 深度补齐为 `93fde26`、质量属性后续边界为 `742210e`、CharacterControl 剩余项为 `d114a1a`；CharacterControl 补齐与余项已提交（`ec8d120`、`c501758`）；base-geometry 补齐已提交（`ae4a916`）；查询精度补齐已提交（`0e54310`）；大世界与位级对齐已提交（`84421d0`）；性能与 SIMD 阶段已提交（`eaf28f1`），单 crate 化已提交（`80b874b`）；多线程仿真调度阶段已提交（`f3f823e`）；调度器深化阶段已提交（`0a75687`）；阶段级并行扩展已提交（`b26d45a`）；宽相数据布局/radix sort/增量宽相四步/路径统计见 `docs/performance-baseline.md` §13–§20；world 模块拆分为 `133c9c3`；多点接触流形为 `5fa76ca`/`8dc9426`/`1a1d785`
 - 外部依赖：0
 
 ## 9. 文档

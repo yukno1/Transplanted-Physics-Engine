@@ -808,3 +808,33 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 已知代价：`envelope_entries` 与候选列表只加不减，随漂移累积陈旧项（上限为曾共享 cell 的不同 id 对数），全量重建（结构变化、large 类别互转）时重置；本步用 `slide_runs` / 重过滤耗时观测，暂不做启发式压缩。
 - 未做：命中路径的主动 recenter（包络在未冲出时提前跟随 body，可进一步减少 escape 频率，但增加常步成本）；真实 `.hkx` 资产上的裕度标定仍受外部阻塞。
 - 确定性门禁：`cargo test` 全绿（含 `GOLDEN_TRACE_30`、S8 宽相确定性、S25–S27、`glam_parity`）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 fmt 无 diff（仓库既有 fmt diff 未触碰）；release build、严格 `cargo doc`、`bench --quick` 通过。
+
+## 22. 多点接触流形：face-clip 生成器与 capsule-capsule 特化（2026-12-03）
+
+### 22.1 落地范围
+
+- `phys_shape` 新增凸体名义面枚举：`ShapeFace`（单位外法线 + 逆时针顶点环）与 `polytope_faces`（Box 6 面 / Cylinder 2 端盖 + 16 侧四边形 / Triangle 单面 / 带面 ConvexHull），`has_polytope_faces` 提供零分配预检。
+- `phys_collide/face_clip.rs`（新增）：参考面/入射面选取（对齐阈值 0.995 / 0.98，edge-edge 类接触回落单点）、Sutherland-Hodgman 侧平面裁剪、凸半径沿流形法线的圆角修正（`distance -= rA + rB`、`position += normal·rB`）、确定性 ≤4 点缩减（最深点 + 两切向极值，低索引 tie-break）。
+- `narrowphase.rs` 分派对齐 SDK 生成器表：sphere-sphere 解析不变；capsule-capsule 走 `hkLineSegmentUtil::capsuleCapsuleManifold` 逐式直译（最多 3 点，含 `closestLineSegLineSeg` 内核、平行分支与端点投影循环、`calculatePerpendicularVector` 移植）；其余凸-凸走 face-clip，无面/裁剪退化/edge-edge 回落既有 GJK/EPA 单点。
+- 下游（建行/缓存/事件/modifier/hook）本就逐点迭代，零改动复用；warm-start 按 `(body pair, B 局部点, 法线)` 逐点匹配保持确定性。
+
+### 22.2 逐位一致性说明
+
+- 多点流形改变全部面接触场景的数值结果（每流形 1 → 最多 4 行），这是本阶段的**故意变更**：既有确定性测试绝大多数为 run-vs-run 逐位比较，不受影响；`GOLDEN_TRACE_30` 场景 30 步内物体尚在自由落体（未接触），黄金轨迹逐位不变、无需重录。世界层 `hvk-trace v1` 约定不变。
+- capsule-capsule 严格照抄 C++ 运算顺序（含 exactly-parallel 时 `denom=0` 的标志位流动：端点投影被掩码跳过，等长并排对产出 2 个端点接触——忠实于 C++ 行为，见 narrowphase 单元测试）。
+
+### 22.3 基线对比（同机同日 full 模式，改动前 = `050b518`，两次采集）
+
+| 基准 | 改动前 | 改动后 | 说明 |
+|---|---|---|---|
+| `narrowphase_box_pairs`（2 对重叠盒） | 0.001 ms/iter | 0.002 ms/iter | 单点 GJK/EPA → face-clip 多点（约 2×，微基准） |
+| `world_stack_10` | 0.008 / 0.010 ms/step，contacts=8 | 0.017 ms/step，contacts=32 | 接触行 8 → 32（4×），step 成本约 1.9×，换堆叠稳定性（新集成测试锁定） |
+| `world_fall_n`（纯球体） | 0.044 / 0.050 ms/step，contacts=24 | 0.048 / 0.050 ms/step，contacts=24 | 球体路径不变；首测 0.050→0.048 后加 `has_polytope_faces` 预检消除球-地(box)对的盒面枚举分配，两次采集差异在噪声带内，无可分辨回归 |
+| `broadphase_grid` | 0.264 ms/iter | 0.256 ms/iter | 未触及路径，噪声带内 |
+
+### 22.4 结论与后续
+
+- **保留**：面接触的多点流形显著提升堆叠/支撑质量（单点流形下堆叠盒靠摩擦偶然稳定，多点流形由集成测试 S11/S12 锁定位置与速度收敛）；窄相微基准成本约 2× 但世界级基准显示接触行数增长才是主要成本来源，与接触数成正比。
+- 已知代价：面枚举每查询即时分配（box 6 面 24 顶点）；如后续 profile 显示热点，可引入 scratch 复用或面缓存，验收以逐位输出不变为准。
+- 未做：GSK 特征缓存跨步复用（SDK 用碰撞缓存存 GSK 特征并随新变换重算接触，本移植沿用"每步重生成 + warm-start 匹配"的既有简化）；welding modifier 与材质库（restitution/摩擦系数）仍为独立后续项。
+- 确定性门禁：`cargo test` 33 个二进制 838 通过 / 1 忽略 / 0 失败（含 `GOLDEN_TRACE_30`、S8/S25–S27、`glam_parity` 与新增 face-clip/capsule/面枚举/S11–S12 测试）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --check` 无 diff（仓库既有 fmt diff 未触碰）；release build、严格 `cargo doc` 通过。
