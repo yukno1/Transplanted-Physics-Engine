@@ -297,9 +297,9 @@ fn s11_flat_box_ground_contact_is_multi_point() {
         "flat box-on-ground contact must produce 3-4 points, got {}",
         manifold.num_points()
     );
-    // All points share the manifold normal (B → A, pointing up) and sit on the
-    // box bottom face.
-    assert!((manifold.normal.y - 1.0).abs() < 1e-4);
+    // All points share the manifold normal (B → A; A is the ground, so the
+    // normal points down) and sit on the box bottom face.
+    assert!((manifold.normal.y + 1.0).abs() < 1e-4);
     for point in &manifold.points {
         assert!((point.position.y - (-0.1)).abs() < 1e-4);
         assert!(point.distance < 0.0);
