@@ -829,7 +829,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 | 任务图确定性 | 单线程按 priority→id 调度；并行按拓扑层 barrier，层内任务必须彼此独立；环在执行前检出 |
 | 形状 support/AABB | 凸体 support 与 AABB 按 SDK 语义包含 convex radius；体积按名义实体（不含圆角）；Cylinder 用精确有限圆柱范围公式 |
 | Body/Motion 生命周期 | `BodyId` 携带 8 位 serial，槽复用后旧 ID 失效；`MotionId` 无 serial（与 SDK 一致），需先用 body 校验；静态 motion 固定 slot 0 |
-| 碰撞流形 | 法线 B→A、接触位置在 B、负距离=穿透；凸-凸单点；宽相网格对 `(a,b)` 规范化并排序去重 |
+| 碰撞流形 | 法线 B→A、接触位置在 B、负距离=穿透；凸-凸最多 4 点 face-clip（无面/edge-edge 回落单点），中间面/裁剪缓冲按线程 scratch 复用；宽相网格对 `(a,b)` 规范化并排序去重 |
 | 求解器/步进 | 顺序脉冲：法向累积 clamp≥0、Baumgarte 穿透恢复、双切向盒式摩擦 clamp；step 单线程按 body 槽位/宽相顺序/约束插入顺序确定性执行；材质未接入时摩擦 0.5、restitution 0 |
 | 约束岛 + warm starting | union-find 按接触/关节连通动态体（静态体不合并岛）；逐岛 solve(contacts→joints)，因岛间无共享动态体而与全局顺序等价；接触冲量按 body 对 + B 局部点匹配后跨步复用，切向基仅由法线决定以保证可复用 |
 | 岛级休眠 + 并行求解 | 休眠判定用速度阈值 + 低能量计时（`enable_sleeping` 默认关，不破坏既有确定性基线）；整岛同时入睡/唤醒（keyframed 成员或醒着的动态体阻止入睡），`wake_body` 沿关节图 BFS；休眠体跳过窄相/重力/积分，位姿冻结；并行求解按岛分块（worker 克隆缓冲后按岛回并），岛在动态体上不相交故与串行逐位一致 |
@@ -963,6 +963,7 @@ CI：当前**未配置**（仓库内无 `.github/`），上述检查需在本地
 - [x] world 模块拆分收敛（2026-12-02）：`src/phys_world/world.rs`（5222 行）拆为 `src/phys_world/world/{mod,body,constraints,contacts,events,mass,step,tests}.rs`，公共 API、字段与方法集合无变化（跨模块共享方法改为 `pub(super)`）；整理拆分遗留的 3 处文档注释归属与 2 处跨模块文档链接。`cargo test` 817 通过 / 1 忽略（含 `GOLDEN_TRACE_30`、S8/S25–S27、`glam_parity`）、`cargo clippy --all-targets -- -D warnings` 零警告、release build、严格 `cargo doc`、`bench --quick` 全绿；触及文件 `rustfmt --check` 无 diff，仓库既有未触及文件的 fmt diff 未改动，详见 `docs/performance-baseline.md` §20.6
 - [x] 多点接触流形（2026-12-03）：凸体名义面枚举（`ShapeFace`/`polytope_faces`/`has_polytope_faces`）、face-clip 生成器（参考面/入射面裁剪 + 圆角修正 + 确定性 ≤4 点缩减）与 capsule-capsule 3 点特化（`hkLineSegmentUtil::capsuleCapsuleManifold` 直译）；无面/edge-edge/裁剪退化回落 GJK/EPA 单点，下游逐点路径零改动复用；`cargo test` 838 通过 / 1 忽略，详见 §4「多点接触流形」与 `docs/performance-baseline.md` §22
 - [x] 材质库 + restitution（2026-12-03）：`phys_body/material.rs` 新增 `CombinePolicy`/`Material`/`MaterialLibrary`（`hknpMaterial.inl` 组合函数直译 + 4 个 PRESET 预置 + INVALID 回退）与 `World::set_material_library`，行构建按 body pair 材质合成摩擦；restitution 按 `hknpRestitutionModifier` 逐式子集（`Motion` 上一步速度、pair 级 `RestitutionCache`、`World::restitution_applied_bodies`、`ContactConstraint::restitution_velocity`/`friction_scale` 与求解器偏置 + rhs 补偿 + 摩擦缩放）；新增集成测试 `material_library.rs` 6 个、`restitution.rs` 5 个；`fmt`/`clippy -D warnings`/`test`（640 lib + 集成，含 `GOLDEN_TRACE_30`/`glam_parity`）/release build/严格 doc/`bench --quick` 全绿，详见 `docs/performance-baseline.md` §23
+- [x] 后续子集（face-clip 中间缓冲 scratch 化，2026-12-03）：`polytope_faces_into` + 各形状 `write_*_faces_into` 复用面槽；`FaceClipScratch` 按线程复用世界面、裁剪 ping-pong/dedup、点列表与缩减索引，公开 API 与数值顺序不变；新增 cylinder-box 隔离基准与新旧路径逐位等价测试，详见 `docs/performance-baseline.md` §24
 - [ ] 后续：packfile 正文仍需外部 `hkCompatFormats.dll` 或等效转换器（源码分发内无解析器），真实 `.hkx` 资产与 DLL 转换结果等价性未验证；真实 VDB 流/可视化、`hknpSolverData` block-stream 内存级直写、`RayCasting` 独立刚体路线（SDK 无此类）仍未移植；形状质量属性附加信号与完整 `hknpMassDistribution` 仍缺真实资产 golden 校验；SDK 二进制 `hknpShapeKey` 位布局、GSK 内部实现与 `hkgpConvexHull` 随机简化/布尔运算未移植；C++ 黄金轨迹仍未验证，本子集不宣称与 C++ 或真实资产逐位等价。SIMD 路线：已评估不采用自研 SIMD 后端，数学层依赖 glam（x86_64 上内部 SSE2），仅个别 Ext 辅助被基准证明为热点且过 `glam_parity` 位级门后再局部优化（见 `docs/performance-baseline.md` §11）
 
 仓库现状（2026-11-25）：

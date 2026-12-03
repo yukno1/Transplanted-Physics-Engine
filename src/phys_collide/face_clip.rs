@@ -27,10 +27,14 @@
 //!   contacts) fall back to the single-point GJK/EPA path in
 //!   [`crate::phys_collide::narrowphase`].
 
+use std::cell::RefCell;
+
 use glam::Vec4;
 
 use crate::base_math::{Mat3Ext, Transform, Vec4Ext};
-use crate::phys_shape::{Shape, convex_radius_of, has_polytope_faces, polytope_faces};
+use crate::phys_shape::{
+    Shape, ShapeFace, convex_radius_of, has_polytope_faces, polytope_faces_into,
+};
 
 use crate::phys_collide::manifold::{ContactPoint, Manifold};
 
@@ -48,6 +52,41 @@ const DEDUP_EPSILON_SQ: f32 = 1e-18;
 /// Denominator below which a clipping-plane intersection is skipped.
 const CLIP_DENOM_EPSILON: f32 = 1e-12;
 
+/// World-space face kept in a scratch slot (`normal`, plane offset, vertices).
+#[derive(Default)]
+struct WorldFace {
+    normal: Vec4,
+    offset: f32,
+    vertices: Vec<Vec4>,
+}
+
+/// Ping-pong buffers for Sutherland-Hodgman clipping plus the dedup output.
+#[derive(Default)]
+struct ClipBuffers {
+    current: Vec<Vec4>,
+    next: Vec<Vec4>,
+    dedup: Vec<Vec4>,
+}
+
+/// Reusable buffers for one face-clip query. Every vector keeps its capacity
+/// across calls; only the final `Manifold.points` Vec is owned by the result.
+#[derive(Default)]
+struct FaceClipScratch {
+    faces_a: Vec<ShapeFace>,
+    faces_b: Vec<ShapeFace>,
+    world_a: Vec<WorldFace>,
+    world_b: Vec<WorldFace>,
+    clip: ClipBuffers,
+    points: Vec<ContactPoint>,
+    keep: Vec<usize>,
+}
+
+// One scratch per thread: parallel narrow phase workers never share buffers,
+// and the public narrow-phase API keeps its existing `&self` signatures.
+thread_local! {
+    static FACE_CLIP_SCRATCH: RefCell<FaceClipScratch> = RefCell::new(FaceClipScratch::default());
+}
+
 /// Generate a multi-point contact manifold by clipping the incident face of
 /// one shape against the reference face of the other.
 ///
@@ -64,13 +103,69 @@ pub(crate) fn face_clip_manifold(
     contact_direction: Vec4,
     tolerance: f32,
 ) -> Option<Manifold> {
+    FACE_CLIP_SCRATCH.with(|cell| {
+        face_clip_manifold_with(
+            &mut cell.borrow_mut(),
+            shape_a,
+            transform_a,
+            shape_b,
+            transform_b,
+            contact_direction,
+            tolerance,
+        )
+    })
+}
+
+/// Reference path for tests: a fresh scratch exercises the allocating
+/// branches so they can be compared bit-for-bit with the thread-local path.
+#[cfg(test)]
+fn face_clip_manifold_fresh(
+    shape_a: &dyn Shape,
+    transform_a: &Transform,
+    shape_b: &dyn Shape,
+    transform_b: &Transform,
+    contact_direction: Vec4,
+    tolerance: f32,
+) -> Option<Manifold> {
+    let mut scratch = FaceClipScratch::default();
+    face_clip_manifold_with(
+        &mut scratch,
+        shape_a,
+        transform_a,
+        shape_b,
+        transform_b,
+        contact_direction,
+        tolerance,
+    )
+}
+
+fn face_clip_manifold_with(
+    scratch: &mut FaceClipScratch,
+    shape_a: &dyn Shape,
+    transform_a: &Transform,
+    shape_b: &dyn Shape,
+    transform_b: &Transform,
+    contact_direction: Vec4,
+    tolerance: f32,
+) -> Option<Manifold> {
+    let FaceClipScratch {
+        faces_a,
+        faces_b,
+        world_a,
+        world_b,
+        clip,
+        points,
+        keep,
+    } = scratch;
+
     // Allocation-free decline for face-less shapes (spheres, capsules,
     // face-less hulls) before enumerating either side.
     if !has_polytope_faces(shape_a) || !has_polytope_faces(shape_b) {
         return None;
     }
-    let faces_a = polytope_faces(shape_a)?;
-    let faces_b = polytope_faces(shape_b)?;
+    if !polytope_faces_into(shape_a, faces_a) || !polytope_faces_into(shape_b, faces_b) {
+        return None;
+    }
     if faces_a.is_empty() || faces_b.is_empty() {
         return None;
     }
@@ -80,14 +175,13 @@ pub(crate) fn face_clip_manifold(
     let direction = contact_direction.normalize_or_zero3();
     let toward_b = -direction;
 
-    // World-space faces: (unit outward normal, plane offset, vertices).
-    let world_a = world_faces(&faces_a, transform_a);
-    let world_b = world_faces(&faces_b, transform_b);
+    fill_world_faces(faces_a, transform_a, world_a);
+    fill_world_faces(faces_b, transform_b, world_b);
 
     // Reference candidates: on A the contact face points toward B
     // (`toward_b`), on B it points toward A (`direction`).
-    let best_a = best_aligned_face(&world_a, toward_b);
-    let best_b = best_aligned_face(&world_b, direction);
+    let best_a = best_aligned_face(world_a, toward_b);
+    let best_b = best_aligned_face(world_b, direction);
     if best_a.is_none_or(|(_, dot)| dot < REFERENCE_DOT_MIN)
         && best_b.is_none_or(|(_, dot)| dot < REFERENCE_DOT_MIN)
     {
@@ -104,57 +198,64 @@ pub(crate) fn face_clip_manifold(
 
     let radius_a = convex_radius_of(shape_a);
     let radius_b = convex_radius_of(shape_b);
+    points.clear();
 
     if reference_is_a {
-        let (ref_normal, ref_offset, ref_vertices) = &world_a[best_a?.0];
+        let WorldFace {
+            normal: ref_normal,
+            offset: ref_offset,
+            vertices: ref_vertices,
+        } = &world_a[best_a?.0];
         // Manifold normal points from B to A: opposite of A's outward normal.
         let normal = -*ref_normal;
-        let incident = best_aligned_face(&world_b, normal)?;
+        let incident = best_aligned_face(world_b, normal)?;
         if incident.1 < INCIDENT_DOT_MIN {
             return None;
         }
-        let incident_vertices = &world_b[incident.0].2;
-        let clipped = clip_against_reference(ref_vertices, *ref_normal, incident_vertices)?;
-        let mut points = Vec::with_capacity(clipped.len());
-        for vertex in &clipped {
+        let incident_vertices = &world_b[incident.0].vertices;
+        let clipped = clip_against_reference(ref_vertices, *ref_normal, incident_vertices, clip)?;
+        for &vertex in clipped {
             // Signed separation along the normal between B's incident point
             // and A's reference plane (negative = penetrating).
-            let nominal = ref_normal.dot3(*vertex) - *ref_offset;
+            let nominal = ref_normal.dot3(vertex) - *ref_offset;
             let distance = nominal - radius_a - radius_b;
             if distance <= tolerance {
                 // Position on B's rounded surface: offset along the manifold
                 // normal by B's convex radius.
                 points.push(ContactPoint {
-                    position: *vertex + normal * radius_b,
+                    position: vertex + normal * radius_b,
                     distance,
                 });
             }
         }
-        Some(Manifold::new(normal, reduce_points(points, normal)))
+        Some(Manifold::new(normal, reduce_points(points, normal, keep)))
     } else {
-        let (ref_normal, ref_offset, ref_vertices) = &world_b[best_b?.0];
+        let WorldFace {
+            normal: ref_normal,
+            offset: ref_offset,
+            vertices: ref_vertices,
+        } = &world_b[best_b?.0];
         // B's outward contact face normal already points from B to A.
         let normal = *ref_normal;
-        let incident = best_aligned_face(&world_a, -normal)?;
+        let incident = best_aligned_face(world_a, -normal)?;
         if incident.1 < INCIDENT_DOT_MIN {
             return None;
         }
-        let incident_vertices = &world_a[incident.0].2;
-        let clipped = clip_against_reference(ref_vertices, *ref_normal, incident_vertices)?;
-        let mut points = Vec::with_capacity(clipped.len());
-        for vertex in &clipped {
-            let nominal = ref_normal.dot3(*vertex) - *ref_offset;
+        let incident_vertices = &world_a[incident.0].vertices;
+        let clipped = clip_against_reference(ref_vertices, *ref_normal, incident_vertices, clip)?;
+        for &vertex in clipped {
+            let nominal = ref_normal.dot3(vertex) - *ref_offset;
             let distance = nominal - radius_a - radius_b;
             if distance <= tolerance {
                 // Project the incident point on A onto B's reference plane and
                 // offset by B's convex radius.
                 points.push(ContactPoint {
-                    position: *vertex - normal * (nominal - radius_b),
+                    position: vertex - normal * (nominal - radius_b),
                     distance,
                 });
             }
         }
-        Some(Manifold::new(normal, reduce_points(points, normal)))
+        Some(Manifold::new(normal, reduce_points(points, normal, keep)))
     }
 }
 
@@ -167,39 +268,33 @@ fn rotate_direction(transform: &Transform, direction: Vec4) -> Vec4 {
     Vec4::new(rotated.x, rotated.y, rotated.z, 0.0)
 }
 
-/// Transform local faces into world space:
-/// `(unit normal, plane offset = normal·v0, world vertices)`.
-fn world_faces(
-    faces: &[crate::phys_shape::ShapeFace],
-    transform: &Transform,
-) -> Vec<(Vec4, f32, Vec<Vec4>)> {
-    faces
-        .iter()
-        .map(|face| {
-            let normal = rotate_direction(transform, face.normal);
-            let vertices: Vec<Vec4> = face
-                .vertices
-                .iter()
-                .map(|vertex| {
-                    crate::phys_collide::support::transform_point(
-                        transform,
-                        transform.rotation,
-                        *vertex,
-                    )
-                })
-                .collect();
-            let offset = normal.dot3(vertices[0]);
-            (normal, offset, vertices)
-        })
-        .collect()
+/// Fill reusable world-face slots: unit normal, plane offset
+/// (`normal·v0`) and transformed vertices, in the same order as the local
+/// face list.
+fn fill_world_faces(faces: &[ShapeFace], transform: &Transform, out: &mut Vec<WorldFace>) {
+    out.resize_with(faces.len(), WorldFace::default);
+    for (slot, face) in out.iter_mut().zip(faces) {
+        let normal = rotate_direction(transform, face.normal);
+        slot.normal = normal;
+        slot.vertices.clear();
+        for vertex in &face.vertices {
+            slot.vertices
+                .push(crate::phys_collide::support::transform_point(
+                    transform,
+                    transform.rotation,
+                    *vertex,
+                ));
+        }
+        slot.offset = normal.dot3(slot.vertices[0]);
+    }
 }
 
 /// Face whose world normal best matches `direction` (strictly greater wins,
 /// so the first face of a tie is kept — deterministic).
-fn best_aligned_face(world: &[(Vec4, f32, Vec<Vec4>)], direction: Vec4) -> Option<(usize, f32)> {
+fn best_aligned_face(world: &[WorldFace], direction: Vec4) -> Option<(usize, f32)> {
     let mut best: Option<(usize, f32)> = None;
-    for (index, (normal, _, _)) in world.iter().enumerate() {
-        let dot = normal.dot3(direction);
+    for (index, face) in world.iter().enumerate() {
+        let dot = face.normal.dot3(direction);
         match best {
             Some((_, best_dot)) if dot <= best_dot => {}
             _ => best = Some((index, dot)),
@@ -209,16 +304,19 @@ fn best_aligned_face(world: &[(Vec4, f32, Vec<Vec4>)], direction: Vec4) -> Optio
 }
 
 /// Clip `polygon` against the side planes of the reference face and drop
-/// duplicate vertices. Returns `None` when the clip empties the polygon.
-fn clip_against_reference(
+/// duplicate vertices. Returns `None` when the clip empties the polygon; the
+/// returned slice lives in `buffers.dedup` until the next call.
+fn clip_against_reference<'s>(
     ref_vertices: &[Vec4],
     ref_normal: Vec4,
     polygon: &[Vec4],
-) -> Option<Vec<Vec4>> {
-    let mut clipped = polygon.to_vec();
+    buffers: &'s mut ClipBuffers,
+) -> Option<&'s [Vec4]> {
+    buffers.current.clear();
+    buffers.current.extend_from_slice(polygon);
     let count = ref_vertices.len();
     for i in 0..count {
-        if clipped.is_empty() {
+        if buffers.current.is_empty() {
             return None;
         }
         let edge = ref_vertices[(i + 1) % count] - ref_vertices[i];
@@ -228,21 +326,29 @@ fn clip_against_reference(
             continue;
         }
         let side_normal = side_normal.normalize_or_zero3();
-        clipped = clip_polygon(&clipped, side_normal, ref_vertices[i]);
+        clip_polygon(
+            &buffers.current,
+            side_normal,
+            ref_vertices[i],
+            &mut buffers.next,
+        );
+        std::mem::swap(&mut buffers.current, &mut buffers.next);
     }
-    if clipped.is_empty() {
+    if buffers.current.is_empty() {
         return None;
     }
-    Some(dedup_ring(clipped))
+    dedup_ring(&buffers.current, &mut buffers.dedup);
+    Some(&buffers.dedup)
 }
 
 /// Sutherland-Hodgman polygon clip against one half plane
-/// (`plane_normal·(p - plane_point) <= 0` is inside).
-fn clip_polygon(polygon: &[Vec4], plane_normal: Vec4, plane_point: Vec4) -> Vec<Vec4> {
-    let mut output = Vec::with_capacity(polygon.len() + 1);
+/// (`plane_normal·(p - plane_point) <= 0` is inside). Writes into reusable
+/// `output` without changing the push order of the allocating path.
+fn clip_polygon(polygon: &[Vec4], plane_normal: Vec4, plane_point: Vec4, output: &mut Vec<Vec4>) {
+    output.clear();
     let count = polygon.len();
     if count == 0 {
-        return output;
+        return;
     }
     for i in 0..count {
         let current = polygon[i];
@@ -261,13 +367,13 @@ fn clip_polygon(polygon: &[Vec4], plane_normal: Vec4, plane_point: Vec4) -> Vec<
             }
         }
     }
-    output
 }
 
-/// Merge consecutive duplicate vertices (and a duplicated closing vertex).
-fn dedup_ring(vertices: Vec<Vec4>) -> Vec<Vec4> {
-    let mut output: Vec<Vec4> = Vec::with_capacity(vertices.len());
-    for vertex in vertices {
+/// Merge consecutive duplicate vertices (and a duplicated closing vertex)
+/// into reusable `output`.
+fn dedup_ring(vertices: &[Vec4], output: &mut Vec<Vec4>) {
+    output.clear();
+    for &vertex in vertices {
         if let Some(last) = output.last() {
             let delta = *last - vertex;
             if delta.dot3(delta) < DEDUP_EPSILON_SQ {
@@ -284,16 +390,20 @@ fn dedup_ring(vertices: Vec<Vec4>) -> Vec<Vec4> {
             output.pop();
         }
     }
-    output
 }
 
 /// Deterministic reduction to at most [`MAX_MANIFOLD_POINTS`]: the deepest
 /// point plus the extreme points along the manifold tangents
 /// ([`tangent_1`, `tangent_2`, `-tangent_1`, `-tangent_2`] preference order,
-/// lowest index wins ties).
-fn reduce_points(points: Vec<ContactPoint>, normal: Vec4) -> Vec<ContactPoint> {
+/// lowest index wins ties). `keep` is a reusable index buffer; the returned
+/// point Vec is owned by the resulting manifold as before.
+fn reduce_points(
+    points: &[ContactPoint],
+    normal: Vec4,
+    keep: &mut Vec<usize>,
+) -> Vec<ContactPoint> {
     if points.len() <= MAX_MANIFOLD_POINTS {
-        return points;
+        return points.to_vec();
     }
     let (tangent_1, tangent_2) = contact_tangents(normal);
     let mut deepest = 0;
@@ -303,7 +413,8 @@ fn reduce_points(points: Vec<ContactPoint>, normal: Vec4) -> Vec<ContactPoint> {
         }
     }
     let reference = points[deepest].position;
-    let mut keep: Vec<usize> = vec![deepest];
+    keep.clear();
+    keep.push(deepest);
     for axis in [tangent_1, tangent_2, -tangent_1, -tangent_2] {
         let mut best: Option<(usize, f32)> = None;
         for (index, point) in points.iter().enumerate() {
@@ -322,9 +433,7 @@ fn reduce_points(points: Vec<ContactPoint>, normal: Vec4) -> Vec<ContactPoint> {
             break;
         }
     }
-    keep.into_iter()
-        .map(|index| points[index])
-        .collect::<Vec<_>>()
+    keep.iter().map(|&index| points[index]).collect::<Vec<_>>()
 }
 
 /// Orthonormal tangent basis of `normal` (same fixed construction as
@@ -528,12 +637,157 @@ mod tests {
                 distance: -(i as f32),
             })
             .collect();
-        let reduced = reduce_points(points.clone(), normal);
+        let mut keep = Vec::new();
+        let reduced = reduce_points(&points, normal, &mut keep);
         assert!(reduced.len() <= MAX_MANIFOLD_POINTS);
         assert!(!reduced.is_empty());
-        let reduced_again = reduce_points(points, normal);
+        let reduced_again = reduce_points(&points, normal, &mut keep);
         assert_eq!(reduced, reduced_again);
         // Deepest point (distance -7) is kept.
         assert!(reduced.iter().any(|point| point.distance == -7.0));
+    }
+
+    type ClipCase<'a> = (
+        &'a dyn Shape,
+        Transform,
+        &'a dyn Shape,
+        Transform,
+        Vec4,
+        f32,
+    );
+
+    fn bits(vector: Vec4) -> [u32; 4] {
+        [
+            vector.x.to_bits(),
+            vector.y.to_bits(),
+            vector.z.to_bits(),
+            vector.w.to_bits(),
+        ]
+    }
+
+    fn assert_bitwise_equal(expected: Option<&Manifold>, actual: Option<&Manifold>) {
+        assert_eq!(expected.is_some(), actual.is_some());
+        let (Some(expected), Some(actual)) = (expected, actual) else {
+            return;
+        };
+        assert_eq!(bits(expected.normal), bits(actual.normal));
+        assert_eq!(expected.num_points(), actual.num_points());
+        for (left, right) in expected.points.iter().zip(&actual.points) {
+            assert_eq!(bits(left.position), bits(right.position));
+            assert_eq!(left.distance.to_bits(), right.distance.to_bits());
+        }
+    }
+
+    #[test]
+    fn scratch_path_matches_fresh_path_bitwise() {
+        let box_ = box_shape(1.0);
+        let tilted = Transform::from_quat(
+            Quat::from_axis_angle_sdk(Vec4::Z, 0.05),
+            Vec4::from_xyz(1.5, 0.3, 0.0),
+        );
+        let rounded_a = BoxShape::with_convex_radius(Vec4::splat(1.0), 0.1);
+        let rounded_b = BoxShape::with_convex_radius(Vec4::splat(1.0), 0.2);
+        let ground = BoxShape::with_convex_radius(Vec4::from_xyz(10.0, 0.5, 10.0), 0.0);
+        let cylinder = CylinderShape::with_params(
+            Vec4::from_xyz(0.0, 0.45, -0.5),
+            Vec4::from_xyz(0.0, 0.45, 0.5),
+            0.5,
+            16,
+            0.0,
+        );
+        let sphere = SphereShape::new(Vec4::ZERO, 1.0);
+        let edge = Transform::from_quat(
+            Quat::from_axis_angle_sdk(Vec4::Z, core::f32::consts::FRAC_PI_4),
+            Vec4::from_xyz(2.0, 0.0, 0.0),
+        );
+
+        let cases: Vec<ClipCase<'_>> = vec![
+            (
+                &box_,
+                Transform::IDENTITY,
+                &box_,
+                translation(1.5, 0.0, 0.0),
+                Vec4::from_xyz(-1.0, 0.0, 0.0),
+                0.0,
+            ),
+            (
+                &box_,
+                Transform::IDENTITY,
+                &box_,
+                tilted,
+                Vec4::from_xyz(-1.0, 0.0, 0.0),
+                0.0,
+            ),
+            (
+                &rounded_a,
+                Transform::IDENTITY,
+                &rounded_b,
+                translation(1.5, 0.0, 0.0),
+                Vec4::from_xyz(-1.0, 0.0, 0.0),
+                0.0,
+            ),
+            (
+                &ground,
+                translation(0.0, -0.5, 0.0),
+                &cylinder,
+                Transform::IDENTITY,
+                Vec4::from_xyz(0.0, -1.0, 0.0),
+                0.0,
+            ),
+            (
+                &box_,
+                Transform::IDENTITY,
+                &box_,
+                translation(2.05, 0.0, 0.0),
+                Vec4::from_xyz(-1.0, 0.0, 0.0),
+                0.1,
+            ),
+            (
+                &box_,
+                Transform::IDENTITY,
+                &box_,
+                edge,
+                Vec4::from_xyz(-1.0, 0.0, 0.0),
+                0.0,
+            ),
+            (
+                &box_,
+                Transform::IDENTITY,
+                &sphere,
+                translation(1.5, 0.0, 0.0),
+                Vec4::from_xyz(-1.0, 0.0, 0.0),
+                0.0,
+            ),
+            (
+                &box_,
+                Transform::IDENTITY,
+                &box_,
+                translation(1.5, 0.0, 0.0),
+                Vec4::ZERO,
+                0.0,
+            ),
+        ];
+
+        for (shape_a, transform_a, shape_b, transform_b, direction, tolerance) in cases {
+            for _ in 0..2 {
+                let warm = face_clip_manifold(
+                    shape_a,
+                    &transform_a,
+                    shape_b,
+                    &transform_b,
+                    direction,
+                    tolerance,
+                );
+                let fresh = face_clip_manifold_fresh(
+                    shape_a,
+                    &transform_a,
+                    shape_b,
+                    &transform_b,
+                    direction,
+                    tolerance,
+                );
+                assert_bitwise_equal(fresh.as_ref(), warm.as_ref());
+            }
+        }
     }
 }

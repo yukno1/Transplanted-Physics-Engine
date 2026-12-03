@@ -879,3 +879,34 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 ### 23.5 确定性门禁
 
 - `cargo test` 全绿（640 lib + 集成，含 `GOLDEN_TRACE_30`、S8/S25–S27、`glam_parity` 与新增 11 个集成测试）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --check` 无 diff（仓库既有 fmt diff 未触碰）；release build、严格 `cargo doc`、`bench --quick` 通过。
+
+## 24. face-clip 中间缓冲 scratch 化（2026-12-03）
+
+### 24.1 落地范围
+
+- `src/phys_shape/mod.rs` 新增 `polytope_faces_into(shape, &mut Vec<ShapeFace>)`；`polytope_faces` 改为“新建 Vec + into”的薄包装。Box/Cylinder/Triangle/ConvexHull 各新增 `write_*_faces_into`，复用外层面槽与每个面的 `vertices` 容量；Cylinder 在写入时按需计算 ring 点，不构造临时 ring Vec。面序、法线、顶点值与改动前逐式一致。
+- `src/phys_collide/face_clip.rs` 新增 `FaceClipScratch`（两侧局部面、两侧世界面、裁剪 ping-pong + dedup、点列表与缩减索引）并用 `thread_local!` 持有；`face_clip_manifold` 签名不变，内部委托带 scratch 的实现。世界面变换、Sutherland-Hodgman 裁剪、环形去重与 ≤4 点缩减均改为 `clear + extend` 复用缓冲；早退条件、阈值、push 顺序与 tie-break 未改。并行窄相每个 worker 使用独立 scratch，`World` 与窄相公共 API 零改动。
+- `benches/simulation.rs` 新增 `narrowphase_face_clip_scratch`（16 边柱体压盒地面，面数远多于 box-box），迭代数与 `narrowphase_box_pairs` 一致。
+- 边界：热路径预热后**中间**缓冲不再分配；`Manifold.points` 仍按现有 API owning 一次分配，本节不宣称整个窄相零分配。
+
+### 24.2 基线对比（同机同日，quick/full 各两次采样）
+
+| 基准 | 改动前 quick | 改动后 quick | 改动前 full | 改动后 full |
+|---|---:|---:|---:|---:|
+| `narrowphase_box_pairs` (ms/iter) | 0.003 / 0.003 | 0.001 / 0.002 | 0.003 / 0.002 | 0.002 / 0.002 |
+| `narrowphase_face_clip_scratch` (ms/iter) | 0.011 / 0.009 | 0.005 / 0.006 | 0.007 / 0.006 | 0.006 / 0.006 |
+| `world_fall_n` (ms/step) | 0.046 / 0.022 | 0.019 / 0.020 | 0.064 / 0.061 | 0.058 / 0.056 |
+| `world_stack_10` (ms/step) | 0.007 / 0.007 | 0.005 / 0.006 | 0.021 / 0.019 | 0.014 / 0.015 |
+
+接触数不变（`world_fall_n` quick 15 / full 24；`world_stack_10` quick 12 / full 32），宽相路径计数保持 `full=1, envelope=59/9`。隔离场景 quick 从 0.011/0.009 降到 0.005/0.006、full 两次均为 0.006，方向与"每查询不再枚举/分配面与裁剪缓冲"一致；`world_stack_10` full 从 0.021/0.019 降到 0.014/0.015。`world_fall_n` quick 基线含 0.046 离群值，整场景指标按 §5 约定不作固定百分比承诺。
+
+### 24.3 逐位一致性与门禁
+
+- `phys_shape` 新增 `polytope_faces_into_matches_allocating_path_and_reuses_slots`：Box/Cylinder（含退化）/Triangle（含退化）/Hull（含无面）/Sphere 的 into 路径与预填充缓冲二次复用均与 facade 完全相同。
+- `face_clip` 新增 `scratch_path_matches_fresh_path_bitwise`：box-box、倾斜盒、圆角盒、cylinder-box、容差分离、edge-edge 回落、sphere 回落、零方向共 8 类场景，连续两轮比较法线、点数和每点 position/distance 的 `to_bits()`；`reduce_points` 的 >4 点缩减单独断言复用索引缓冲前后一致。
+- `cargo test` 全绿（含 `GOLDEN_TRACE_30`、S1–S27、`glam_parity`）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --edition 2024 --check` 无 diff（仓库既有未触及文件 fmt diff 未改动）；release build 与严格 `cargo doc` 通过。
+
+### 24.4 结论与后续
+
+- **保留**：结构性收益明确（中间分配稳态归零 + 面较多场景的基准同向改善），数值输出由逐位门禁锁定。仍只宣称"与 Rust 旧实现逐位一致"，不宣称与 C++ 或真实资产逐位等价。
+- 未做：GSK 特征缓存跨步复用、形状级面缓存（§22.4）、输出 `Manifold.points` 的 inline 存储（会改变公共数据结构，需单独评估）。真实 `.hkx` 资产上的标定仍受外部转换器阻塞。

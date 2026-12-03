@@ -95,7 +95,7 @@ pub const DEFAULT_CONVEX_RADIUS: f32 = 0.015;
 /// unit outward normal and `vertices` wind counter-clockwise around it
 /// (right-hand rule), which is what the face-clip manifold generator
 /// (`phys_collide::face_clip`) relies on.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShapeFace {
     /// Unit outward face normal.
     pub normal: Vec4,
@@ -111,26 +111,51 @@ pub struct ShapeFace {
 /// order, cylinders their caps plus tessellated side quads in ring order and
 /// convex hulls their stored triangle faces.
 pub fn polytope_faces(shape: &dyn Shape) -> Option<Vec<ShapeFace>> {
+    let mut faces = Vec::new();
+    polytope_faces_into(shape, &mut faces).then_some(faces)
+}
+
+/// Fill `out` with the nominal faces of `shape`, reusing every slot already
+/// present in the buffer. Returns `false` when the shape has no usable faces;
+/// `out` is cleared first in every case.
+///
+/// This is the allocation-reuse counterpart of [`polytope_faces`] used by the
+/// face-clip manifold generator. Face order and per-vertex values are exactly
+/// the same as the allocating path.
+pub fn polytope_faces_into(shape: &dyn Shape, out: &mut Vec<ShapeFace>) -> bool {
+    out.clear();
     match shape.shape_type() {
         ShapeType::Box => shape
             .as_any()
             .downcast_ref::<BoxShape>()
-            .map(BoxShape::faces),
+            .is_some_and(|box_| {
+                box_.write_faces_into(out);
+                !out.is_empty()
+            }),
         ShapeType::Cylinder => shape
             .as_any()
             .downcast_ref::<CylinderShape>()
-            .and_then(CylinderShape::faces),
-        ShapeType::Triangle => shape
-            .as_any()
-            .downcast_ref::<TriangleShape>()
-            .and_then(TriangleShape::face)
-            .map(|face| vec![face]),
+            .is_some_and(|cylinder| cylinder.write_faces_into(out)),
+        ShapeType::Triangle => {
+            let Some(triangle) = shape.as_any().downcast_ref::<TriangleShape>() else {
+                return false;
+            };
+            out.resize_with(1, ShapeFace::default);
+            if triangle.write_face_into(&mut out[0]) {
+                true
+            } else {
+                out.clear();
+                false
+            }
+        }
         ShapeType::Convex => shape
             .as_any()
             .downcast_ref::<ConvexHullShape>()
-            .map(ConvexHullShape::polytope_faces)
-            .filter(|faces| !faces.is_empty()),
-        _ => None,
+            .is_some_and(|hull| {
+                hull.write_polytope_faces_into(out);
+                !out.is_empty()
+            }),
+        _ => false,
     }
 }
 
@@ -423,6 +448,53 @@ mod tests {
         // Face-less hull declines.
         let hull = ConvexHullShape::from_vertices(vec![Vec4::ZERO, Vec4::X, Vec4::Y, Vec4::ONE]);
         assert!(polytope_faces(&hull).is_none());
+    }
+
+    #[test]
+    fn polytope_faces_into_matches_allocating_path_and_reuses_slots() {
+        let box_ = BoxShape::with_convex_radius(Vec4::splat(1.0), 0.0);
+        let cylinder = CylinderShape::with_params(
+            Vec4::from_xyz(0.0, -0.5, 0.0),
+            Vec4::from_xyz(0.0, 0.5, 0.0),
+            0.5,
+            8,
+            0.0,
+        );
+        let degenerate_cylinder = CylinderShape::with_params(Vec4::ZERO, Vec4::ZERO, 0.5, 8, 0.0);
+        let triangle = TriangleShape::new(Vec4::ZERO, Vec4::X, Vec4::Z);
+        let degenerate_triangle = TriangleShape::new(Vec4::ZERO, Vec4::X, Vec4::X * 2.0);
+        let hull = ConvexHullShape::new(
+            vec![Vec4::ZERO, Vec4::X, Vec4::Y, Vec4::Z],
+            vec![[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]],
+            0.0,
+        );
+        let face_less_hull =
+            ConvexHullShape::from_vertices(vec![Vec4::ZERO, Vec4::X, Vec4::Y, Vec4::ONE]);
+        let sphere = SphereShape::new(Vec4::ZERO, 1.0);
+
+        let shapes: Vec<&dyn Shape> = vec![
+            &box_,
+            &cylinder,
+            &degenerate_cylinder,
+            &triangle,
+            &degenerate_triangle,
+            &hull,
+            &face_less_hull,
+            &sphere,
+        ];
+        for shape in shapes {
+            let expected = polytope_faces(shape);
+            // Pre-filled buffer exercises slot clearing/truncation as well as
+            // the first allocation-free reuse on the second call.
+            let mut reused = vec![ShapeFace::default(); 24];
+            for _ in 0..2 {
+                assert_eq!(polytope_faces_into(shape, &mut reused), expected.is_some());
+                match &expected {
+                    Some(faces) => assert_eq!(&reused, faces),
+                    None => assert!(reused.is_empty()),
+                }
+            }
+        }
     }
 
     #[test]

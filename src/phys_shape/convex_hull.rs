@@ -74,19 +74,33 @@ impl ConvexHullShape {
     /// triangle normal is degenerate are skipped; the order follows the stored
     /// face list.
     pub fn polytope_faces(&self) -> Vec<crate::phys_shape::ShapeFace> {
-        self.faces
-            .iter()
-            .filter_map(|face| {
-                let a = self.vertices[face[0] as usize];
-                let b = self.vertices[face[1] as usize];
-                let c = self.vertices[face[2] as usize];
-                let normal = unit_direction((b - a).cross3(c - a))?;
-                Some(crate::phys_shape::ShapeFace {
-                    normal,
-                    vertices: vec![a, b, c],
-                })
-            })
-            .collect()
+        let mut faces = Vec::new();
+        self.write_polytope_faces_into(&mut faces);
+        faces
+    }
+
+    /// Write non-degenerate triangle faces into reusable slots, preserving the
+    /// stored face order and skipping triangles without a usable normal.
+    pub(crate) fn write_polytope_faces_into(&self, out: &mut Vec<crate::phys_shape::ShapeFace>) {
+        out.clear();
+        let mut written = 0;
+        for indices in &self.faces {
+            let a = self.vertices[indices[0] as usize];
+            let b = self.vertices[indices[1] as usize];
+            let c = self.vertices[indices[2] as usize];
+            let Some(normal) = unit_direction((b - a).cross3(c - a)) else {
+                continue;
+            };
+            if written == out.len() {
+                out.push(crate::phys_shape::ShapeFace::default());
+            }
+            let slot = &mut out[written];
+            slot.normal = normal;
+            slot.vertices.clear();
+            slot.vertices.extend([a, b, c]);
+            written += 1;
+        }
+        out.truncate(written);
     }
 
     /// Convex radius.

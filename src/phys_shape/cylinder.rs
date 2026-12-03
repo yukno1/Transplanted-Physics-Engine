@@ -87,10 +87,18 @@ impl CylinderShape {
     /// plus one quad per tessellated side, in ring order. Returns `None` for a
     /// degenerate (zero-length) cylinder.
     pub fn faces(&self) -> Option<Vec<crate::phys_shape::ShapeFace>> {
+        let mut faces = Vec::new();
+        self.write_faces_into(&mut faces).then_some(faces)
+    }
+
+    /// Write the caps plus tessellated side quads into reusable slots. Ring
+    /// points are evaluated on demand so the hot path needs no temporary Vec.
+    /// Returns `false` for a degenerate (zero-length) cylinder.
+    pub(crate) fn write_faces_into(&self, out: &mut Vec<crate::phys_shape::ShapeFace>) -> bool {
         let segment = self.point_b - self.point_a;
         let length = segment.dot3(segment).sqrt();
         if length == 0.0 {
-            return None;
+            return false;
         }
         let axis = segment / length;
         let reference = if axis.x.abs() < 0.9 {
@@ -103,45 +111,43 @@ impl CylinderShape {
 
         let sides = self.num_sides;
         let angle_step = 2.0 * core::f32::consts::PI / sides as f32;
-        let ring = |center: Vec4| -> Vec<Vec4> {
-            (0..sides)
-                .map(|i| {
-                    let theta = i as f32 * angle_step;
-                    center
-                        + perpendicular_a * (theta.cos() * self.radius)
-                        + perpendicular_b * (theta.sin() * self.radius)
-                })
-                .collect()
+        let ring_point = |center: Vec4, i: u32| {
+            let theta = i as f32 * angle_step;
+            center
+                + perpendicular_a * (theta.cos() * self.radius)
+                + perpendicular_b * (theta.sin() * self.radius)
         };
-        let ring_a = ring(self.point_a);
-        let ring_b = ring(self.point_b);
 
-        let mut faces = Vec::with_capacity(sides as usize + 2);
+        out.resize_with(sides as usize + 2, crate::phys_shape::ShapeFace::default);
         // Top cap at `point_b` (outward normal +axis): increasing-angle ring is
         // counter-clockwise around +axis.
-        faces.push(crate::phys_shape::ShapeFace {
-            normal: axis,
-            vertices: ring_b.clone(),
-        });
+        let top = &mut out[0];
+        top.normal = axis;
+        top.vertices.clear();
+        for i in 0..sides {
+            top.vertices.push(ring_point(self.point_b, i));
+        }
         // Bottom cap at `point_a` (outward normal -axis): reversed ring.
-        let mut bottom = ring_a.clone();
-        bottom.reverse();
-        faces.push(crate::phys_shape::ShapeFace {
-            normal: -axis,
-            vertices: bottom,
-        });
+        let bottom = &mut out[1];
+        bottom.normal = -axis;
+        bottom.vertices.clear();
+        for i in (0..sides).rev() {
+            bottom.vertices.push(ring_point(self.point_a, i));
+        }
         // Side quads, outward normal at the mid-angle of each side.
         for i in 0..sides {
-            let j = ((i + 1) % sides) as usize;
-            let i = i as usize;
+            let j = (i + 1) % sides;
             let theta_mid = (i as f32 + 0.5) * angle_step;
             let normal = perpendicular_a * theta_mid.cos() + perpendicular_b * theta_mid.sin();
-            faces.push(crate::phys_shape::ShapeFace {
-                normal,
-                vertices: vec![ring_a[i], ring_a[j], ring_b[j], ring_b[i]],
-            });
+            let face = &mut out[2 + i as usize];
+            face.normal = normal;
+            face.vertices.clear();
+            face.vertices.push(ring_point(self.point_a, i));
+            face.vertices.push(ring_point(self.point_a, j));
+            face.vertices.push(ring_point(self.point_b, j));
+            face.vertices.push(ring_point(self.point_b, i));
         }
-        Some(faces)
+        true
     }
 }
 

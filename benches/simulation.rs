@@ -18,7 +18,7 @@ use proton::collide::{
 use proton::math::Vec4Ext;
 use proton::math::{Aabb, Mat3, Quat, Transform, Vec4};
 use proton::np_types::{BodyId, MotionType};
-use proton::shape::{BoxShape, Shape, SphereShape};
+use proton::shape::{BoxShape, CylinderShape, Shape, SphereShape};
 use proton::solver::{ContactConstraint, Solver, SolverBody};
 use proton::thread::ThreadPool;
 use proton::world::{ExecutorKind, SchedulerConfig, World, WorldCinfo};
@@ -51,6 +51,7 @@ fn main() {
     benchmark_broadphase_envelope_slide(broadphase_count, slide_iterations);
     benchmark_gjk(gjk_iterations);
     benchmark_narrowphase(narrowphase_iterations);
+    benchmark_face_clip_scratch(narrowphase_iterations);
     benchmark_solver(solver_iterations);
     benchmark_world_fall(fall_bodies, fall_steps, 1, "world_fall_n");
     benchmark_world_fall(fall_bodies, fall_steps, 4, "world_fall_n_parallel");
@@ -442,6 +443,42 @@ fn benchmark_narrowphase(iterations: u32) {
         iterations,
         "ms/iter",
         String::from("overlapping"),
+    );
+}
+
+fn benchmark_face_clip_scratch(iterations: u32) {
+    // Face-heavy variant of `narrowphase_box_pairs`: a tessellated cylinder
+    // resting on a box ground exercises 18 nominal faces per query instead of
+    // the box pair's six.
+    let ground = Arc::new(BoxShape::with_convex_radius(
+        Vec4::from_xyz(10.0, 0.5, 10.0),
+        0.0,
+    )) as Arc<dyn Shape>;
+    let cylinder = Arc::new(CylinderShape::with_params(
+        Vec4::from_xyz(0.0, 0.45, -0.5),
+        Vec4::from_xyz(0.0, 0.45, 0.5),
+        0.5,
+        16,
+        0.0,
+    )) as Arc<dyn Shape>;
+    let ground_transform = Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(0.0, -0.5, 0.0));
+    let elapsed = measure(iterations, || {
+        let manifold = collide(
+            ground.as_ref(),
+            &ground_transform,
+            cylinder.as_ref(),
+            &Transform::IDENTITY,
+        )
+        .unwrap();
+        black_box(manifold.points[0].distance);
+        manifold.num_points()
+    });
+    report(
+        "narrowphase_face_clip_scratch",
+        elapsed,
+        iterations,
+        "ms/iter",
+        String::from("cylinder-box"),
     );
 }
 

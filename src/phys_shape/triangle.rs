@@ -61,11 +61,20 @@ impl TriangleShape {
     /// The nominal triangle face (convex radius excluded), or `None` when the
     /// triangle is degenerate. Vertices keep the stored winding.
     pub fn face(&self) -> Option<crate::phys_shape::ShapeFace> {
-        let normal = unit_direction(self.normal())?;
-        Some(crate::phys_shape::ShapeFace {
-            normal,
-            vertices: self.points.to_vec(),
-        })
+        let mut face = crate::phys_shape::ShapeFace::default();
+        self.write_face_into(&mut face).then_some(face)
+    }
+
+    /// Write the nominal triangle face into a reusable slot. Returns `false`
+    /// for a degenerate triangle.
+    pub(crate) fn write_face_into(&self, face: &mut crate::phys_shape::ShapeFace) -> bool {
+        let Some(normal) = unit_direction(self.normal()) else {
+            return false;
+        };
+        face.normal = normal;
+        face.vertices.clear();
+        face.vertices.extend(self.points);
+        true
     }
 }
 

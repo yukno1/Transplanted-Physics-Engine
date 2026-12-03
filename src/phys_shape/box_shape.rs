@@ -71,6 +71,14 @@ impl BoxShape {
     /// (+x, -x, +y, -y, +z, -z) order. Vertices wind counter-clockwise around
     /// the outward normal.
     pub fn faces(&self) -> Vec<crate::phys_shape::ShapeFace> {
+        let mut faces = Vec::with_capacity(6);
+        self.write_faces_into(&mut faces);
+        faces
+    }
+
+    /// Write the six nominal faces into reusable slots, preserving the
+    /// (+x, -x, +y, -y, +z, -z) order and winding of [`BoxShape::faces`].
+    pub(crate) fn write_faces_into(&self, out: &mut Vec<crate::phys_shape::ShapeFace>) {
         let hx = self.half_extents.x;
         let hy = self.half_extents.y;
         let hz = self.half_extents.z;
@@ -131,13 +139,12 @@ impl BoxShape {
                 ],
             ),
         ];
-        faces
-            .into_iter()
-            .map(|(normal, vertices)| crate::phys_shape::ShapeFace {
-                normal,
-                vertices: vertices.to_vec(),
-            })
-            .collect()
+        out.resize_with(faces.len(), crate::phys_shape::ShapeFace::default);
+        for (slot, (normal, vertices)) in out.iter_mut().zip(faces) {
+            slot.normal = normal;
+            slot.vertices.clear();
+            slot.vertices.extend(vertices);
+        }
     }
 }
 
