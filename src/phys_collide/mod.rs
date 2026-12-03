@@ -9,7 +9,7 @@
 //! | [`gjk`] | `hkcdGsk::getClosestPoint` (GJK) | world-space closest points/intersection for convex shapes |
 //! | `epa` | `hkcdGsk` penetration branch | penetration depth/normal from the GJK tetrahedron |
 //! | [`Manifold`] / [`ContactPoint`] | `hknpManifold` / `hkcdManifold4` | normal B → A, positions on B, negative distance = penetration |
-//! | [`collide`] / [`collide_with_tolerance`] | `hknpConvexConvexCollisionDetector` | analytic sphere-sphere + GJK/EPA for general convex pairs |
+//! | [`collide`] / [`collide_with_tolerance`] | `hknpConvexConvexCollisionDetector` | analytic sphere-sphere, `hkLineSegmentUtil::capsuleCapsuleManifold` port for capsule-capsule (≤ 3 points) and the face-clip generator (`face_clip` module) with a GJK/EPA single-point fallback for general convex pairs |
 //! | [`raycast`] / [`ray_aabb`] / [`point_distance`] | `hknpCollisionQuery` (ray/point subset) | conservative-advancement ray cast, AABB slab test and GJK point distance |
 //! | [`shape_cast()`] | `hknpShapeCastFuncs` / `hknpFullCast` | conservative-advancement shape cast with composite leaf traversal |
 //! | [`CollisionFilter`] / [`GroupCollisionFilter`] / [`PairCollisionFilter`] | `Collide/Filter` subset | info/body-pair/query collision decisions |
@@ -17,11 +17,13 @@
 //! # Supported pairs
 //!
 //! Convex-convex only: sphere, box, capsule, cylinder, triangle and convex hull.
-//! Sphere-sphere uses an analytic contact; every other convex pair goes through
-//! GJK and, when intersecting, EPA. Composite shapes (mesh/height field/
-//! compound) have no support function, so [`collide`] returns `None` for them;
-//! their leaf traversal is Phase 8+ work together with the world collision
-//! pipeline.
+//! Sphere-sphere uses an analytic contact, capsule-capsule a direct port of
+//! `hkLineSegmentUtil::capsuleCapsuleManifold` and every other convex pair the
+//! face-clip manifold generator (up to four points) with GJK/EPA single-point
+//! fallback for edge/vertex contacts and face-less shapes. Composite shapes
+//! (mesh/height field/compound) have no support function, so [`collide`]
+//! returns `None` for them; their leaf traversal is Phase 8+ work together
+//! with the world collision pipeline.
 //!
 //! # Conventions
 //!
@@ -32,12 +34,13 @@
 //! # Not ported in this phase
 //!
 //! SIMD-tree/CsGrid broad-phase layers and `hknpBroadPhaseConfig` layer
-//! semantics, collision caches/welding, contact manifold
-//! clipping (up to 4 points), composite/height-field/mesh narrow phase (only
-//! their queries are traversed), SDF and particle collision paths, rotating
-//! shape casts and continuous collision detection.
+//! semantics, collision caches/welding, composite/height-field/mesh narrow
+//! phase (only their queries are traversed), SDF and particle collision paths,
+//! rotating shape casts and continuous collision detection.
 
 pub mod broadphase;
+pub(crate) mod epa;
+pub(crate) mod face_clip;
 pub mod filter;
 pub mod gjk;
 pub mod manifold;
@@ -45,7 +48,6 @@ pub mod narrowphase;
 pub mod query;
 pub mod shape_cast;
 
-pub(crate) mod epa;
 pub(crate) mod support;
 
 pub use broadphase::{

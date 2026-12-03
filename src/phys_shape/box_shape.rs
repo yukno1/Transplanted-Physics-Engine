@@ -66,6 +66,79 @@ impl BoxShape {
     pub fn outer_half_extents(&self) -> Vec4 {
         self.half_extents + Vec4::splat(self.convex_radius)
     }
+
+    /// The six nominal box faces (convex radius excluded), in the fixed
+    /// (+x, -x, +y, -y, +z, -z) order. Vertices wind counter-clockwise around
+    /// the outward normal.
+    pub fn faces(&self) -> Vec<crate::phys_shape::ShapeFace> {
+        let hx = self.half_extents.x;
+        let hy = self.half_extents.y;
+        let hz = self.half_extents.z;
+        let vertex = |x: f32, y: f32, z: f32| Vec4::from_xyz(x * hx, y * hy, z * hz);
+        let faces: [(Vec4, [Vec4; 4]); 6] = [
+            (
+                Vec4::new(1.0, 0.0, 0.0, 0.0),
+                [
+                    vertex(1.0, -1.0, -1.0),
+                    vertex(1.0, 1.0, -1.0),
+                    vertex(1.0, 1.0, 1.0),
+                    vertex(1.0, -1.0, 1.0),
+                ],
+            ),
+            (
+                Vec4::new(-1.0, 0.0, 0.0, 0.0),
+                [
+                    vertex(-1.0, -1.0, -1.0),
+                    vertex(-1.0, -1.0, 1.0),
+                    vertex(-1.0, 1.0, 1.0),
+                    vertex(-1.0, 1.0, -1.0),
+                ],
+            ),
+            (
+                Vec4::new(0.0, 1.0, 0.0, 0.0),
+                [
+                    vertex(-1.0, 1.0, -1.0),
+                    vertex(-1.0, 1.0, 1.0),
+                    vertex(1.0, 1.0, 1.0),
+                    vertex(1.0, 1.0, -1.0),
+                ],
+            ),
+            (
+                Vec4::new(0.0, -1.0, 0.0, 0.0),
+                [
+                    vertex(-1.0, -1.0, -1.0),
+                    vertex(1.0, -1.0, -1.0),
+                    vertex(1.0, -1.0, 1.0),
+                    vertex(-1.0, -1.0, 1.0),
+                ],
+            ),
+            (
+                Vec4::new(0.0, 0.0, 1.0, 0.0),
+                [
+                    vertex(-1.0, -1.0, 1.0),
+                    vertex(1.0, -1.0, 1.0),
+                    vertex(1.0, 1.0, 1.0),
+                    vertex(-1.0, 1.0, 1.0),
+                ],
+            ),
+            (
+                Vec4::new(0.0, 0.0, -1.0, 0.0),
+                [
+                    vertex(-1.0, -1.0, -1.0),
+                    vertex(-1.0, 1.0, -1.0),
+                    vertex(1.0, 1.0, -1.0),
+                    vertex(1.0, -1.0, -1.0),
+                ],
+            ),
+        ];
+        faces
+            .into_iter()
+            .map(|(normal, vertices)| crate::phys_shape::ShapeFace {
+                normal,
+                vertices: vertices.to_vec(),
+            })
+            .collect()
+    }
 }
 
 impl Shape for BoxShape {
@@ -174,5 +247,35 @@ mod tests {
         let box_ = BoxShape::with_convex_radius(Vec4::from_xyz(1.0, 2.0, 3.0), 0.0);
         let support = box_.support(Vec4::new(1.0, 0.0, 0.0, 0.0)).unwrap();
         assert_eq!(support, Vec4::from_xyz(1.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn faces_are_six_outward_ccw_polygons() {
+        let box_ = BoxShape::with_convex_radius(Vec4::from_xyz(1.0, 2.0, 3.0), 0.5);
+        let faces = box_.faces();
+        assert_eq!(faces.len(), 6);
+        for (index, face) in faces.iter().enumerate() {
+            // Fixed axis order: +x, -x, +y, -y, +z, -z.
+            let expected = match index {
+                0 => Vec4::new(1.0, 0.0, 0.0, 0.0),
+                1 => Vec4::new(-1.0, 0.0, 0.0, 0.0),
+                2 => Vec4::new(0.0, 1.0, 0.0, 0.0),
+                3 => Vec4::new(0.0, -1.0, 0.0, 0.0),
+                4 => Vec4::new(0.0, 0.0, 1.0, 0.0),
+                _ => Vec4::new(0.0, 0.0, -1.0, 0.0),
+            };
+            assert_eq!(face.normal, expected);
+            assert_eq!(face.vertices.len(), 4);
+            // Winding: cross of the first two edges points along the normal.
+            let edge_1 = face.vertices[1] - face.vertices[0];
+            let edge_2 = face.vertices[2] - face.vertices[1];
+            let winding = edge_1.cross3(edge_2);
+            assert!(winding.dot3(face.normal) > 0.0, "face {index}");
+            // All vertices lie on the face plane.
+            let offset = face.normal.dot3(face.vertices[0]);
+            for vertex in &face.vertices {
+                assert!((face.normal.dot3(*vertex) - offset).abs() < 1e-6);
+            }
+        }
     }
 }

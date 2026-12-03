@@ -279,3 +279,63 @@ fn s10_dont_collide_is_filtered() {
     assert_eq!(world.last_manifold_count(), 0);
     assert_ne!(a, b);
 }
+
+#[test]
+fn s11_flat_box_ground_contact_is_multi_point() {
+    let mut world = World::new(WorldCinfo::new());
+    ground(&mut world, Vec4::from_xyz(10.0, 0.5, 10.0));
+    let box_body = world.create_body(
+        &dynamic(BodyCinfo::new(box_shape(Vec4::splat(0.5))))
+            .with_position(Vec4::from_xyz(0.0, 0.4, 0.0)),
+    );
+
+    let contacts = world.collect_contacts();
+    assert_eq!(contacts.len(), 1);
+    let manifold = &contacts[0].manifold;
+    assert!(
+        (3..=4).contains(&manifold.num_points()),
+        "flat box-on-ground contact must produce 3-4 points, got {}",
+        manifold.num_points()
+    );
+    // All points share the manifold normal (B → A, pointing up) and sit on the
+    // box bottom face.
+    assert!((manifold.normal.y - 1.0).abs() < 1e-4);
+    for point in &manifold.points {
+        assert!((point.position.y - (-0.1)).abs() < 1e-4);
+        assert!(point.distance < 0.0);
+    }
+
+    // The box settles onto the ground and stays there.
+    run_steps(&mut world, 120, 1.0 / 60.0);
+    let position = world.body_position(box_body).unwrap();
+    assert!(position.y > 0.35 && position.y < 0.65, "y {position:?}");
+    let velocity = world.body_linear_velocity(box_body).unwrap();
+    assert!(velocity.length3() < 0.2, "v {velocity:?}");
+}
+
+#[test]
+fn s12_two_box_stack_stays_stable_with_multi_point_contacts() {
+    let mut world = World::new(WorldCinfo::new());
+    ground(&mut world, Vec4::from_xyz(10.0, 0.5, 10.0));
+    let lower_body = world.create_body(
+        &dynamic(BodyCinfo::new(box_shape(Vec4::splat(0.5))))
+            .with_position(Vec4::from_xyz(0.0, 0.5, 0.0)),
+    );
+    let upper_body = world.create_body(
+        &dynamic(BodyCinfo::new(box_shape(Vec4::splat(0.5))))
+            .with_position(Vec4::from_xyz(0.0, 1.5, 0.0)),
+    );
+
+    run_steps(&mut world, 240, 1.0 / 60.0);
+
+    let lower = world.body_position(lower_body).unwrap();
+    let upper = world.body_position(upper_body).unwrap();
+    // Both boxes remain stacked near their original x/z; the upper box rests
+    // on the lower one.
+    assert!(lower.x.abs() < 0.15, "lower {lower:?}");
+    assert!(lower.z.abs() < 0.15, "lower {lower:?}");
+    assert!(upper.x.abs() < 0.15, "upper {upper:?}");
+    assert!(upper.z.abs() < 0.15, "upper {upper:?}");
+    assert!(lower.y > 0.35 && lower.y < 0.65, "lower y {lower:?}");
+    assert!(upper.y > 1.35 && upper.y < 1.75, "upper y {upper:?}");
+}

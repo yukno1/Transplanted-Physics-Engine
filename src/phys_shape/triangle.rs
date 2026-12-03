@@ -57,6 +57,16 @@ impl TriangleShape {
         let normal = self.normal();
         0.5 * normal.dot3(normal).sqrt()
     }
+
+    /// The nominal triangle face (convex radius excluded), or `None` when the
+    /// triangle is degenerate. Vertices keep the stored winding.
+    pub fn face(&self) -> Option<crate::phys_shape::ShapeFace> {
+        let normal = unit_direction(self.normal())?;
+        Some(crate::phys_shape::ShapeFace {
+            normal,
+            vertices: self.points.to_vec(),
+        })
+    }
 }
 
 impl Shape for TriangleShape {
@@ -206,5 +216,29 @@ mod tests {
         );
         assert_eq!(triangle.volume().unwrap(), 0.0);
         assert_eq!(triangle.normal(), Vec4::from_xyz(0.0, -1.0, 0.0));
+    }
+
+    #[test]
+    fn face_exposes_unit_normal_and_vertices() {
+        let triangle = TriangleShape::with_convex_radius(
+            Vec4::ZERO,
+            Vec4::from_xyz(1.0, 0.0, 0.0),
+            Vec4::from_xyz(0.0, 0.0, 1.0),
+            0.1,
+        );
+        let face = triangle.face().unwrap();
+        assert!((face.normal.length3() - 1.0).abs() < 1e-6);
+        assert!(face.normal.dot3(triangle.normal()) > 0.0);
+        assert_eq!(face.vertices.len(), 3);
+        assert_eq!(face.vertices[0], Vec4::ZERO);
+
+        // Degenerate triangle: no face.
+        let degenerate = TriangleShape::with_convex_radius(
+            Vec4::ZERO,
+            Vec4::from_xyz(1.0, 0.0, 0.0),
+            Vec4::from_xyz(2.0, 0.0, 0.0),
+            0.0,
+        );
+        assert!(degenerate.face().is_none());
     }
 }

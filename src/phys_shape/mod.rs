@@ -27,6 +27,9 @@
 //! available (`None` for composites/meshes). [`Shape::mass_properties`] builds full
 //! volume/COM/inertia data from a [`MassConfig`], using analytic formulas for
 //! solid primitives and deterministic aggregation/approximation for composites.
+//! [`polytope_faces`] exposes the nominal polygon faces of convex shapes
+//! (boxes, cylinders, triangles, face-carrying hulls) for the face-clip
+//! manifold generator.
 //!
 //! The default [`Shape::dispatch_type`]/[`Shape::flags`] implementations mirror
 //! the C++ `hknpShape::getDispatchType()`/`FlagsEnum` mapping: convex shapes
@@ -45,7 +48,7 @@
 //! `hknpCompressedMeshShape`, `hknpExternMeshShape`, `hknpBreakableCompoundShape`,
 //! `hknpLodShape`, decorator/masked shapes, shape tag codecs, shape key masks/
 //! iterators, attached `hknpShapeMassProperties` and the full `hknpShapeFunctions`
-//! surface (queries/GSK/face info). Mass-property building is available through
+//! surface (queries/GSK). Mass-property building is available through
 //! [`Shape::mass_properties`], with a portable compressed representation and
 //! deterministic principal-axis solver in [`mass`]; exact SDK packed-byte
 //! compatibility and attached-property caches remain unverified.
@@ -85,6 +88,82 @@ pub use triangle::TriangleShape;
 
 /// `HKNP_SHAPE_DEFAULT_CONVEX_RADIUS` (`hknpBoxShape.h`).
 pub const DEFAULT_CONVEX_RADIUS: f32 = 0.015;
+
+/// A planar polygon face of a convex shape (`hknpConvexShape` face subset).
+///
+/// Nominal geometry: the convex radius is **not** included. `normal` is the
+/// unit outward normal and `vertices` wind counter-clockwise around it
+/// (right-hand rule), which is what the face-clip manifold generator
+/// (`phys_collide::face_clip`) relies on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapeFace {
+    /// Unit outward face normal.
+    pub normal: Vec4,
+    /// Face vertices in winding order.
+    pub vertices: Vec<Vec4>,
+}
+
+/// Enumerate the nominal polygon faces of a convex shape.
+///
+/// Returns `None` for shapes without polygon faces (spheres, capsules,
+/// face-less convex hulls). The face order is deterministic per shape type:
+/// boxes enumerate their six faces in the fixed (+x, -x, +y, -y, +z, -z)
+/// order, cylinders their caps plus tessellated side quads in ring order and
+/// convex hulls their stored triangle faces.
+pub fn polytope_faces(shape: &dyn Shape) -> Option<Vec<ShapeFace>> {
+    match shape.shape_type() {
+        ShapeType::Box => shape
+            .as_any()
+            .downcast_ref::<BoxShape>()
+            .map(BoxShape::faces),
+        ShapeType::Cylinder => shape
+            .as_any()
+            .downcast_ref::<CylinderShape>()
+            .and_then(CylinderShape::faces),
+        ShapeType::Triangle => shape
+            .as_any()
+            .downcast_ref::<TriangleShape>()
+            .and_then(TriangleShape::face)
+            .map(|face| vec![face]),
+        ShapeType::Convex => shape
+            .as_any()
+            .downcast_ref::<ConvexHullShape>()
+            .map(ConvexHullShape::polytope_faces)
+            .filter(|faces| !faces.is_empty()),
+        _ => None,
+    }
+}
+
+/// Convex radius of a shape (`0.0` when the shape carries none).
+pub fn convex_radius_of(shape: &dyn Shape) -> f32 {
+    match shape.shape_type() {
+        ShapeType::Sphere => shape
+            .as_any()
+            .downcast_ref::<SphereShape>()
+            .map_or(0.0, |sphere| sphere.radius),
+        ShapeType::Capsule => shape
+            .as_any()
+            .downcast_ref::<CapsuleShape>()
+            .map_or(0.0, |capsule| capsule.radius),
+        ShapeType::Box => shape
+            .as_any()
+            .downcast_ref::<BoxShape>()
+            .map_or(0.0, |box_| box_.convex_radius),
+        ShapeType::Cylinder => shape
+            .as_any()
+            .downcast_ref::<CylinderShape>()
+            .map_or(0.0, |cylinder| cylinder.convex_radius),
+        ShapeType::Triangle => shape
+            .as_any()
+            .downcast_ref::<TriangleShape>()
+            .map_or(0.0, |triangle| triangle.convex_radius),
+        ShapeType::Convex => shape
+            .as_any()
+            .downcast_ref::<ConvexHullShape>()
+            .map_or(0.0, ConvexHullShape::convex_radius),
+        _ => 0.0,
+    }
+}
 
 /// Common interface of all shapes (`hknpShape`).
 pub trait Shape: Send + Sync + core::fmt::Debug {
@@ -298,5 +377,39 @@ mod tests {
         );
         let radius = aabb_bounding_radius(&aabb);
         assert!((radius - (12.0f32).sqrt()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn polytope_faces_dispatches_by_shape_type() {
+        let box_ = BoxShape::with_convex_radius(Vec4::splat(1.0), 0.0);
+        let faces = polytope_faces(&box_).expect("box faces");
+        assert_eq!(faces.len(), 6);
+
+        let sphere = SphereShape::new(Vec4::ZERO, 1.0);
+        assert!(polytope_faces(&sphere).is_none());
+
+        let capsule = CapsuleShape::new(Vec4::ZERO, Vec4::from_xyz(0.0, 1.0, 0.0), 0.5);
+        assert!(polytope_faces(&capsule).is_none());
+
+        let triangle = TriangleShape::new(Vec4::ZERO, Vec4::X, Vec4::Z);
+        let faces = polytope_faces(&triangle).expect("triangle face");
+        assert_eq!(faces.len(), 1);
+
+        // Face-less hull declines.
+        let hull = ConvexHullShape::from_vertices(vec![Vec4::ZERO, Vec4::X, Vec4::Y, Vec4::ONE]);
+        assert!(polytope_faces(&hull).is_none());
+    }
+
+    #[test]
+    fn convex_radius_of_matches_shape_type() {
+        assert_eq!(
+            convex_radius_of(&BoxShape::with_convex_radius(Vec4::splat(1.0), 0.25)),
+            0.25
+        );
+        assert_eq!(convex_radius_of(&SphereShape::new(Vec4::ZERO, 2.0)), 2.0);
+        assert_eq!(
+            convex_radius_of(&CapsuleShape::new(Vec4::ZERO, Vec4::Y, 1.5)),
+            1.5
+        );
     }
 }

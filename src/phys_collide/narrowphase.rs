@@ -1,21 +1,21 @@
 //! Narrow phase: convex-convex contact generation.
 //!
 //! Port of the convex-convex path of `hknpConvexConvexCollisionDetector`
-//! (`Collide/NarrowPhase/Detector/ConvexConvex/`). The SDK generates up to four
-//! contact points via face clipping; this phase generates one point per pair:
-//! analytic sphere-sphere contacts plus GJK/EPA for the general convex case.
-//! Multi-point/clipped manifolds are deferred to the solver phase.
-//!
-//! Conventions follow [`crate::phys_collide::Manifold`]: manifold normal points from B to A,
-//! contact positions lie on B, and negative distance means penetration.
+//! (`Collide/NarrowPhase/Detector/ConvexConvex/`). Dispatch mirrors the SDK's
+//! generator table: sphere-sphere uses an analytic contact, capsule-capsule
+//! uses a straight port of `hkLineSegmentUtil::capsuleCapsuleManifold` (up to
+//! three points) and every other convex pair goes through the face-clip
+//! manifold generator (`face_clip` module) with the GJK/EPA single-point path as
+//! fallback for edge/vertex contacts and face-less shapes.
 
 use glam::Vec4;
 
 use crate::base_math::{Transform, Vec4Ext};
-use crate::phys_shape::{Shape, SphereShape};
+use crate::phys_shape::{CapsuleShape, Shape, SphereShape};
 use crate::phys_types::ShapeType;
 
 use crate::phys_collide::epa;
+use crate::phys_collide::face_clip::face_clip_manifold;
 use crate::phys_collide::gjk;
 use crate::phys_collide::manifold::{ContactPoint, Manifold};
 use crate::phys_collide::support::{transform_point, world_support};
@@ -23,8 +23,8 @@ use crate::phys_collide::support::{transform_point, world_support};
 /// Generate a contact manifold for a pair of shapes.
 ///
 /// Returns `None` when the shapes are separated by more than `tolerance`, when
-/// a shape has no convex support function (mesh/height field/compound), or when
-/// the penetration estimate fails.
+/// a shape has no convex support function (mesh/height field/compound), or
+/// when the penetration estimate fails.
 pub fn collide_with_tolerance(
     shape_a: &dyn Shape,
     transform_a: &Transform,
@@ -41,6 +41,12 @@ pub fn collide_with_tolerance(
         return sphere_sphere(sphere_a, transform_a, sphere_b, transform_b, tolerance);
     }
 
+    if let (Some(capsule_a), Some(capsule_b)) =
+        (downcast_capsule(shape_a), downcast_capsule(shape_b))
+    {
+        return capsule_capsule(capsule_a, transform_a, capsule_b, transform_b, tolerance);
+    }
+
     let result = gjk::closest_points(shape_a, transform_a, shape_b, transform_b)?;
 
     if result.intersects {
@@ -52,13 +58,21 @@ pub fn collide_with_tolerance(
                 .normal_ba
                 .dot3(penetration.point_a - penetration.point_b);
             if distance <= tolerance {
-                return Some(Manifold::new(
+                return face_clip_manifold(
+                    shape_a,
+                    transform_a,
+                    shape_b,
+                    transform_b,
                     penetration.normal_ba,
-                    vec![ContactPoint {
-                        position: penetration.point_b,
+                    tolerance,
+                )
+                .or_else(|| {
+                    Some(single_point(
+                        penetration.normal_ba,
+                        penetration.point_b,
                         distance,
-                    }],
-                ));
+                    ))
+                });
             }
             return None;
         }
@@ -66,13 +80,15 @@ pub fn collide_with_tolerance(
     }
 
     if result.distance <= tolerance {
-        return Some(Manifold::new(
+        return face_clip_manifold(
+            shape_a,
+            transform_a,
+            shape_b,
+            transform_b,
             result.normal,
-            vec![ContactPoint {
-                position: result.point_b,
-                distance: result.distance,
-            }],
-        ));
+            tolerance,
+        )
+        .or_else(|| Some(single_point(result.normal, result.point_b, result.distance)));
     }
     None
 }
@@ -87,11 +103,274 @@ pub fn collide(
     collide_with_tolerance(shape_a, transform_a, shape_b, transform_b, 0.0)
 }
 
+fn single_point(normal: Vec4, position_on_b: Vec4, distance: f32) -> Manifold {
+    Manifold::new(
+        normal,
+        vec![ContactPoint {
+            position: position_on_b,
+            distance,
+        }],
+    )
+}
+
 fn downcast_sphere(shape: &dyn Shape) -> Option<&SphereShape> {
     if shape.shape_type() == ShapeType::Sphere {
         shape.as_any().downcast_ref::<SphereShape>()
     } else {
         None
+    }
+}
+
+fn downcast_capsule(shape: &dyn Shape) -> Option<&CapsuleShape> {
+    if shape.shape_type() == ShapeType::Capsule {
+        shape.as_any().downcast_ref::<CapsuleShape>()
+    } else {
+        None
+    }
+}
+
+/// `hkLineSegmentUtil::capsuleCapsuleManifold` endpoint flags (port keeps the
+/// C++ bit values; only used internally).
+const CLSLS_POINTA_START: u32 = 1;
+const CLSLS_POINTA_END: u32 = 2;
+const CLSLS_POINTB_START: u32 = 4;
+const CLSLS_POINTB_END: u32 = 8;
+
+/// One contact of the capsule-capsule manifold before manifold assembly.
+struct CapsuleContact {
+    normal: Vec4,
+    position: Vec4,
+    distance: f32,
+}
+
+/// Port of `hkLineSegmentUtil::capsuleCapsuleManifold` (`Common/Base/Algorithm/
+/// Collide/LineSegment/hkLineSegmentUtil.cpp:122`): up to three contact points
+/// between two capsules, computed from their core segments and radii.
+///
+/// The operation order (including the `closestLineSegLineSeg` core, the
+/// parallel-case threshold `denom > D1*D2/5` and the endpoint-projection loop)
+/// follows the C++ exactly; everything runs in world space here, so no
+/// `bTa` transform is applied.
+fn capsule_capsule(
+    capsule_a: &CapsuleShape,
+    transform_a: &Transform,
+    capsule_b: &CapsuleShape,
+    transform_b: &Transform,
+    tolerance: f32,
+) -> Option<Manifold> {
+    // World-space segment endpoints.
+    let endpoint_a0 = transform_point(transform_a, transform_a.rotation, capsule_a.point_a);
+    let endpoint_a1 = transform_point(transform_a, transform_a.rotation, capsule_a.point_b);
+    let endpoint_b0 = transform_point(transform_b, transform_b.rotation, capsule_b.point_a);
+    let endpoint_b1 = transform_point(transform_b, transform_b.rotation, capsule_b.point_b);
+
+    let mut segment_a0 = endpoint_a0;
+    let mut segment_a1 = endpoint_a1;
+    let mut d_a = segment_a1 - segment_a0;
+    let d_b = endpoint_b1 - endpoint_b0;
+
+    let mut r = d_a.dot3(d_b);
+    if r < 0.0 {
+        r = -r;
+        d_a = -d_a;
+        core::mem::swap(&mut segment_a0, &mut segment_a1);
+    }
+    let big_a = segment_a0;
+    let big_b = endpoint_b0;
+    let mut d_a_current = d_a;
+    let mut d_b_current = d_b;
+
+    //
+    //  Copy of `hkLineSegmentUtil::closestLineSegLineSeg`
+    //
+    let d12 = big_b - big_a;
+    let s1 = d_a.dot3(d12);
+    let s2 = d_b.dot3(d12);
+    let d1 = d_a.dot3(d_a);
+    let d2 = d_b.dot3(d_b);
+
+    let d1d2 = d1 * d2;
+    let denom = (d1d2 - r * r).abs();
+    let eps = (d1d2.abs() + r * r) * (f32::EPSILON * 8.0);
+
+    let mut return_value: u32;
+    let mut t = s1 * d2 - s2 * r;
+
+    // Step 2
+    if t * denom >= denom * denom {
+        t = 1.0;
+        return_value = CLSLS_POINTA_START;
+    } else if t <= 0.0 {
+        t = 0.0;
+        return_value = CLSLS_POINTA_END;
+    } else if denom > eps {
+        t /= denom;
+        return_value = 0;
+    } else {
+        t = 1.0;
+        return_value = CLSLS_POINTA_START;
+    }
+
+    // Step 3
+    let mut u = t * r - s2;
+    let mut skip_step_4 = false;
+    if u >= d2 {
+        u = 1.0;
+        return_value = CLSLS_POINTB_START;
+    } else if u <= 0.0 {
+        u = 0.0;
+        return_value = CLSLS_POINTB_END;
+    } else {
+        u /= d2;
+        skip_step_4 = true;
+    }
+
+    // Step 4
+    if !skip_step_4 {
+        t = u * r + s1;
+        if t <= 0.0 {
+            t = 0.0;
+            return_value |= CLSLS_POINTA_END;
+        } else if t >= d1 {
+            t = 1.0;
+            return_value |= CLSLS_POINTA_START;
+        } else {
+            t /= d1;
+        }
+    }
+
+    //
+    //  Calculate the closest point and contact point 0
+    //
+    let closest_a = big_a + d_a * t;
+    let closest_b = big_b + d_b * u;
+    let a_minus_b = closest_a - closest_b;
+
+    let radius_sum = capsule_a.radius + capsule_b.radius;
+    let ref_dist = f32::EPSILON.max(tolerance);
+
+    let dist = a_minus_b.length3();
+    let contact_dist = dist - radius_sum;
+    if contact_dist >= ref_dist {
+        // Separated beyond the tolerance: only the separating plane exists.
+        return None;
+    }
+
+    let (dist, sep_normal) = if dist < f32::EPSILON {
+        let perpendicular = calculate_perpendicular_vector(d_a);
+        (0.0, perpendicular / perpendicular.length3())
+    } else {
+        (dist, a_minus_b / dist)
+    };
+    let position = closest_a + sep_normal * (capsule_b.radius - dist);
+    let mut contacts = vec![CapsuleContact {
+        normal: sep_normal,
+        position,
+        distance: contact_dist,
+    }];
+
+    //
+    //  Check if the two lines are parallel; only then extend with the endpoint
+    //  projection contacts (`denom / (D1*D2) < sin(angle)` means parallel)
+    //
+    if denom > 0.2 * d1 * d2 {
+        return Some(assemble_capsule_manifold(contacts));
+    }
+
+    let inv_d12 = 1.0 / (d1 * d2);
+    let inv_d1 = d2 * inv_d12;
+    let inv_d2 = d1 * inv_d12;
+
+    let mut closest_a_current = big_a;
+    let mut closest_b_current = big_b;
+    let mut p_aon_b = -s2;
+    let mut p_bon_a = s1;
+    let mut i = 0usize;
+    let mut mask = CLSLS_POINTA_END | CLSLS_POINTB_END;
+    loop {
+        if return_value & mask == 0 {
+            // Project each endpoint onto the other line.
+            let mut projected = true;
+            if p_aon_b > 0.0 {
+                if p_aon_b > d2 {
+                    projected = false;
+                } else if p_bon_a > 0.0 {
+                    if p_bon_a > d1 {
+                        projected = false;
+                    } else if p_aon_b * p_aon_b * inv_d2 > p_bon_a * p_bon_a * inv_d1 {
+                        closest_a_current += d_a_current * (p_bon_a * inv_d1);
+                    } else {
+                        closest_b_current += d_b_current * (p_aon_b * inv_d2);
+                    }
+                } else {
+                    closest_b_current += d_b_current * (p_aon_b * inv_d2);
+                }
+            } else if p_bon_a > 0.0 {
+                if p_bon_a > d1 {
+                    projected = false;
+                } else {
+                    closest_a_current += d_a_current * (p_bon_a * inv_d1);
+                }
+            }
+
+            if projected {
+                let a_minus_b = closest_a_current - closest_b_current;
+                let ref_dist = radius_sum + tolerance;
+                let dist_squared = a_minus_b.dot3(a_minus_b);
+                if dist_squared < ref_dist * ref_dist {
+                    let dist = dist_squared.sqrt();
+                    let sep_normal = if dist_squared > f32::EPSILON {
+                        a_minus_b / dist
+                    } else {
+                        contacts[0].normal
+                    };
+                    let position = closest_a_current + sep_normal * (capsule_b.radius - dist);
+                    contacts.push(CapsuleContact {
+                        normal: sep_normal,
+                        position,
+                        distance: dist - radius_sum,
+                    });
+                }
+            }
+        }
+
+        if i == 1 {
+            break;
+        }
+        closest_a_current = segment_a1;
+        closest_b_current = endpoint_b1;
+        p_aon_b = d2 - p_aon_b - r;
+        p_bon_a = d1 - p_bon_a - r;
+        d_a_current = -d_a_current;
+        d_b_current = -d_b_current;
+        i += 1;
+        mask = CLSLS_POINTA_START | CLSLS_POINTB_START;
+    }
+
+    Some(assemble_capsule_manifold(contacts))
+}
+
+fn assemble_capsule_manifold(contacts: Vec<CapsuleContact>) -> Manifold {
+    let normal = contacts[0].normal;
+    let points = contacts
+        .into_iter()
+        .map(|contact| ContactPoint {
+            position: contact.position,
+            distance: contact.distance,
+        })
+        .collect();
+    Manifold::new(normal, points)
+}
+
+/// Port of `hkVector4UtilImpl::calculatePerpendicularVector`: a vector
+/// perpendicular to `v`'s xyz, chosen by the smaller of `x²+y²` / `x²+z²`.
+fn calculate_perpendicular_vector(vector: Vec4) -> Vec4 {
+    let length_xy = vector.x * vector.x + vector.y * vector.y;
+    let length_xz = vector.x * vector.x + vector.z * vector.z;
+    if length_xy < length_xz {
+        Vec4::from_xyz(-vector.z, 0.0, vector.x)
+    } else {
+        Vec4::from_xyz(-vector.y, vector.x, 0.0)
     }
 }
 
@@ -235,7 +514,8 @@ mod tests {
             &translation(1.5, 0.0, 0.0),
         )
         .expect("box contact");
-        assert_eq!(manifold.num_points(), 1);
+        // Face-clip manifold: the full 2 x 2 overlap square.
+        assert_eq!(manifold.num_points(), 4);
         let normal = manifold.normal;
         assert!((normal.x + 1.0).abs() < 1e-2, "normal {normal:?}");
         assert!((manifold.points[0].distance + 0.5).abs() < 1e-2);
@@ -301,5 +581,100 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn parallel_touching_capsules_produce_end_contact_manifold() {
+        // Two side-by-side horizontal capsules touching radially: the
+        // exactly-parallel branch clamps to the segment ends (flags
+        // POINTA_START | POINTB_START), so the manifold holds the two end
+        // contacts; the endpoint projection at the masked end is skipped —
+        // faithful to the C++ flag flow.
+        let capsule = |x: f32| {
+            CapsuleShape::new(
+                Vec4::from_xyz(x, 0.0, -1.0),
+                Vec4::from_xyz(x, 0.0, 1.0),
+                0.5,
+            )
+        };
+        let manifold = collide(
+            &capsule(0.0),
+            &Transform::IDENTITY,
+            &capsule(0.5),
+            &Transform::IDENTITY,
+        )
+        .expect("parallel capsule contact");
+        assert_eq!(manifold.num_points(), 2);
+        // Normal B → A points from the offset capsule back toward the origin.
+        assert!((manifold.normal.x + 1.0).abs() < 1e-5);
+        // Both contacts share the penetration depth 0.5 and sit at the two
+        // segment ends.
+        for point in &manifold.points {
+            assert!((point.distance + 0.5).abs() < 1e-5);
+        }
+        assert!((manifold.points[0].position.z - 1.0).abs() < 1e-5);
+        assert!((manifold.points[1].position.z + 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn crossed_capsules_produce_single_point_manifold() {
+        // Two capsules crossing at right angles, cores separated by 0.6 along
+        // z (radii 0.5 each): the non-parallel branch emits contact 0 only.
+        let capsule_a = CapsuleShape::new(
+            Vec4::from_xyz(-1.0, 0.0, 0.0),
+            Vec4::from_xyz(1.0, 0.0, 0.0),
+            0.5,
+        );
+        let capsule_b = CapsuleShape::new(
+            Vec4::from_xyz(0.25, -1.0, 0.6),
+            Vec4::from_xyz(0.25, 1.0, 0.6),
+            0.5,
+        );
+        let manifold = collide(
+            &capsule_a,
+            &Transform::IDENTITY,
+            &capsule_b,
+            &Transform::IDENTITY,
+        )
+        .expect("crossed capsule contact");
+        assert_eq!(manifold.num_points(), 1);
+        assert!((manifold.points[0].distance + 0.4).abs() < 1e-5);
+        // Normal B → A along -z; the contact sits on B's surface between the
+        // cores.
+        assert!((manifold.normal.z + 1.0).abs() < 1e-5);
+        assert!((manifold.points[0].position.z - 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn separated_capsules_respect_tolerance() {
+        let capsule = CapsuleShape::new(
+            Vec4::from_xyz(0.0, 0.0, -1.0),
+            Vec4::from_xyz(0.0, 0.0, 1.0),
+            0.5,
+        );
+        // Separation 3.0 - 1.0 = 2.0, beyond the tolerance.
+        assert!(
+            collide(
+                &capsule,
+                &Transform::IDENTITY,
+                &capsule,
+                &translation(3.0, 0.0, 0.0),
+            )
+            .is_none()
+        );
+        // Separation 1.4, within the 1.5 tolerance: contact 0 plus the
+        // unmasked endpoint projection.
+        let manifold = collide_with_tolerance(
+            &capsule,
+            &Transform::IDENTITY,
+            &capsule,
+            &translation(2.4, 0.0, 0.0),
+            1.5,
+        )
+        .expect("speculative capsule contact");
+        assert_eq!(manifold.num_points(), 2);
+        for point in &manifold.points {
+            assert!((point.distance - 1.4).abs() < 1e-5);
+        }
     }
 }

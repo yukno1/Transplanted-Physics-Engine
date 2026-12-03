@@ -22,9 +22,9 @@ pub struct ContactPoint {
 
 /// A contact manifold between two convex shapes (`hknpManifold` / `hkcdManifold4`).
 ///
-/// Phase 7 generates at most one point per convex-convex pair (GJK/EPA or the
-/// analytic sphere-sphere path). Face clipping for multi-point box/face
-/// manifolds is deferred to the solver/manifold phase.
+/// The face-clip generator produces up to four points per convex-convex pair
+/// (see the `phys_collide::face_clip` module); sphere-sphere and edge/vertex
+/// fallbacks produce a single point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifold {
     /// Unit normal from B to A in world space.

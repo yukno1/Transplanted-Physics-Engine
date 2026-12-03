@@ -82,6 +82,67 @@ impl CylinderShape {
         let angle = 2.0 * core::f32::consts::PI / sides;
         0.5 * sides * self.radius * self.radius * angle.sin()
     }
+
+    /// Nominal cylinder faces (convex radius excluded): the two cap polygons
+    /// plus one quad per tessellated side, in ring order. Returns `None` for a
+    /// degenerate (zero-length) cylinder.
+    pub fn faces(&self) -> Option<Vec<crate::phys_shape::ShapeFace>> {
+        let segment = self.point_b - self.point_a;
+        let length = segment.dot3(segment).sqrt();
+        if length == 0.0 {
+            return None;
+        }
+        let axis = segment / length;
+        let reference = if axis.x.abs() < 0.9 {
+            Vec4::new(1.0, 0.0, 0.0, 0.0)
+        } else {
+            Vec4::new(0.0, 1.0, 0.0, 0.0)
+        };
+        let perpendicular_a = axis.cross3(reference).normalize_or_zero3();
+        let perpendicular_b = axis.cross3(perpendicular_a).normalize_or_zero3();
+
+        let sides = self.num_sides;
+        let angle_step = 2.0 * core::f32::consts::PI / sides as f32;
+        let ring = |center: Vec4| -> Vec<Vec4> {
+            (0..sides)
+                .map(|i| {
+                    let theta = i as f32 * angle_step;
+                    center
+                        + perpendicular_a * (theta.cos() * self.radius)
+                        + perpendicular_b * (theta.sin() * self.radius)
+                })
+                .collect()
+        };
+        let ring_a = ring(self.point_a);
+        let ring_b = ring(self.point_b);
+
+        let mut faces = Vec::with_capacity(sides as usize + 2);
+        // Top cap at `point_b` (outward normal +axis): increasing-angle ring is
+        // counter-clockwise around +axis.
+        faces.push(crate::phys_shape::ShapeFace {
+            normal: axis,
+            vertices: ring_b.clone(),
+        });
+        // Bottom cap at `point_a` (outward normal -axis): reversed ring.
+        let mut bottom = ring_a.clone();
+        bottom.reverse();
+        faces.push(crate::phys_shape::ShapeFace {
+            normal: -axis,
+            vertices: bottom,
+        });
+        // Side quads, outward normal at the mid-angle of each side.
+        for i in 0..sides {
+            let j = ((i + 1) % sides) as usize;
+            let i = i as usize;
+            let theta_mid = (i as f32 + 0.5) * angle_step;
+            let normal = perpendicular_a * theta_mid.cos() + perpendicular_b * theta_mid.sin();
+            faces.push(crate::phys_shape::ShapeFace {
+                normal,
+                vertices: vec![ring_a[i], ring_a[j], ring_b[j], ring_b[i]],
+            });
+        }
+        Some(faces)
+    }
 }
 
 impl Shape for CylinderShape {
@@ -305,5 +366,34 @@ mod tests {
         assert_eq!(support, Vec4::from_xyz(2.0, 0.0, 0.0));
         assert_eq!(cylinder.height(), 0.0);
         assert_eq!(cylinder.volume().unwrap(), 0.0);
+        assert!(cylinder.faces().is_none());
+    }
+
+    #[test]
+    fn faces_cover_caps_and_sides() {
+        let cylinder = y_cylinder(1.0, 2.0);
+        let faces = cylinder.faces().unwrap();
+        assert_eq!(faces.len(), 18); // 2 caps + 16 sides
+        // Cap normals align with ±axis.
+        assert!((faces[0].normal - Vec4::from_xyz(0.0, 1.0, 0.0)).length3() < 1e-6);
+        assert!((faces[1].normal - Vec4::from_xyz(0.0, -1.0, 0.0)).length3() < 1e-6);
+        assert_eq!(faces[0].vertices.len(), 16);
+        // Winding and planarity for every face.
+        for face in &faces {
+            let edge_1 = face.vertices[1] - face.vertices[0];
+            let edge_2 = face.vertices[2] - face.vertices[1];
+            assert!(edge_1.cross3(edge_2).dot3(face.normal) > 0.0);
+            let offset = face.normal.dot3(face.vertices[0]);
+            for vertex in &face.vertices {
+                assert!((face.normal.dot3(*vertex) - offset).abs() < 1e-5);
+            }
+        }
+        // Cap ring vertices sit at the cap planes.
+        for vertex in &faces[0].vertices {
+            assert!((vertex.y - 2.0).abs() < 1e-6);
+        }
+        for vertex in &faces[1].vertices {
+            assert!((vertex.y + 2.0).abs() < 1e-6);
+        }
     }
 }

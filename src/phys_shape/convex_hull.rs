@@ -70,6 +70,25 @@ impl ConvexHullShape {
         &self.faces
     }
 
+    /// Nominal hull faces (convex radius excluded) as polygons. Faces whose
+    /// triangle normal is degenerate are skipped; the order follows the stored
+    /// face list.
+    pub fn polytope_faces(&self) -> Vec<crate::phys_shape::ShapeFace> {
+        self.faces
+            .iter()
+            .filter_map(|face| {
+                let a = self.vertices[face[0] as usize];
+                let b = self.vertices[face[1] as usize];
+                let c = self.vertices[face[2] as usize];
+                let normal = unit_direction((b - a).cross3(c - a))?;
+                Some(crate::phys_shape::ShapeFace {
+                    normal,
+                    vertices: vec![a, b, c],
+                })
+            })
+            .collect()
+    }
+
     /// Convex radius.
     #[inline]
     pub fn convex_radius(&self) -> f32 {
