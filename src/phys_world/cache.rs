@@ -37,6 +37,15 @@ pub(crate) struct ContactKey {
 struct CachedContact {
     key: ContactKey,
     impulse: ContactImpulse,
+    /// Last step's `m_frictionRhsMultiplier` subset (0 = saturated, 1 = free).
+    friction_fraction: f32,
+}
+
+/// Warm-start state returned for one matched contact row.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct CachedContactState {
+    pub(crate) impulse: ContactImpulse,
+    pub(crate) friction_fraction: f32,
 }
 
 /// Per-world contact impulse cache (`hknpContactCache` subset).
@@ -46,13 +55,13 @@ pub(crate) struct ContactImpulseCache {
 }
 
 impl ContactImpulseCache {
-    /// Find the cached impulse for `key`, or a zero impulse.
+    /// Find the cached warm-start state for `key`, or a zeroed state.
     ///
     /// Among all candidates with the same body pair, a similar normal and a
     /// point within [`MATCH_DISTANCE`], the nearest point wins; ties keep the
     /// entry inserted first, which makes the result deterministic.
-    pub(crate) fn match_impulse(&self, key: ContactKey) -> ContactImpulse {
-        let mut best: Option<(f32, ContactImpulse)> = None;
+    pub(crate) fn match_state(&self, key: ContactKey) -> CachedContactState {
+        let mut best: Option<(f32, CachedContact)> = None;
         for entry in &self.entries {
             if entry.key.body_a != key.body_a || entry.key.body_b != key.body_b {
                 continue;
@@ -66,17 +75,38 @@ impl ContactImpulseCache {
             }
             match best {
                 Some((best_distance, _)) if best_distance <= distance => {}
-                _ => best = Some((distance, entry.impulse)),
+                _ => best = Some((distance, *entry)),
             }
         }
-        best.map(|(_, impulse)| impulse).unwrap_or_default()
+        best.map(|(_, entry)| CachedContactState {
+            impulse: entry.impulse,
+            friction_fraction: entry.friction_fraction,
+        })
+        .unwrap_or(CachedContactState {
+            impulse: ContactImpulse::default(),
+            friction_fraction: 0.0,
+        })
+    }
+
+    /// Find the cached impulse for `key`, or a zero impulse.
+    #[cfg(test)]
+    pub(crate) fn match_impulse(&self, key: ContactKey) -> ContactImpulse {
+        self.match_state(key).impulse
     }
 
     /// Replace the cache with this step's solved rows.
-    pub(crate) fn replace(&mut self, entries: impl Iterator<Item = (ContactKey, ContactImpulse)>) {
+    pub(crate) fn replace(
+        &mut self,
+        entries: impl Iterator<Item = (ContactKey, ContactImpulse, f32)>,
+    ) {
         self.entries.clear();
-        self.entries
-            .extend(entries.map(|(key, impulse)| CachedContact { key, impulse }));
+        self.entries.extend(
+            entries.map(|(key, impulse, friction_fraction)| CachedContact {
+                key,
+                impulse,
+                friction_fraction,
+            }),
+        );
     }
 
     /// Drop all cached impulses.
@@ -174,23 +204,17 @@ mod tests {
     #[test]
     fn matching_row_returns_cached_impulse() {
         let mut cache = ContactImpulseCache::default();
-        cache.replace([(key(1, 0.0, Vec4::Y), impulse(2.0))].into_iter());
+        cache.replace([(key(1, 0.0, Vec4::Y), impulse(2.0), 1.0)].into_iter());
         assert_eq!(cache.len(), 1);
-        assert_eq!(
-            cache.match_impulse(key(1, 0.0, Vec4::Y)).normal,
-            2.0
-        );
+        assert_eq!(cache.match_impulse(key(1, 0.0, Vec4::Y)).normal, 2.0);
         // Slightly displaced point still matches (within MATCH_DISTANCE).
-        assert_eq!(
-            cache.match_impulse(key(1, 0.02, Vec4::Y)).normal,
-            2.0
-        );
+        assert_eq!(cache.match_impulse(key(1, 0.02, Vec4::Y)).normal, 2.0);
     }
 
     #[test]
     fn distant_point_or_flipped_normal_does_not_match() {
         let mut cache = ContactImpulseCache::default();
-        cache.replace([(key(1, 0.0, Vec4::Y), impulse(2.0))].into_iter());
+        cache.replace([(key(1, 0.0, Vec4::Y), impulse(2.0), 1.0)].into_iter());
         assert_eq!(
             cache.match_impulse(key(1, MATCH_DISTANCE * 2.0, Vec4::Y)),
             ContactImpulse::default()
@@ -204,7 +228,7 @@ mod tests {
     #[test]
     fn different_body_pair_does_not_match() {
         let mut cache = ContactImpulseCache::default();
-        cache.replace([(key(1, 0.0, Vec4::Y), impulse(2.0))].into_iter());
+        cache.replace([(key(1, 0.0, Vec4::Y), impulse(2.0), 1.0)].into_iter());
         assert_eq!(
             cache.match_impulse(key(3, 0.0, Vec4::Y)),
             ContactImpulse::default()
@@ -216,22 +240,39 @@ mod tests {
         let mut cache = ContactImpulseCache::default();
         cache.replace(
             [
-                (key(1, 0.0, Vec4::Y), impulse(1.0)),
-                (key(1, 0.03, Vec4::Y), impulse(3.0)),
+                (key(1, 0.0, Vec4::Y), impulse(1.0), 0.0),
+                (key(1, 0.03, Vec4::Y), impulse(3.0), 1.0),
             ]
             .into_iter(),
         );
+        assert_eq!(cache.match_impulse(key(1, 0.025, Vec4::Y)).normal, 3.0);
         assert_eq!(
-            cache.match_impulse(key(1, 0.025, Vec4::Y)).normal,
-            3.0
+            cache.match_state(key(1, 0.025, Vec4::Y)).friction_fraction,
+            1.0
+        );
+        assert_eq!(
+            cache.match_state(key(1, 0.0, Vec4::Y)).friction_fraction,
+            0.0
+        );
+    }
+
+    #[test]
+    fn missing_row_returns_zero_impulse_and_zero_fraction() {
+        let cache = ContactImpulseCache::default();
+        assert_eq!(
+            cache.match_state(key(1, 0.0, Vec4::Y)),
+            CachedContactState {
+                impulse: ContactImpulse::default(),
+                friction_fraction: 0.0,
+            }
         );
     }
 
     #[test]
     fn replace_prunes_stale_rows() {
         let mut cache = ContactImpulseCache::default();
-        cache.replace([(key(1, 0.0, Vec4::Y), impulse(2.0))].into_iter());
-        cache.replace([(key(7, 0.0, Vec4::Y), impulse(1.0))].into_iter());
+        cache.replace([(key(1, 0.0, Vec4::Y), impulse(2.0), 1.0)].into_iter());
+        cache.replace([(key(7, 0.0, Vec4::Y), impulse(1.0), 0.0)].into_iter());
         assert_eq!(cache.len(), 1);
         assert_eq!(
             cache.match_impulse(key(1, 0.0, Vec4::Y)),

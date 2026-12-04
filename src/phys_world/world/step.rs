@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use crate::base_math::{Mat3, Vec4, Vec4Ext};
 use crate::phys_body::Motion;
-use crate::phys_body::material::{combined_dynamic_friction, combined_restitution};
+use crate::phys_body::material::{
+    combined_dynamic_friction, combined_restitution, static_friction_extra,
+};
 use crate::phys_collide::BroadPhaseRunStats;
 use crate::phys_solver::{
     ContactConstraint, ContactImpulse, JointConstraint, JointImpulse, SolverBody, contact_tangents,
@@ -33,6 +35,22 @@ const RESTITUTION_FRICTION_EFF_MASS_FACTOR: f32 = 0.25;
 
 /// `hknpRestitutionModifier::s_contactRestingVelocityFactor`.
 const CONTACT_RESTING_VELOCITY_FACTOR: f32 = 1.0;
+
+/// Relative slack used to decide whether a solved friction impulse touched
+/// the box-cone clamp. Only affects the cached static-friction feedback.
+const FRICTION_SATURATION_EPSILON: f32 = 1e-6;
+
+/// `hknpStreamContactSolver::SolveState::m_frictionFraction` subset: `1` when
+/// the last step's friction impulses stayed inside the cone, `0` when clipped.
+fn friction_fraction_after_solve(contact: &ContactConstraint, impulse: &ContactImpulse) -> f32 {
+    let limit = contact.friction.max(0.0) * impulse.normal.max(0.0);
+    if limit <= 0.0 {
+        return 0.0;
+    }
+    let inside = limit * (1.0 - FRICTION_SATURATION_EPSILON);
+    let free = impulse.tangent_1.abs() < inside && impulse.tangent_2.abs() < inside;
+    if free { 1.0 } else { 0.0 }
+}
 
 impl World {
     /// Manifolds generated during the most recent step.
@@ -104,6 +122,10 @@ impl World {
                 .map(|body| body.material_id)
                 .unwrap_or(MaterialId::PRESET_DEFAULT);
             let combined_friction = combined_dynamic_friction(
+                &self.material_library.get(material_a),
+                &self.material_library.get(material_b),
+            );
+            let extra_friction = static_friction_extra(
                 &self.material_library.get(material_a),
                 &self.material_library.get(material_b),
             );
@@ -202,13 +224,13 @@ impl World {
                     normal: editable.normal,
                 };
                 let cached = if self.cinfo.enable_warm_starting {
-                    self.contact_cache.match_impulse(lookup_key)
+                    self.contact_cache.match_state(lookup_key)
                 } else {
-                    ContactImpulse::default()
+                    Default::default()
                 };
-                editable.normal_impulse = cached.normal;
-                editable.tangent_impulse_1 = cached.tangent_1;
-                editable.tangent_impulse_2 = cached.tangent_2;
+                editable.normal_impulse = cached.impulse.normal;
+                editable.tangent_impulse_1 = cached.impulse.tangent_1;
+                editable.tangent_impulse_2 = cached.impulse.tangent_2;
 
                 if !hooks.is_empty() {
                     let mut view = SolverDataView {
@@ -246,6 +268,8 @@ impl World {
                     normal: editable.normal,
                     penetration: editable.penetration,
                     friction: editable.friction,
+                    static_friction_extra: extra_friction,
+                    friction_fraction: cached.friction_fraction,
                     normal_impulse: editable.normal_impulse,
                     tangent_impulse_1: editable.tangent_impulse_1,
                     tangent_impulse_2: editable.tangent_impulse_2,
@@ -589,9 +613,23 @@ impl World {
             }
         }
 
+        // Static friction feedback is the `m_frictionRhsMultiplier` subset:
+        // a row that solved inside its box cone keeps the extra friction for
+        // the next step, a clipped row drops back to dynamic friction only.
+        let friction_fractions: Vec<f32> = constraints
+            .iter()
+            .zip(contact_impulses.iter())
+            .map(|(constraint, impulse)| friction_fraction_after_solve(constraint, impulse))
+            .collect();
         if self.cinfo.enable_warm_starting {
-            self.contact_cache
-                .replace(contact_keys.iter().copied().zip(contact_impulses));
+            self.contact_cache.replace(
+                contact_keys
+                    .iter()
+                    .copied()
+                    .zip(contact_impulses.iter().copied())
+                    .zip(friction_fractions)
+                    .map(|((key, impulse), fraction)| (key, impulse, fraction)),
+            );
         } else {
             self.contact_cache.clear();
         }

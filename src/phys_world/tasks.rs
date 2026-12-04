@@ -99,7 +99,12 @@ pub(crate) struct PreparedContactPoint {
     pub(crate) position: Vec4,
     pub(crate) normal: Vec4,
     pub(crate) penetration: f32,
+    /// Combined dynamic friction after contact modifiers ran.
     pub(crate) friction: f32,
+    /// `max(static - dynamic, 0)` from this pair's materials.
+    pub(crate) static_friction_extra: f32,
+    /// Last step's friction-RHS feedback (0 = saturated, 1 = free).
+    pub(crate) friction_fraction: f32,
     pub(crate) normal_impulse: f32,
     pub(crate) tangent_impulse_1: f32,
     pub(crate) tangent_impulse_2: f32,
@@ -171,7 +176,12 @@ fn finalize_contact_rows_chunk(
             }
             let (tangent_1, tangent_2) = contact_tangents(normal);
             let normal_impulse = point.normal_impulse.max(0.0);
-            let limit = point.friction.max(0.0) * normal_impulse;
+            // Static friction is material-derived and gated by the previous
+            // step's saturation feedback; the result is the coefficient the
+            // solver and the post-collide event both observe.
+            let effective_friction =
+                point.friction + point.static_friction_extra * point.friction_fraction;
+            let limit = effective_friction.max(0.0) * normal_impulse;
             let tangent_impulse_1 = point.tangent_impulse_1.clamp(-limit, limit);
             let tangent_impulse_2 = point.tangent_impulse_2.clamp(-limit, limit);
             let penetration = point.penetration.max(0.0);
@@ -183,7 +193,7 @@ fn finalize_contact_rows_chunk(
                 normal,
                 constraint_point,
                 penetration,
-                point.friction,
+                effective_friction,
             );
             constraint.restitution_velocity = point.restitution_velocity;
             constraint.friction_scale = point.friction_scale;
@@ -203,7 +213,7 @@ fn finalize_contact_rows_chunk(
                 position: point.position,
                 normal,
                 penetration,
-                friction: point.friction,
+                friction: effective_friction,
             });
             let _ = (tangent_1, tangent_2);
         }

@@ -120,7 +120,8 @@ pub struct PostCollideContactPoint {
     pub normal: Vec4,
     /// Non-negative penetration depth.
     pub penetration: f32,
-    /// Effective friction after contact modifiers ran.
+    /// Effective friction used by the solver (dynamic coefficient plus the
+    /// cached static-friction extra, when the last step did not saturate).
     pub friction: f32,
 }
 

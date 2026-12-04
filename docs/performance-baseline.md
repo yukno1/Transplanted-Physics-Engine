@@ -870,7 +870,7 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 ### 23.4 偏差记录
 
-- 静摩擦：`Material.static_friction` 保留并按 MAX 合成，求解器仍用单一摩擦系数（box clamp），静/动摩擦切换未移植。
+- 静摩擦：`Material.static_friction` 按 MAX 合成；本阶段后续 §25 已把 `max(static − dynamic, 0)` 经接触缓存反馈并入求解器摩擦系数。仍无速度级静/动切换，0/1 反馈不等价于 SDK 连续 multiplier。
 - `APPLIED_RESTITUTION` 存于 `World::restitution_applied_bodies`（BTreeSet，逐步重建）而非 `hknpBody::m_collisionControl` 位；语义等价（逐步清除并按本步命中重置），无积分速度导出（`getExportIntegrationVelocity`）机制。
 - pair 失去接触即失去 `Property`（缓存逐步重建），SDK 的碰撞缓存可在流形短暂消失后保留属性；`prevStepIntegrationDeltaTime` 取 `World::last_delta_time`。
 - 距离判据用原始流形点距离（modifier 修改位置/穿透后的最终几何仅用于速度测量），分离距离在行构建处已丢失符号（`penetration = (−distance).max(0)`）；穿透为主、容差内分离点极少的现役流形生成器下影响可忽略。
@@ -910,3 +910,34 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 - **保留**：结构性收益明确（中间分配稳态归零 + 面较多场景的基准同向改善），数值输出由逐位门禁锁定。仍只宣称"与 Rust 旧实现逐位一致"，不宣称与 C++ 或真实资产逐位等价。
 - 未做：GSK 特征缓存跨步复用、形状级面缓存（§22.4）、输出 `Manifold.points` 的 inline 存储（会改变公共数据结构，需单独评估）。真实 `.hkx` 资产上的标定仍受外部转换器阻塞。
+
+## 25. 静摩擦接入（2026-12-04）
+
+### 25.1 落地范围
+
+- `src/phys_body/material.rs` 新增 `static_friction_extra(a, b) = max(combined_static − combined_dynamic, 0)`，逐式对应 `hknpManifoldCollisionCache::initMaterialAndShapeSettings`；模块文档去掉“static friction 未被消费”的旧表述。
+- `src/phys_world/cache.rs` 的 `CachedContact` 增加 `friction_fraction`，`match_state` 与 `replace` 同时携带上一步的摩擦反馈；匹配规则（pair + normal dot + 最近点 + 先入优先）未变，`match_impulse` 仅作为测试包装保留。
+- `src/phys_world/world/step.rs` 每 manifold 计算一次 `extra_friction`，与缓存反馈一起写入 `PreparedContactPoint`；求解后按最终冲量是否触及 box cone 生成下一步反馈：未饱和为 `1.0`，饱和或零摩擦为 `0.0`。关闭 warm starting 时缓存清空，反馈恒为 `0.0`。
+- `src/phys_world/tasks.rs` 用 `effective_friction = dynamic + extra * feedback` 构造 `ContactConstraint`、钳制 warm-start 切向冲量，并作为 `PostCollideContactPoint.friction` 暴露；`Solver` / `ContactConstraint` 公共 API 与并行调度路径无改动。
+- 边界：这是 `m_frictionRhsMultiplier` 的确定性 **0/1 子集**，不是 SDK 连续 multiplier；`EditableContact.friction` 仍是动摩擦，材质派生的 static extra 不受 modifier 编辑；无速度级静/动切换。
+
+### 25.2 行为与逐位一致性
+
+- 默认材质 `dynamic = static = 0.5` → `extra = 0`，`effective_friction` 与原 `point.friction` 完全相同；`GOLDEN_TRACE_30`、S1–S27、`glam_parity` 与既有 material/restitution 测试未变。
+- 新增 `tests/material_library.rs` 3 个集成测试：静置两帧建立反馈后注入 `0.05 m/s` 横向速度，`static=0.9` 材质停住而 `static=dynamic=0.05` 材质仍有可测滑移；关闭 warm starting 时高静摩擦材质退化为动摩擦滑移；同场景 1/4 线程 `hvk-trace v1` 逐位一致。
+- 新增 2 个单元测试：`static_friction_extra` 的正值/零值/默认路径；缓存默认反馈为 0、最近点匹配带回对应反馈。
+
+### 25.3 基线对比（quick 模式，同机，改动后三次采样）
+
+| 基准 | §24 改动后 quick | 本次 quick | 说明 |
+|---|---|---:|---|
+| `narrowphase_box_pairs` (ms/iter) | 0.001 / 0.002 | 0.002 / 0.002 / 0.002 | 无接触材质变化，噪声带内 |
+| `narrowphase_face_clip_scratch` (ms/iter) | 0.005 / 0.006 | 0.008 / 0.006 / 0.006 | 未触及路径，噪声带内 |
+| `world_fall_n` (ms/step) | 0.019 / 0.020 | 0.040 / 0.027 / 0.024 | quick 噪声较大；接触数 15、包络 `full=1, envelope=9` 不变 |
+| `world_stack_10` (ms/step) | 0.005 / 0.006 | 0.010 / 0.007 / 0.006 | 接触数 12 不变 |
+
+- 默认材质路径未新增每步工作；非默认静摩擦场景的行为变化是有意结果，不承诺固定性能百分比。若需稳定归因应跑 full 基准并多次采样。
+
+### 25.4 门禁
+
+- `cargo test` 全绿（644 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S27、`glam_parity`）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --edition 2024 --check` 无 diff；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、三轮 `bench --quick` 通过。

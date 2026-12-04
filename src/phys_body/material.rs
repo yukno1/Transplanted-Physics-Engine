@@ -22,9 +22,10 @@
 //!   ships all-zero in the SDK; priorities are kept as a constant here. With
 //!   equal priorities the tie-break takes the numerically larger policy
 //!   (exactly what the SDK's `(priority << 16) | policy` max produces).
-//! - `m_staticFriction` exists and combines with `COMBINE_MAX` as in the SDK,
-//!   but the contact solver still uses a single Coulomb coefficient, so
-//!   static friction is not consumed by the solver yet.
+//! - `m_staticFriction` combines with `COMBINE_MAX` as in the SDK. The extra
+//!   over dynamic friction is added to the contact row when the previous
+//!   step's friction impulse did not saturate; there is no velocity-level
+//!   static/dynamic switching.
 
 /// How two materials' friction/restitution values are combined
 /// (`hknpMaterial::CombinePolicy`).
@@ -72,7 +73,8 @@ pub struct Material {
     /// Dynamic friction (`m_dynamicFriction`, default `0.5`).
     pub dynamic_friction: f32,
     /// Static friction (`m_staticFriction`, default `0.5`). Combines with
-    /// `COMBINE_MAX` always; not consumed by the solver yet (see module docs).
+    /// `COMBINE_MAX` always; the extra over dynamic friction is fed through
+    /// the contact cache (see module docs).
     pub static_friction: f32,
     /// Restitution (`m_restitution`, default `0.0`).
     pub restitution: f32,
@@ -187,6 +189,17 @@ pub fn combined_dynamic_friction(material_a: &Material, material_b: &Material) -
 /// `COMBINE_MAX` regardless of the materials' policies.
 pub fn combined_static_friction(material_a: &Material, material_b: &Material) -> f32 {
     material_a.static_friction.max(material_b.static_friction)
+}
+
+/// Extra friction stored in the manifold collision cache
+/// (`hknpManifoldCollisionCache::initMaterialAndShapeSettings`).
+///
+/// The SDK stores `max(static - dynamic, 0)` and multiplies it by the
+/// previous step's friction-RHS multiplier when building the Jacobian.
+pub fn static_friction_extra(material_a: &Material, material_b: &Material) -> f32 {
+    (combined_static_friction(material_a, material_b)
+        - combined_dynamic_friction(material_a, material_b))
+    .max(0.0)
 }
 
 /// Combined restitution of two materials
@@ -373,5 +386,24 @@ mod tests {
         // Min policy on friction: min(0.5, 0.5) == 0.5 keeps legacy behaviour.
         assert_eq!(combined_dynamic_friction(&material, &material), 0.5);
         assert_eq!(combined_restitution(&material, &material), 0.0);
+    }
+
+    #[test]
+    fn static_friction_extra_is_positive_part_of_static_minus_dynamic() {
+        let default = Material::DEFAULT;
+        assert_eq!(static_friction_extra(&default, &default), 0.0);
+
+        let slippery = Material::DEFAULT
+            .with_dynamic_friction(0.05)
+            .with_static_friction(0.9)
+            .with_friction_combine_policy(CombinePolicy::Min);
+        // Combined dynamic uses MIN (0.05 vs 0.5), static uses MAX (0.9 vs 0.5).
+        assert!((static_friction_extra(&slippery, &default) - 0.85).abs() < 1e-6);
+
+        let mostly_dynamic = Material::DEFAULT
+            .with_dynamic_friction(0.8)
+            .with_static_friction(0.2)
+            .with_friction_combine_policy(CombinePolicy::Max);
+        assert_eq!(static_friction_extra(&mostly_dynamic, &default), 0.0);
     }
 }

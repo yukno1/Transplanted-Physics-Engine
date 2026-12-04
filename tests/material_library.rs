@@ -7,7 +7,7 @@ use std::sync::Arc;
 use proton::body::BodyCinfo;
 use proton::body::material::{CombinePolicy, Material, MaterialLibrary};
 use proton::math::{Vec4, Vec4Ext};
-use proton::np_types::{MaterialId, MotionType};
+use proton::np_types::{BodyId, MaterialId, MotionType};
 use proton::shape::{BoxShape, Shape};
 use proton::world::{ContactEditAction, ContactModifier, EditableContact, World, WorldCinfo};
 
@@ -188,4 +188,111 @@ fn deterministic_slide_run_vs_run() {
     let run_a = slide_distance(MaterialId::new(5), library.clone());
     let run_b = slide_distance(MaterialId::new(5), library);
     assert_eq!(run_a.to_bits(), run_b.to_bits());
+}
+
+const STEP: f32 = 1.0 / 60.0;
+const SLIP_SPEED: f32 = 0.05;
+
+/// Ground and slider share a low dynamic friction; `slider_static` controls
+/// only the static value, so the extra friction is the sole difference.
+fn static_friction_library(slider_static: f32) -> MaterialLibrary {
+    let mut library = MaterialLibrary::new();
+    let low_dynamic = Material::DEFAULT
+        .with_dynamic_friction(0.05)
+        .with_static_friction(0.05)
+        .with_friction_combine_policy(CombinePolicy::Min);
+    library.set(MaterialId::PRESET_DEFAULT, low_dynamic);
+    library.set(
+        MaterialId::new(5),
+        low_dynamic.with_static_friction(slider_static),
+    );
+    library
+}
+
+fn resting_slider() -> BodyCinfo {
+    BodyCinfo::new(box_shape(Vec4::from_xyz(0.25, 0.25, 0.25)))
+        .with_motion_type(MotionType::Dynamic)
+        .with_mass(1.0)
+        .with_position(Vec4::from_xyz(0.0, 0.25, 0.0))
+        .with_material(MaterialId::new(5))
+}
+
+fn settled_world(library: MaterialLibrary, warm_starting: bool, threads: usize) -> (World, BodyId) {
+    let mut world = World::new(WorldCinfo::new().with_warm_starting(warm_starting));
+    world.set_material_library(library);
+    world.create_body(&ground());
+    let body = world.create_body(&resting_slider());
+    // Two resting steps establish a non-saturated friction feedback for the
+    // persistent contact; a fresh contact starts with zero feedback.
+    for _ in 0..2 {
+        if threads == 1 {
+            world.step(STEP);
+        } else {
+            world.step_with_threads(STEP, threads);
+        }
+    }
+    (world, body)
+}
+
+fn inject_slip(world: &mut World, body: BodyId) {
+    let velocity = world.body_linear_velocity(body).unwrap();
+    world.set_body_linear_velocity(body, Vec4::from_xyz(SLIP_SPEED, velocity.y, velocity.z));
+}
+
+fn slip_distance(world: &mut World, body: BodyId, threads: usize, steps: usize) -> f32 {
+    for _ in 0..steps {
+        if threads == 1 {
+            world.step(STEP);
+        } else {
+            world.step_with_threads(STEP, threads);
+        }
+    }
+    world.body_position(body).unwrap().x
+}
+
+#[test]
+fn static_friction_extra_stops_small_slip_after_settling() {
+    let (mut static_world, static_body) = settled_world(static_friction_library(0.9), true, 1);
+    let (mut dynamic_world, dynamic_body) = settled_world(static_friction_library(0.05), true, 1);
+    inject_slip(&mut static_world, static_body);
+    inject_slip(&mut dynamic_world, dynamic_body);
+
+    let static_x = slip_distance(&mut static_world, static_body, 1, 30);
+    let dynamic_x = slip_distance(&mut dynamic_world, dynamic_body, 1, 30);
+    assert!(
+        static_x.abs() < 1e-4,
+        "static friction should stop {SLIP_SPEED} m/s slip, got {static_x}"
+    );
+    assert!(
+        dynamic_x > 1e-3,
+        "dynamic-only friction should leave measurable slide, got {dynamic_x}"
+    );
+}
+
+#[test]
+fn disabling_warm_starting_disables_static_friction_extra() {
+    let (mut warm_world, warm_body) = settled_world(static_friction_library(0.9), true, 1);
+    let (mut cold_world, cold_body) = settled_world(static_friction_library(0.9), false, 1);
+    inject_slip(&mut warm_world, warm_body);
+    inject_slip(&mut cold_world, cold_body);
+
+    let warm_x = slip_distance(&mut warm_world, warm_body, 1, 30);
+    let cold_x = slip_distance(&mut cold_world, cold_body, 1, 30);
+    assert!(warm_x.abs() < 1e-4);
+    assert!(
+        cold_x > 1e-3,
+        "without warm start there is no stored feedback, got {cold_x}"
+    );
+}
+
+#[test]
+fn static_friction_is_bitwise_identical_across_thread_counts() {
+    let (mut serial, serial_body) = settled_world(static_friction_library(0.9), true, 1);
+    let (mut parallel, parallel_body) = settled_world(static_friction_library(0.9), true, 4);
+    inject_slip(&mut serial, serial_body);
+    inject_slip(&mut parallel, parallel_body);
+
+    let _ = slip_distance(&mut serial, serial_body, 1, 30);
+    let _ = slip_distance(&mut parallel, parallel_body, 4, 30);
+    assert_eq!(serial.snapshot().to_text(), parallel.snapshot().to_text());
 }

@@ -44,7 +44,8 @@ pub struct EditableContact {
     pub position: Vec4,
     /// Non-negative penetration depth.
     pub penetration: f32,
-    /// Coulomb friction coefficient (default 0.5).
+    /// Combined dynamic friction coefficient (default 0.5). The material's
+    /// static-friction extra is cached separately and is not editable here.
     pub friction: f32,
     /// Deterministic first tangent of `normal` (solver friction basis).
     pub tangent_1: Vec4,
