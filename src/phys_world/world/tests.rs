@@ -2,11 +2,13 @@ use super::constraints::hinge_angle;
 use super::*;
 use crate::base_math::{Quat, QuatExt, Transform, Vec4, Vec4Ext};
 use crate::phys_body::BodyCinfo;
+use crate::phys_body::material::{CombinePolicy, Material};
 use crate::phys_shape::{BoxShape, Shape, SphereShape};
 use crate::phys_types::{
     BodyId, BodyQualityId, CollisionFlags, ConstraintId, MaterialId, MotionId, MotionType,
     ShapeType,
 };
+use crate::phys_world::cache::{CachedContactState, ContactKey};
 use crate::phys_world::constraint::{
     BallAndSocketCinfo, FixedCinfo, HingeCinfo, HingeLimitsCinfo, HingeMotorCinfo,
     HingePositionMotorCinfo, HingeSpringMotorCinfo, HingeVelocityMotorCinfo, PointToPlaneCinfo,
@@ -1660,4 +1662,83 @@ fn explicit_trigger_transitions_merge_into_updated_only_when_enabled() {
     world.step(0.0);
     assert_eq!(*log.lock().unwrap(), vec![TriggerStatus::Updated]);
     assert!(!world.record_trigger_transition(BodyId::INVALID, b, true));
+}
+
+fn cached_contact_state_for_pair(world: &World, a: BodyId, b: BodyId) -> CachedContactState {
+    for (body_a, body_b) in [(a, b), (b, a)] {
+        for local_point_b in [
+            Vec4::from_xyz(-0.25, 0.5, -0.25),
+            Vec4::from_xyz(0.25, 0.5, -0.25),
+            Vec4::from_xyz(-0.25, 0.5, 0.25),
+            Vec4::from_xyz(0.25, 0.5, 0.25),
+            Vec4::from_xyz(-0.25, -0.25, -0.25),
+            Vec4::from_xyz(0.25, -0.25, -0.25),
+            Vec4::from_xyz(-0.25, -0.25, 0.25),
+            Vec4::from_xyz(0.25, -0.25, 0.25),
+        ] {
+            for normal in [Vec4::Y, -Vec4::Y] {
+                let state = world.contact_cache.match_state(ContactKey {
+                    body_a,
+                    body_b,
+                    local_point_b,
+                    normal,
+                });
+                if state.impulse.normal > 0.0 {
+                    return state;
+                }
+            }
+        }
+    }
+    panic!("no cached contact found for pair ({a:?}, {b:?})");
+}
+
+#[test]
+fn cached_friction_fraction_is_continuous_and_recovers() {
+    let mut library = MaterialLibrary::new();
+    let low_dynamic = Material::DEFAULT
+        .with_dynamic_friction(0.05)
+        .with_static_friction(0.05)
+        .with_friction_combine_policy(CombinePolicy::Min);
+    library.set(MaterialId::PRESET_DEFAULT, low_dynamic);
+    library.set(MaterialId::new(5), low_dynamic.with_static_friction(0.9));
+
+    let mut world = World::new(WorldCinfo::new());
+    world.set_material_library(library);
+    let ground = world.create_body(
+        &BodyCinfo::new(box_shape(Vec4::from_xyz(3.0, 0.5, 3.0)))
+            .with_position(Vec4::from_xyz(0.0, -0.5, 0.0)),
+    );
+    let slider = world.create_body(
+        &BodyCinfo::new(box_shape(Vec4::splat(0.25)))
+            .with_motion_type(MotionType::Dynamic)
+            .with_mass(1.0)
+            .with_position(Vec4::from_xyz(0.0, 0.25, 0.0))
+            .with_material(MaterialId::new(5)),
+    );
+
+    let step = 1.0 / 60.0;
+    for _ in 0..2 {
+        world.step(step);
+    }
+    assert_eq!(
+        cached_contact_state_for_pair(&world, ground, slider).friction_fraction,
+        1.0
+    );
+
+    // A sustained slide saturates the box cone, so only part of the static
+    // extra friction is carried into the next step.
+    world.set_body_linear_velocity(slider, Vec4::from_xyz(1.0, 0.0, 0.0));
+    world.step(step);
+    let sliding = cached_contact_state_for_pair(&world, ground, slider).friction_fraction;
+    assert!(
+        sliding > 0.0 && sliding < 1.0,
+        "continuous fraction {sliding}"
+    );
+
+    world.set_body_linear_velocity(slider, Vec4::ZERO);
+    world.step(step);
+    assert_eq!(
+        cached_contact_state_for_pair(&world, ground, slider).friction_fraction,
+        1.0
+    );
 }

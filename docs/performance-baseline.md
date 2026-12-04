@@ -870,7 +870,7 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 ### 23.4 偏差记录
 
-- 静摩擦：`Material.static_friction` 按 MAX 合成；本阶段后续 §25 已把 `max(static − dynamic, 0)` 经接触缓存反馈并入求解器摩擦系数。仍无速度级静/动切换，0/1 反馈不等价于 SDK 连续 multiplier。
+- 静摩擦：`Material.static_friction` 按 MAX 合成；后续 §25 把 `max(static − dynamic, 0)` 经接触缓存反馈并入求解器摩擦系数，§26 又把 0/1 反馈细化为连续比例。仍无速度级静/动切换，也不含 SDK 的角摩擦乘子。
 - `APPLIED_RESTITUTION` 存于 `World::restitution_applied_bodies`（BTreeSet，逐步重建）而非 `hknpBody::m_collisionControl` 位；语义等价（逐步清除并按本步命中重置），无积分速度导出（`getExportIntegrationVelocity`）机制。
 - pair 失去接触即失去 `Property`（缓存逐步重建），SDK 的碰撞缓存可在流形短暂消失后保留属性；`prevStepIntegrationDeltaTime` 取 `World::last_delta_time`。
 - 距离判据用原始流形点距离（modifier 修改位置/穿透后的最终几何仅用于速度测量），分离距离在行构建处已丢失符号（`penetration = (−distance).max(0)`）；穿透为主、容差内分离点极少的现役流形生成器下影响可忽略。
@@ -917,9 +917,9 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 - `src/phys_body/material.rs` 新增 `static_friction_extra(a, b) = max(combined_static − combined_dynamic, 0)`，逐式对应 `hknpManifoldCollisionCache::initMaterialAndShapeSettings`；模块文档去掉“static friction 未被消费”的旧表述。
 - `src/phys_world/cache.rs` 的 `CachedContact` 增加 `friction_fraction`，`match_state` 与 `replace` 同时携带上一步的摩擦反馈；匹配规则（pair + normal dot + 最近点 + 先入优先）未变，`match_impulse` 仅作为测试包装保留。
-- `src/phys_world/world/step.rs` 每 manifold 计算一次 `extra_friction`，与缓存反馈一起写入 `PreparedContactPoint`；求解后按最终冲量是否触及 box cone 生成下一步反馈：未饱和为 `1.0`，饱和或零摩擦为 `0.0`。关闭 warm starting 时缓存清空，反馈恒为 `0.0`。
+- `src/phys_world/world/step.rs` 每 manifold 计算一次 `extra_friction`，与缓存反馈一起写入 `PreparedContactPoint`；求解后按最终冲量是否触及 box cone 生成下一步反馈：未饱和为 `1.0`，饱和或零摩擦为 `0.0`。关闭 warm starting 时缓存清空，反馈恒为 `0.0`。该 0/1 判据在 §26 中被求解器导出的连续比例取代。
 - `src/phys_world/tasks.rs` 用 `effective_friction = dynamic + extra * feedback` 构造 `ContactConstraint`、钳制 warm-start 切向冲量，并作为 `PostCollideContactPoint.friction` 暴露；`Solver` / `ContactConstraint` 公共 API 与并行调度路径无改动。
-- 边界：这是 `m_frictionRhsMultiplier` 的确定性 **0/1 子集**，不是 SDK 连续 multiplier；`EditableContact.friction` 仍是动摩擦，材质派生的 static extra 不受 modifier 编辑；无速度级静/动切换。
+- 边界：这是 `m_frictionRhsMultiplier` 的确定性 **0/1 子集**，§26 将其扩展为连续比例但仍是线性盒式锥子集；`EditableContact.friction` 仍是动摩擦，材质派生的 static extra 不受 modifier 编辑；无速度级静/动切换。
 
 ### 25.2 行为与逐位一致性
 
@@ -941,3 +941,35 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 ### 25.4 门禁
 
 - `cargo test` 全绿（644 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S27、`glam_parity`）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --edition 2024 --check` 无 diff；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、三轮 `bench --quick` 通过。
+
+## 26. 连续摩擦 multiplier（2026-12-04）
+
+### 26.1 落地范围
+
+- `src/phys_solver/solver.rs` 把 `solve_contacts_subset` 的内部实现抽成带 `fractions: Option<&mut [f32]>` 的私有函数；`solve` / `solve_with_impulses` / `solve_contacts_subset` 的公共签名与冲量数值顺序不变，新增 `pub(crate) solve_contacts_subset_with_fractions` 作为世界层旁路输出。
+- 切向行在 `.clamp(-max_friction, max_friction)` 前保存原始冲量 `raw_1` / `raw_2`，最后一轮迭代写回 `fraction = min(1, max_friction / max(|raw_1|, |raw_2|))`；无有效摩擦/法向冲量为 `0`，未饱和为 `1`，非有限值回退 `0`。对应原版 `hknpStreamContactSolver::solve3dFriction` 的 `m_frictionFraction`，但仅是线性盒式锥子集，不含角摩擦乘子。
+- `src/phys_world/tasks.rs` 的 `IslandSolveResult` 增加 `friction_fractions`，串行、scoped、pooled 三条调度路径共用 `solve_island_chunk` 的按索引收集；`src/phys_world/world/step.rs` 按 contact 索引合并后直接写入 `contact_cache.replace`，删除旧的 `friction_fraction_after_solve` 与 `FRICTION_SATURATION_EPSILON`。
+- `effective_friction = dynamic + extra * fraction` 公式不变；`EditableContact.friction` 仍只暴露动摩擦，material 派生的 extra 不受 modifier 编辑；关闭 warm starting 仍清空缓存并令反馈恒为 `0`。
+
+### 26.2 行为与逐位一致性
+
+- 默认材质 `dynamic = static = 0.5` → `extra = 0`，比例不参与求解；`GOLDEN_TRACE_30`、S1–S27、`glam_parity`、既有 material/restitution 与 1/4 线程逐位测试未变。
+- 新增 2 个求解器单测：未饱和 `1.0`、饱和时 `0 < fraction < 1`、零摩擦 `0.0`、关闭 warm starting 仍产出比例，且最终切向冲量仍在盒式锥内。
+- 新增 1 个 world 单测：静置反馈为 `1.0`，持续滑移时缓存反馈落在 `(0, 1)`，消除滑移后回到 `1.0`。
+- `tests/material_library.rs` 新增中间静摩擦档 `static = 0.2`：30 步滑移距离严格介于 `static = 0.05` 与 `static = 0.9` 之间，确认比例连续而非二元开关；原 3 个静摩擦集成测试仍通过。
+
+### 26.3 基线对比（quick 模式，同机，各两次采样）
+
+| 基准 | 改动前 quick | 本次 quick | 说明 |
+|---|---|---:|---|
+| `narrowphase_box_pairs` (ms/iter) | 0.002 / 0.001 | 0.002 / 0.001 | 未触及路径，噪声带内 |
+| `narrowphase_face_clip_scratch` (ms/iter) | 0.006 / 0.006 | 0.006 / 0.005 | 未触及路径，噪声带内 |
+| `world_fall_n` (ms/step) | 0.024 / 0.023 | 0.027 / 0.018 | 默认材质场景，噪声较大；接触数 15、包络 `full=1, envelope=9` 不变 |
+| `world_stack_10` (ms/step) | 0.006 / 0.006 | 0.006 / 0.005 | 接触数 12 不变 |
+
+- 默认路径不依赖非默认静摩擦反馈，不承诺固定性能百分比；非默认材质的行为变化是有意结果。
+
+### 26.4 门禁
+
+- `cargo test` 全绿（647 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S27、`glam_parity`）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --edition 2024 --check` 无 diff（`solver.rs` 有仓库既有 fmt diff，因本阶段必须改其代码而一并格式化）；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、两轮 `bench --quick` 与 `git diff --check` 通过。
+- 仍不宣称与 C++ 或真实 `.hkx` 资产逐位等价；SDK 的圆形摩擦锥、角摩擦乘子与速度级静/动切换均未移植。

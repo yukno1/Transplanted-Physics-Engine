@@ -270,6 +270,24 @@ fn static_friction_extra_stops_small_slip_after_settling() {
 }
 
 #[test]
+fn intermediate_static_friction_gives_intermediate_slide() {
+    let (mut low_world, low_body) = settled_world(static_friction_library(0.05), true, 1);
+    let (mut mid_world, mid_body) = settled_world(static_friction_library(0.2), true, 1);
+    let (mut high_world, high_body) = settled_world(static_friction_library(0.9), true, 1);
+    inject_slip(&mut low_world, low_body);
+    inject_slip(&mut mid_world, mid_body);
+    inject_slip(&mut high_world, high_body);
+
+    let low_x = slip_distance(&mut low_world, low_body, 1, 30);
+    let mid_x = slip_distance(&mut mid_world, mid_body, 1, 30);
+    let high_x = slip_distance(&mut high_world, high_body, 1, 30);
+    assert!(
+        low_x > mid_x && mid_x > high_x,
+        "slide distances should be ordered by static friction: {low_x}, {mid_x}, {high_x}"
+    );
+}
+
+#[test]
 fn disabling_warm_starting_disables_static_friction_extra() {
     let (mut warm_world, warm_body) = settled_world(static_friction_library(0.9), true, 1);
     let (mut cold_world, cold_body) = settled_world(static_friction_library(0.9), false, 1);

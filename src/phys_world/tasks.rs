@@ -103,7 +103,8 @@ pub(crate) struct PreparedContactPoint {
     pub(crate) friction: f32,
     /// `max(static - dynamic, 0)` from this pair's materials.
     pub(crate) static_friction_extra: f32,
-    /// Last step's friction-RHS feedback (0 = saturated, 1 = free).
+    /// Last step's continuous friction-RHS feedback in `[0, 1]`
+    /// (0 = no effective friction, 1 = unsaturated).
     pub(crate) friction_fraction: f32,
     pub(crate) normal_impulse: f32,
     pub(crate) tangent_impulse_1: f32,
@@ -382,16 +383,18 @@ fn solve_island_chunk(
 ) -> Vec<IslandSolveResult> {
     let mut bodies = buffers.solver_bodies.to_vec();
     let mut contacts = buffers.contact_impulses.to_vec();
+    let mut friction_fractions = vec![0.0f32; buffers.contact_impulses.len()];
     let mut joints = buffers.joint_impulses.to_vec();
     let mut local = Vec::with_capacity(end - start);
 
     for (island_index, island) in islands.iter().enumerate().take(end).skip(start) {
         if !island.contacts.is_empty() {
-            solver.solve_contacts_subset(
+            solver.solve_contacts_subset_with_fractions(
                 &mut bodies,
                 buffers.constraints,
                 &island.contacts,
                 &mut contacts,
+                &mut friction_fractions,
                 delta_time,
             );
         }
@@ -408,6 +411,11 @@ fn solve_island_chunk(
             index: island_index,
             bodies: island.bodies.iter().map(|&i| (i, bodies[i])).collect(),
             contacts: island.contacts.iter().map(|&i| (i, contacts[i])).collect(),
+            friction_fractions: island
+                .contacts
+                .iter()
+                .map(|&i| (i, friction_fractions[i]))
+                .collect(),
             joints: island.joints.iter().map(|&i| (i, joints[i])).collect(),
         });
     }

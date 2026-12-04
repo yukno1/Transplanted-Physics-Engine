@@ -36,22 +36,6 @@ const RESTITUTION_FRICTION_EFF_MASS_FACTOR: f32 = 0.25;
 /// `hknpRestitutionModifier::s_contactRestingVelocityFactor`.
 const CONTACT_RESTING_VELOCITY_FACTOR: f32 = 1.0;
 
-/// Relative slack used to decide whether a solved friction impulse touched
-/// the box-cone clamp. Only affects the cached static-friction feedback.
-const FRICTION_SATURATION_EPSILON: f32 = 1e-6;
-
-/// `hknpStreamContactSolver::SolveState::m_frictionFraction` subset: `1` when
-/// the last step's friction impulses stayed inside the cone, `0` when clipped.
-fn friction_fraction_after_solve(contact: &ContactConstraint, impulse: &ContactImpulse) -> f32 {
-    let limit = contact.friction.max(0.0) * impulse.normal.max(0.0);
-    if limit <= 0.0 {
-        return 0.0;
-    }
-    let inside = limit * (1.0 - FRICTION_SATURATION_EPSILON);
-    let free = impulse.tangent_1.abs() < inside && impulse.tangent_2.abs() < inside;
-    if free { 1.0 } else { 0.0 }
-}
-
 impl World {
     /// Manifolds generated during the most recent step.
     pub fn last_manifold_count(&self) -> usize {
@@ -587,12 +571,16 @@ impl World {
             delta_time,
             dispatch,
         );
+        let mut friction_fractions = vec![0.0f32; constraints.len()];
         for result in results {
             for (index, body) in result.bodies {
                 solver_bodies[index] = body;
             }
             for (index, impulse) in result.contacts {
                 contact_impulses[index] = impulse;
+            }
+            for (index, fraction) in result.friction_fractions {
+                friction_fractions[index] = fraction;
             }
             for (index, impulse) in result.joints {
                 joint_impulses[index] = impulse;
@@ -613,14 +601,9 @@ impl World {
             }
         }
 
-        // Static friction feedback is the `m_frictionRhsMultiplier` subset:
-        // a row that solved inside its box cone keeps the extra friction for
-        // the next step, a clipped row drops back to dynamic friction only.
-        let friction_fractions: Vec<f32> = constraints
-            .iter()
-            .zip(contact_impulses.iter())
-            .map(|(constraint, impulse)| friction_fraction_after_solve(constraint, impulse))
-            .collect();
+        // Static friction feedback is the continuous `m_frictionRhsMultiplier`
+        // subset exported by the solver: 1 for an unsaturated row, 0 for a row
+        // with no effective friction, and the clipping ratio in between.
         if self.cinfo.enable_warm_starting {
             self.contact_cache.replace(
                 contact_keys
@@ -829,6 +812,8 @@ pub(crate) struct IslandSolveResult {
     pub(crate) index: usize,
     pub(crate) bodies: Vec<(usize, SolverBody)>,
     pub(crate) contacts: Vec<(usize, ContactImpulse)>,
+    /// Continuous `m_frictionRhsMultiplier` feedback, indexed like `contacts`.
+    pub(crate) friction_fractions: Vec<(usize, f32)>,
     pub(crate) joints: Vec<(usize, JointImpulse)>,
 }
 

@@ -37,7 +37,8 @@ pub(crate) struct ContactKey {
 struct CachedContact {
     key: ContactKey,
     impulse: ContactImpulse,
-    /// Last step's `m_frictionRhsMultiplier` subset (0 = saturated, 1 = free).
+    /// Last step's continuous `m_frictionRhsMultiplier` subset in `[0, 1]`
+    /// (0 = no effective friction, 1 = unsaturated).
     friction_fraction: f32,
 }
 

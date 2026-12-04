@@ -44,8 +44,9 @@
 //! deactivation, and the SDK's determinism-check instrumentation. The
 //! restitution velocity offset ([`ContactConstraint::restitution_velocity`])
 //! and the friction effective-mass scale arrive from the world's material
-//! library (see `phys_body::material`); static/dynamic friction switching is
-//! not ported. Multi-point manifolds are already handled (each manifold point
+//! library (see `phys_body::material`); static/dynamic friction switching is a
+//! cached-coefficient subset (see `phys_world::cache`), not a velocity-level
+//! switch. Multi-point manifolds are already handled (each manifold point
 //! becomes its own row).
 
 use crate::base_math::{Mat3, Mat3Ext, Vec4, Vec4Ext};
@@ -362,8 +363,48 @@ impl Solver {
         impulses: &mut [ContactImpulse],
         delta_time: f32,
     ) -> SolverStats {
+        self.solve_contacts_subset_inner(bodies, contacts, subset, impulses, None, delta_time)
+    }
+
+    /// Solve contacts and additionally export each row's continuous friction
+    /// feedback fraction (`hknpStreamContactSolver::SolveState::m_frictionFraction`
+    /// subset). `fractions` is indexed like `contacts`; the value is `0` for a
+    /// row with no effective friction and otherwise `min(1, limit / raw)`
+    /// against the pre-clamp box-cone impulse.
+    pub(crate) fn solve_contacts_subset_with_fractions(
+        &self,
+        bodies: &mut [SolverBody],
+        contacts: &[ContactConstraint],
+        subset: &[usize],
+        impulses: &mut [ContactImpulse],
+        fractions: &mut [f32],
+        delta_time: f32,
+    ) -> SolverStats {
+        debug_assert!(fractions.len() >= contacts.len());
+        self.solve_contacts_subset_inner(
+            bodies,
+            contacts,
+            subset,
+            impulses,
+            Some(fractions),
+            delta_time,
+        )
+    }
+
+    fn solve_contacts_subset_inner(
+        &self,
+        bodies: &mut [SolverBody],
+        contacts: &[ContactConstraint],
+        subset: &[usize],
+        impulses: &mut [ContactImpulse],
+        mut fractions: Option<&mut [f32]>,
+        delta_time: f32,
+    ) -> SolverStats {
         debug_assert!(delta_time >= 0.0 && delta_time.is_finite());
         debug_assert!(impulses.len() >= contacts.len());
+        if let Some(fractions) = &mut fractions {
+            fractions.fill(0.0);
+        }
 
         let bias_scale = if delta_time > 0.0 {
             self.settings.baumgarte / delta_time
@@ -439,9 +480,12 @@ impl Solver {
 
                 // Tangential friction along both basis vectors, clamped by the
                 // accumulated normal impulse (box friction cone).
+                let mut friction_fraction = 0.0;
                 if contact.friction > 0.0 && next > 0.0 {
                     let (tangent_1, tangent_2) = contact_tangents(normal);
                     let max_friction = contact.friction * next;
+                    let mut raw_max = 0.0f32;
+                    let mut raw_finite = true;
                     for (slot, tangent) in [
                         (&mut accumulated.tangent_1, tangent_1),
                         (&mut accumulated.tangent_2, tangent_2),
@@ -457,14 +501,29 @@ impl Solver {
                         let relative =
                             velocity_at(bodies, body_a, point) - velocity_at(bodies, body_b, point);
                         let previous = *slot;
-                        let next = (previous - relative.dot3(tangent) / tangent_mass)
-                            .clamp(-max_friction, max_friction);
+                        let raw = previous - relative.dot3(tangent) / tangent_mass;
+                        let next = raw.clamp(-max_friction, max_friction);
+                        if raw.is_finite() {
+                            raw_max = raw_max.max(raw.abs());
+                        } else {
+                            raw_finite = false;
+                        }
                         let delta = next - previous;
                         *slot = next;
                         if delta != 0.0 {
                             apply_impulses(bodies, body_a, body_b, point, tangent * delta);
                         }
                     }
+                    friction_fraction = if max_friction <= 0.0 || !raw_finite {
+                        0.0
+                    } else if raw_max <= max_friction {
+                        1.0
+                    } else {
+                        (max_friction / raw_max).clamp(0.0, 1.0)
+                    };
+                }
+                if let Some(fractions) = &mut fractions {
+                    fractions[index] = friction_fraction;
                 }
 
                 impulses[index] = accumulated;
@@ -539,14 +598,8 @@ mod tests {
             ),
             SolverBody::static_body(Vec4::ZERO),
         ];
-        let contact = ContactConstraint::new(
-            0,
-            1,
-            Vec4::Y,
-            Vec4::from_xyz(0.0, 0.5, 0.0),
-            0.1,
-            0.5,
-        );
+        let contact =
+            ContactConstraint::new(0, 1, Vec4::Y, Vec4::from_xyz(0.0, 0.5, 0.0), 0.1, 0.5);
         (bodies, contact)
     }
 
@@ -569,6 +622,88 @@ mod tests {
     }
 
     #[test]
+    fn continuous_friction_fraction_tracks_box_cone_saturation() {
+        let solver = Solver::default();
+        let indices = [0usize];
+
+        // A resting contact with no tangential demand is unsaturated.
+        let (mut bodies, contact) = ground_and_falling();
+        let mut impulses = vec![ContactImpulse::default(); 1];
+        let mut fractions = vec![-1.0; 1];
+        solver.solve_contacts_subset_with_fractions(
+            &mut bodies,
+            &[contact],
+            &indices,
+            &mut impulses,
+            &mut fractions,
+            1.0 / 60.0,
+        );
+        assert_eq!(fractions[0], 1.0);
+
+        // A large tangential velocity clips the box cone; the exported
+        // fraction is the clipping ratio, not a binary saturated flag.
+        let (mut bodies, mut contact) = ground_and_falling();
+        bodies[0].linear_velocity = Vec4::from_xyz(1.0, -1.0, 0.0);
+        contact.friction = 0.1;
+        let mut impulses = vec![ContactImpulse::default(); 1];
+        let mut fractions = vec![-1.0; 1];
+        solver.solve_contacts_subset_with_fractions(
+            &mut bodies,
+            &[contact],
+            &indices,
+            &mut impulses,
+            &mut fractions,
+            1.0 / 60.0,
+        );
+        assert!(
+            fractions[0] > 0.0 && fractions[0] < 1.0,
+            "fraction {}",
+            fractions[0]
+        );
+        let limit = contact.friction * impulses[0].normal;
+        assert!(impulses[0].tangent_1.abs() <= limit);
+        assert!(impulses[0].tangent_2.abs() <= limit);
+
+        // No friction coefficient means no feedback extra.
+        let (mut bodies, mut contact) = ground_and_falling();
+        bodies[0].linear_velocity = Vec4::from_xyz(1.0, -1.0, 0.0);
+        contact.friction = 0.0;
+        let mut impulses = vec![ContactImpulse::default(); 1];
+        let mut fractions = vec![-1.0; 1];
+        solver.solve_contacts_subset_with_fractions(
+            &mut bodies,
+            &[contact],
+            &indices,
+            &mut impulses,
+            &mut fractions,
+            1.0 / 60.0,
+        );
+        assert_eq!(fractions[0], 0.0);
+    }
+
+    #[test]
+    fn continuous_friction_fraction_is_produced_without_warm_starting() {
+        let solver = Solver::new(SolverSettings {
+            warm_starting: false,
+            ..SolverSettings::default()
+        });
+        let (mut bodies, mut contact) = ground_and_falling();
+        bodies[0].linear_velocity = Vec4::from_xyz(1.0, -1.0, 0.0);
+        contact.friction = 0.1;
+        let mut impulses = vec![ContactImpulse::default(); 1];
+        let mut fractions = vec![-1.0; 1];
+        solver.solve_contacts_subset_with_fractions(
+            &mut bodies,
+            &[contact],
+            &[0],
+            &mut impulses,
+            &mut fractions,
+            1.0 / 60.0,
+        );
+        assert!(fractions[0] > 0.0 && fractions[0] < 1.0);
+    }
+
+    #[test]
     fn warm_start_impulses_are_reused() {
         // Resting contact: no penetration, approaching at the per-step gravity
         // delta so the required impulse is 0.1 N·s.
@@ -582,14 +717,8 @@ mod tests {
             ),
             SolverBody::static_body(Vec4::ZERO),
         ];
-        let contact = ContactConstraint::new(
-            0,
-            1,
-            Vec4::Y,
-            Vec4::from_xyz(0.0, 0.5, 0.0),
-            0.0,
-            0.0,
-        );
+        let contact =
+            ContactConstraint::new(0, 1, Vec4::Y, Vec4::from_xyz(0.0, 0.5, 0.0), 0.0, 0.0);
         let solver = Solver::default();
         let mut impulses = vec![ContactImpulse::default(); 1];
         solver.solve_with_impulses(&mut bodies, &[contact], &mut impulses, 1.0 / 60.0);
@@ -619,14 +748,8 @@ mod tests {
             ),
             SolverBody::static_body(Vec4::ZERO),
         ];
-        let contact = ContactConstraint::new(
-            0,
-            1,
-            Vec4::Y,
-            Vec4::from_xyz(0.0, 0.5, 0.0),
-            0.0,
-            0.0,
-        );
+        let contact =
+            ContactConstraint::new(0, 1, Vec4::Y, Vec4::from_xyz(0.0, 0.5, 0.0), 0.0, 0.0);
         let mut solver = Solver::default();
         solver.settings.warm_starting = false;
         let mut impulses = vec![ContactImpulse {
@@ -665,22 +788,8 @@ mod tests {
             SolverBody::static_body(Vec4::from_xyz(5.0, 0.0, 0.0)),
         ];
         let contacts = [
-            ContactConstraint::new(
-                0,
-                1,
-                Vec4::Y,
-                Vec4::from_xyz(0.0, 0.5, 0.0),
-                0.1,
-                0.5,
-            ),
-            ContactConstraint::new(
-                2,
-                3,
-                Vec4::Y,
-                Vec4::from_xyz(5.0, 0.5, 0.0),
-                0.1,
-                0.5,
-            ),
+            ContactConstraint::new(0, 1, Vec4::Y, Vec4::from_xyz(0.0, 0.5, 0.0), 0.1, 0.5),
+            ContactConstraint::new(2, 3, Vec4::Y, Vec4::from_xyz(5.0, 0.5, 0.0), 0.1, 0.5),
         ];
         let mut impulses = vec![ContactImpulse::default(); 2];
         let stats = Solver::default().solve_contacts_subset(
@@ -709,14 +818,8 @@ mod tests {
             ),
             SolverBody::static_body(Vec4::ZERO),
         ];
-        let contact = ContactConstraint::new(
-            0,
-            1,
-            Vec4::Y,
-            Vec4::from_xyz(0.0, 0.5, 0.0),
-            0.1,
-            0.5,
-        );
+        let contact =
+            ContactConstraint::new(0, 1, Vec4::Y, Vec4::from_xyz(0.0, 0.5, 0.0), 0.1, 0.5);
         let mut impulses = vec![ContactImpulse::default(); 1];
         Solver::default().solve_with_impulses(&mut bodies, &[contact], &mut impulses, 1.0 / 60.0);
         let impulse = impulses[0];
@@ -757,17 +860,10 @@ mod tests {
                 Vec4::ZERO,
             ),
         ];
-        let contact = ContactConstraint::new(
-            0,
-            1,
-            Vec4::Y,
-            Vec4::from_xyz(0.0, 0.5, 0.0),
-            0.02,
-            0.0,
-        );
+        let contact =
+            ContactConstraint::new(0, 1, Vec4::Y, Vec4::from_xyz(0.0, 0.5, 0.0), 0.02, 0.0);
         Solver::default().solve(&mut bodies, &[contact], 1.0 / 60.0);
-        let relative =
-            (bodies[0].linear_velocity - bodies[1].linear_velocity).dot3(Vec4::Y);
+        let relative = (bodies[0].linear_velocity - bodies[1].linear_velocity).dot3(Vec4::Y);
         assert!(relative >= -1e-3, "relative normal velocity {relative}");
     }
 
@@ -783,14 +879,8 @@ mod tests {
             ),
             SolverBody::static_body(Vec4::ZERO),
         ];
-        let contact = ContactConstraint::new(
-            0,
-            1,
-            Vec4::Y,
-            Vec4::from_xyz(0.0, 0.5, 0.0),
-            0.1,
-            0.5,
-        );
+        let contact =
+            ContactConstraint::new(0, 1, Vec4::Y, Vec4::from_xyz(0.0, 0.5, 0.0), 0.1, 0.5);
         Solver::default().solve(&mut bodies, &[contact], 1.0 / 60.0);
         assert!(bodies[0].linear_velocity.x.abs() < 3.0);
         assert!(bodies[0].linear_velocity.y >= -1e-3);
@@ -802,14 +892,8 @@ mod tests {
             SolverBody::static_body(Vec4::from_xyz(0.0, 1.0, 0.0)),
             SolverBody::static_body(Vec4::ZERO),
         ];
-        let contact = ContactConstraint::new(
-            0,
-            1,
-            Vec4::Y,
-            Vec4::from_xyz(0.0, 0.5, 0.0),
-            0.1,
-            0.5,
-        );
+        let contact =
+            ContactConstraint::new(0, 1, Vec4::Y, Vec4::from_xyz(0.0, 0.5, 0.0), 0.1, 0.5);
         Solver::default().solve(&mut bodies, &[contact], 1.0 / 60.0);
         assert_eq!(bodies[0].linear_velocity, Vec4::ZERO);
         assert_eq!(bodies[1].linear_velocity, Vec4::ZERO);
