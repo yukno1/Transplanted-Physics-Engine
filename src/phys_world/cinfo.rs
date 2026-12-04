@@ -49,6 +49,12 @@ pub struct WorldCinfo {
     pub sleeping_angular_threshold: f32,
     /// Whether contact impulses are warm started across steps (default true).
     pub enable_warm_starting: bool,
+    /// Whether neighbour-contact welding is applied after narrow phase
+    /// (default false). When enabled, manifolds sharing a master body are
+    /// checked against the combined material welding tolerance and their
+    /// normals may be unified to smooth adjacent surface tiles. The default
+    /// false keeps every existing trajectory bit-identical.
+    pub enable_contact_welding: bool,
     /// Whether a trigger pair that exits and re-enters in the same step emits
     /// `TriggerStatus::Updated` (`m_raiseTriggerUpdatedEvents`, default false).
     pub raise_trigger_updated_events: bool,
@@ -144,6 +150,7 @@ impl Default for WorldCinfo {
             sleeping_linear_threshold: 0.1,
             sleeping_angular_threshold: 0.1,
             enable_warm_starting: true,
+            enable_contact_welding: false,
             raise_trigger_updated_events: false,
             expected_delta_time: 1.0 / 30.0,
         }
@@ -235,6 +242,13 @@ impl WorldCinfo {
         self
     }
 
+    /// Enable or disable neighbour-contact welding.
+    #[must_use]
+    pub fn with_contact_welding(mut self, enabled: bool) -> Self {
+        self.enable_contact_welding = enabled;
+        self
+    }
+
     /// Enable or disable same-step trigger `Updated` events.
     #[must_use]
     pub fn with_raise_trigger_updated_events(mut self, enabled: bool) -> Self {
@@ -270,6 +284,7 @@ mod tests {
         assert!((cinfo.sleeping_linear_threshold - 0.1).abs() < 1e-6);
         assert!((cinfo.sleeping_angular_threshold - 0.1).abs() < 1e-6);
         assert!(cinfo.enable_warm_starting);
+        assert!(!cinfo.enable_contact_welding);
         assert!(!cinfo.raise_trigger_updated_events);
         assert!((cinfo.expected_delta_time - 1.0 / 30.0).abs() < 1e-6);
     }
@@ -287,6 +302,7 @@ mod tests {
             .with_sleeping(true)
             .with_sleeping_settings(1.0, 0.2, 0.3)
             .with_warm_starting(false)
+            .with_contact_welding(true)
             .with_raise_trigger_updated_events(true);
         assert_eq!(cinfo.name.as_deref(), Some("test"));
         assert_eq!(cinfo.body_buffer_capacity, 10);
@@ -298,6 +314,7 @@ mod tests {
         assert!((cinfo.sleeping_linear_threshold - 0.2).abs() < 1e-6);
         assert!((cinfo.sleeping_angular_threshold - 0.3).abs() < 1e-6);
         assert!(!cinfo.enable_warm_starting);
+        assert!(cinfo.enable_contact_welding);
         assert!(cinfo.raise_trigger_updated_events);
     }
 

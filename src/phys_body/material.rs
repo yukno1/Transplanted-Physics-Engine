@@ -7,17 +7,21 @@
 //!
 //! | Rust item | Original C++ | Notes |
 //! |---|---|---|
-//! | [`Material`] | `hknpMaterial` | friction/restitution values + combine policies only |
+//! | [`Material`] | `hknpMaterial` | friction/restitution/welding tolerance values + combine policies |
 //! | [`MaterialLibrary`] | `hknpMaterialLibrary` | id-indexed storage; the four `PRESET_*` ids are pre-populated |
 //! | [`combine_values`] | `hknpMaterial_getCombinedMaterialValue` | policy priority + tie-break + arithmetic, faithfully ported |
 //!
 //! # Deviations from the SDK
 //!
-//! - Surface velocity, trigger types, mass changer, soft contacts, impulse
-//!   clipping and welding tolerance are not ported (their modifiers/engine
-//!   paths do not exist here). The four `PRESET_*` materials therefore share
-//!   the default values, but all four ids remain valid so existing body
-//!   cinfo ids keep resolving.
+//! - Surface velocity, trigger types, mass changer, soft contacts and impulse
+//!   clipping are not ported (their modifiers/engine paths do not exist here).
+//!   The four `PRESET_*` materials therefore share the default values, but all
+//!   four ids remain valid so existing body cinfo ids keep resolving.
+//! - [`Material::welding_tolerance`] is the SDK `m_weldingTolerance` value
+//!   (default `0.05`, combined with `MAX`). It is only consumed when contact
+//!   welding is explicitly enabled on the world; the opt-in neighbor-welding
+//!   subset lives in `phys_collide::welding` and does not traverse composite
+//!   shape leaves.
 //! - The combine-policy priority table (`hknpGlobals::getMaterialCombinePolicyPriority`)
 //!   ships all-zero in the SDK; priorities are kept as a constant here. With
 //!   equal priorities the tie-break takes the numerically larger policy
@@ -84,6 +88,9 @@ pub struct Material {
     /// Restitution combine policy (`m_restitutionCombinePolicy`, default
     /// `COMBINE_MAX`).
     pub restitution_combine_policy: CombinePolicy,
+    /// Welding tolerance (`m_weldingTolerance`, default `0.05`). Combined
+    /// with `MAX`; consumed only when contact welding is opted in.
+    pub welding_tolerance: f32,
     /// User data, not used by the engine (`m_userData`).
     pub user_data: u64,
 }
@@ -96,6 +103,7 @@ impl Default for Material {
             restitution: 0.0,
             friction_combine_policy: CombinePolicy::Min,
             restitution_combine_policy: CombinePolicy::Max,
+            welding_tolerance: 0.05,
             user_data: 0,
         }
     }
@@ -109,6 +117,7 @@ impl Material {
         restitution: 0.0,
         friction_combine_policy: CombinePolicy::Min,
         restitution_combine_policy: CombinePolicy::Max,
+        welding_tolerance: 0.05,
         user_data: 0,
     };
 
@@ -144,6 +153,13 @@ impl Material {
     #[must_use]
     pub fn with_restitution_combine_policy(mut self, policy: CombinePolicy) -> Self {
         self.restitution_combine_policy = policy;
+        self
+    }
+
+    /// Set the welding tolerance (`hknpMaterial::m_weldingTolerance`).
+    #[must_use]
+    pub fn with_welding_tolerance(mut self, tolerance: f32) -> Self {
+        self.welding_tolerance = tolerance;
         self
     }
 }
@@ -211,6 +227,15 @@ pub fn combined_restitution(material_a: &Material, material_b: &Material) -> f32
         material_b.restitution,
         material_b.restitution_combine_policy,
     )
+}
+
+/// Combined welding tolerance of two materials
+/// (`hknpMaterial::getCombinedWeldingTolerance`): the maximum of both values,
+/// independent of the friction/restitution combine policies.
+pub fn combined_welding_tolerance(material_a: &Material, material_b: &Material) -> f32 {
+    material_a
+        .welding_tolerance
+        .max(material_b.welding_tolerance)
 }
 
 /// Id-indexed material storage (`hknpMaterialLibrary` subset).
@@ -386,6 +411,25 @@ mod tests {
         // Min policy on friction: min(0.5, 0.5) == 0.5 keeps legacy behaviour.
         assert_eq!(combined_dynamic_friction(&material, &material), 0.5);
         assert_eq!(combined_restitution(&material, &material), 0.0);
+    }
+
+    #[test]
+    fn welding_tolerance_defaults_and_combines_with_max() {
+        let default = Material::DEFAULT;
+        assert_eq!(default.welding_tolerance, 0.05);
+        assert_eq!(Material::default().welding_tolerance, 0.05);
+        assert_eq!(combined_welding_tolerance(&default, &default), 0.05);
+
+        let small = default.with_welding_tolerance(0.01);
+        let large = default.with_welding_tolerance(0.2);
+        assert_eq!(small.welding_tolerance, 0.01);
+        assert_eq!(combined_welding_tolerance(&small, &large), 0.2);
+        assert_eq!(combined_welding_tolerance(&large, &small), 0.2);
+
+        // The new field is additive: friction/restitution combinations stay put.
+        assert_eq!(combined_dynamic_friction(&large, &default), 0.5);
+        assert_eq!(combined_static_friction(&large, &default), 0.5);
+        assert_eq!(combined_restitution(&large, &default), 0.0);
     }
 
     #[test]

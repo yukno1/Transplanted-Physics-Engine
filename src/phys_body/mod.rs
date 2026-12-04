@@ -49,7 +49,7 @@ pub use body::{Body, BodyCinfo};
 pub use body_manager::BodyManager;
 pub use material::{
     CombinePolicy, Material, MaterialLibrary, combine_values, combined_dynamic_friction,
-    combined_restitution, combined_static_friction,
+    combined_restitution, combined_static_friction, combined_welding_tolerance,
 };
 pub use motion::{Motion, inverse_inertia_is_diagonal, world_inverse_inertia_from_mass_properties};
 pub use motion_manager::MotionManager;

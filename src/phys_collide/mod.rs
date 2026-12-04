@@ -47,6 +47,7 @@ pub mod manifold;
 pub mod narrowphase;
 pub mod query;
 pub mod shape_cast;
+pub(crate) mod welding;
 
 pub(crate) mod support;
 

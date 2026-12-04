@@ -966,6 +966,7 @@ CI：当前**未配置**（仓库内无 `.github/`），上述检查需在本地
 - [x] 后续子集（face-clip 中间缓冲 scratch 化，2026-12-03）：`polytope_faces_into` + 各形状 `write_*_faces_into` 复用面槽；`FaceClipScratch` 按线程复用世界面、裁剪 ping-pong/dedup、点列表与缩减索引，公开 API 与数值顺序不变；新增 cylinder-box 隔离基准与新旧路径逐位等价测试，详见 `docs/performance-baseline.md` §24
 - [x] 后续子集（静摩擦接入，2026-12-04）：`Material.static_friction` 按 MAX 合成后的 extra 存进接触缓存，行构建按上一步摩擦是否饱和决定叠加；默认材质 extra 为 0，`GOLDEN_TRACE_30` 与既有材质/restitution 测试逐位不变；新增静置后小滑移对比、warm start 关闭与 1/4 线程逐位测试，详见 `docs/performance-baseline.md` §25
 - [x] 后续子集（连续摩擦 multiplier，2026-12-04）：求解器新增 crate-private 摩擦比例旁路输出，缓存反馈由 0/1 改为线性盒式锥裁剪比例 `[0, 1]`；`Solver`/`ContactImpulse` 公共签名不变，默认材质 extra 为 0 逐位不变；新增求解器比例、世界缓存恢复与中间静摩擦滑移测试，详见 `docs/performance-baseline.md` §26
+- [x] 后续子集（接触焊接 neighbor welding 降维子集，2026-12-04）：`Material.welding_tolerance` 按 MAX 合成；crate-private `phys_collide::welding` 按 master body 分组焊接邻流形法线并逐点重投影；`WorldCinfo::with_contact_welding` opt-in，默认关闭且 `GOLDEN_TRACE_30` 逐位不变；新增小/大台阶、零容差、1/4 线程逐位测试，详见 `docs/performance-baseline.md` §27（无 mesh 叶子遍历/motion welding，不宣称与原版逐位等价）
 - [ ] 后续：packfile 正文仍需外部 `hkCompatFormats.dll` 或等效转换器（源码分发内无解析器），真实 `.hkx` 资产与 DLL 转换结果等价性未验证；真实 VDB 流/可视化、`hknpSolverData` block-stream 内存级直写、`RayCasting` 独立刚体路线（SDK 无此类）仍未移植；形状质量属性附加信号与完整 `hknpMassDistribution` 仍缺真实资产 golden 校验；SDK 二进制 `hknpShapeKey` 位布局、GSK 内部实现与 `hkgpConvexHull` 随机简化/布尔运算未移植；C++ 黄金轨迹仍未验证，本子集不宣称与 C++ 或真实资产逐位等价。SIMD 路线：已评估不采用自研 SIMD 后端，数学层依赖 glam（x86_64 上内部 SSE2），仅个别 Ext 辅助被基准证明为热点且过 `glam_parity` 位级门后再局部优化（见 `docs/performance-baseline.md` §11）
 
 仓库现状（2026-11-25）：

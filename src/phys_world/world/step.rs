@@ -4,11 +4,17 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::base_math::{Mat3, Vec4, Vec4Ext};
+use crate::phys_body::Material;
 use crate::phys_body::Motion;
 use crate::phys_body::material::{
-    combined_dynamic_friction, combined_restitution, static_friction_extra,
+    combined_dynamic_friction, combined_restitution, combined_welding_tolerance,
+    static_friction_extra,
 };
 use crate::phys_collide::BroadPhaseRunStats;
+use crate::phys_collide::welding::{
+    WeldCandidate, apply_modified_normal as weld_apply_normal, weld_group,
+};
+use crate::phys_shape::convex_radius_of;
 use crate::phys_solver::{
     ContactConstraint, ContactImpulse, JointConstraint, JointImpulse, SolverBody, contact_tangents,
 };
@@ -47,6 +53,12 @@ impl World {
         self.last_contact_count
     }
 
+    /// Manifolds whose normals were unified by neighbour welding during the
+    /// most recent step (always 0 unless contact welding is enabled).
+    pub fn last_welded_manifold_count(&self) -> usize {
+        self.last_welded_manifold_count
+    }
+
     /// Cumulative broad-phase rebuild path counters for the shared scratch.
     pub fn broad_phase_stats(&self) -> BroadPhaseRunStats {
         self.broad_phase_scratch.stats()
@@ -67,6 +79,108 @@ impl World {
     pub fn clear_contact_cache(&mut self) {
         self.contact_cache.clear();
         self.restitution_cache.clear();
+    }
+
+    /// Apply the opt-in neighbour-contact welding pass.
+    ///
+    /// Manifolds sharing the lower pair id `body_a` form one SDK-style master
+    /// group. The master's face normal is approximated by the manifold normal
+    /// of the deepest contact (no composite leaves / shape keys exist here),
+    /// and the weld tolerance is the pair's combined material tolerance
+    /// clamped to the collision tolerance (a stand-in for the SDK's cached
+    /// half-precision `maximumPenetration`). Disabled by default; no work is
+    /// done and no manifold is touched when the flag is off.
+    fn weld_contact_manifolds(&self, contacts: &mut [ContactManifold]) -> usize {
+        if !self.cinfo.enable_contact_welding {
+            return 0;
+        }
+        let mut groups: HashMap<BodyId, Vec<usize>> = HashMap::new();
+        for (index, contact) in contacts.iter().enumerate() {
+            if contact.manifold.points.is_empty() {
+                continue;
+            }
+            groups.entry(contact.body_a).or_default().push(index);
+        }
+        // Deterministic group order: sort master ids instead of relying on
+        // HashMap iteration order.
+        let mut masters: Vec<BodyId> = groups.keys().copied().collect();
+        masters.sort();
+
+        let mut welded_total = 0usize;
+        for master in masters {
+            let indices = &groups[&master];
+            if indices.len() < 2 {
+                continue;
+            }
+            // Master face normal: the normal of the deepest contact, matching
+            // the SDK's preference for surface manifolds as masters.
+            let master_normal = indices
+                .iter()
+                .copied()
+                .min_by(|&a, &b| {
+                    contacts[a]
+                        .manifold
+                        .minimum_distance()
+                        .total_cmp(&contacts[b].manifold.minimum_distance())
+                        .then_with(|| a.cmp(&b))
+                })
+                .map(|index| contacts[index].manifold.normal)
+                .unwrap_or(Vec4::Y);
+            let master_radius = self
+                .bodies
+                .get(master)
+                .map(|body| convex_radius_of(body.shape.as_ref()))
+                .unwrap_or(0.0);
+
+            let mut candidates = Vec::with_capacity(indices.len());
+            let mut tolerance = self.cinfo.collision_tolerance;
+            for &index in indices {
+                let contact = &contacts[index];
+                let material_a = self
+                    .bodies
+                    .get(contact.body_a)
+                    .map(|body| self.material_library.get(body.material_id))
+                    .unwrap_or(Material::DEFAULT);
+                let material_b = self
+                    .bodies
+                    .get(contact.body_b)
+                    .map(|body| self.material_library.get(body.material_id))
+                    .unwrap_or(Material::DEFAULT);
+                tolerance = tolerance.min(combined_welding_tolerance(&material_a, &material_b));
+                // The SDK uses the GSK position; the deepest contact point is
+                // the closest available stand-in in this manifold format.
+                let anchor = contact
+                    .manifold
+                    .points
+                    .iter()
+                    .min_by(|a, b| a.distance.total_cmp(&b.distance))
+                    .map(|point| point.position)
+                    .unwrap_or(Vec4::ZERO);
+                candidates.push(WeldCandidate {
+                    manifold_index: index,
+                    body_a: contact.body_a,
+                    body_b: contact.body_b,
+                    normal: contact.manifold.normal,
+                    anchor,
+                    triangle_normal: master_normal,
+                    radius_a: master_radius,
+                    welded: false,
+                    welded_normal: contact.manifold.normal,
+                });
+            }
+
+            welded_total += weld_group(&mut candidates, tolerance.max(0.0));
+            for candidate in &candidates {
+                if candidate.welded {
+                    weld_apply_normal(
+                        &mut contacts[candidate.manifold_index].manifold,
+                        candidate.welded_normal,
+                        candidate.radius_a,
+                    );
+                }
+            }
+        }
+        welded_total
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -366,8 +480,11 @@ impl World {
         );
 
         let candidates = self.contact_candidates_scratch();
-        let contacts =
+        let mut contacts =
             collect_contacts_with_dispatch(&candidates, self.cinfo.collision_tolerance, dispatch);
+        // Opt-in welding runs before modifiers/hooks so every downstream
+        // stage observes the welded normals and reprojected contact points.
+        self.last_welded_manifold_count = self.weld_contact_manifolds(&mut contacts);
         // Trigger overlap transitions are collected from broad-phase AABBs and
         // emitted before contact rows are built; subscribers cannot mutate the
         // world, so ordering relative to the solver is stable.

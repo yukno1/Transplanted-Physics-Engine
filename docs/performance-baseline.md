@@ -973,3 +973,35 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 - `cargo test` 全绿（647 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S27、`glam_parity`）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --edition 2024 --check` 无 diff（`solver.rs` 有仓库既有 fmt diff，因本阶段必须改其代码而一并格式化）；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、两轮 `bench --quick` 与 `git diff --check` 通过。
 - 仍不宣称与 C++ 或真实 `.hkx` 资产逐位等价；SDK 的圆形摩擦锥、角摩擦乘子与速度级静/动切换均未移植。
+
+
+## 27. 接触焊接（neighbor welding 降维子集，opt-in）
+
+### 27.1 落地范围
+
+- `src/phys_body/material.rs` 新增 `Material::welding_tolerance`（`m_weldingTolerance`，默认 `0.05`）与 `with_welding_tolerance`；`combined_welding_tolerance` 按 `hknpMaterial::getCombinedWeldingTolerance` 取 `MAX`，与摩擦/restitution 组合策略无关。
+- 新增 crate-private `src/phys_collide/welding.rs`：`WeldCandidate` + `weld_group` 按 `body_a`/锚点位级排序，`i<j` 配对；锚点高于主平面超过容差则跳过，避免焊接未受主面遮蔽的点；三法线选择（候选法线 / 面法线 / 主法线）对应 `hknpNeighborWeldingUtil::neighborWeld`。`apply_modified_normal` 直译 `_applyModifiedNormal` 的 `offsetDistance=false`、`radiusB=0` 分支，逐点从旧平面回退到主表面再落回新平面，法线 XYZ 逐位相等时早退。
+- `src/phys_world/cinfo.rs` 新增 `enable_contact_welding`（默认 false）与 `with_contact_welding`；`src/phys_world/world/step.rs` 在窄相之后、modifier/hook 之前按 `body_a` 分组调用焊接，结果写回流形。`World::last_welded_manifold_count()` 报告上一步被焊接的流形数（关闭时恒 0）。
+- 降维边界：窄相只有凸-凸、每对一个 `Manifold`，因此没有 mesh 三角形叶子、shape key 与 GSK 缓存；主面法线用组内最深接触法线近似，锚点用最深接触点近似，`maximumPenetration` 用 `collision_tolerance` 作上界。不做 motion welding、三角形/边特化与 TOI ghost plane；`Manifold`/`ContactPoint` 公共字段类型不变。
+
+### 27.2 行为与逐位一致性
+
+- 默认关闭时完全跳过焊接分支，新增材质字段也不参与建行；`GOLDEN_TRACE_30`、S1–S27、`glam_parity` 与既有材质/restitution/摩擦测试未变。
+- 新增 5 个集成测试 `tests/contact_welding.rs`：默认关闭、`0.01 m` 小台阶焊接 `≥1` 个邻流形而 `0.5 m` 大台阶不焊接、零容差不焊接、1/4 线程焊接轨迹逐位一致、默认世界 snapshot 逐位稳定。
+- 新增 6 个焊接模块单测与 1 个材质单测：法线相等早退、`_applyModifiedNormal` 逐式对照、主表面保持、容差边界、输入顺序无关的确定性、非有限法线与负容差防护。
+
+### 27.3 基线对比（quick 模式，同机，改动前后各两次采样）
+
+| 基准 | 改动前 quick | 本次 quick | 说明 |
+|---|---|---:|---|
+| `narrowphase_box_pairs` (ms/iter) | 0.002 / 0.001 | 0.002 / 0.002 | 未触及路径，噪声带内 |
+| `narrowphase_face_clip_scratch` (ms/iter) | 0.006 / 0.006 | 0.006 / 0.005 | 未触及路径，噪声带内 |
+| `world_fall_n` (ms/step) | 0.024 / 0.021 | 0.027 / 0.020 | 默认关闭，噪声较大；接触数 15、包络 `full=1, envelope=9` 不变 |
+| `world_stack_10` (ms/step) | 0.006 / 0.006 | 0.007 / 0.006 | 接触数 12 不变 |
+
+- 默认关闭路径不新增每步工作，不承诺固定性能百分比；开启焊接时的行为变化是有意结果。
+
+### 27.4 门禁
+
+- `cargo test` 全绿（654 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S27、`glam_parity`）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --edition 2024 --check` 无 diff；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、两轮 `bench --quick` 与 `git diff --check` 通过。
+- 仍不宣称与 C++ 或真实 `.hkx` 资产逐位等价；SDK 的 mesh 内部边焊接、motion/triangle welding 与 block-stream Jacobian 缓存焊接均未移植。

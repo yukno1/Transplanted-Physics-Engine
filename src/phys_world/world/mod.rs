@@ -169,6 +169,9 @@ pub struct World {
     last_delta_time: f32,
     last_manifold_count: usize,
     last_contact_count: usize,
+    /// Manifolds whose normals were unified by the opt-in neighbour welding
+    /// pass during the most recent step (0 when welding is disabled).
+    last_welded_manifold_count: usize,
 }
 
 impl fmt::Debug for World {
@@ -217,6 +220,10 @@ impl fmt::Debug for World {
             .field("last_delta_time", &self.last_delta_time)
             .field("last_manifold_count", &self.last_manifold_count)
             .field("last_contact_count", &self.last_contact_count)
+            .field(
+                "last_welded_manifold_count",
+                &self.last_welded_manifold_count,
+            )
             .finish()
     }
 }
@@ -271,6 +278,7 @@ impl World {
             last_delta_time: 0.0,
             last_manifold_count: 0,
             last_contact_count: 0,
+            last_welded_manifold_count: 0,
         }
     }
 
