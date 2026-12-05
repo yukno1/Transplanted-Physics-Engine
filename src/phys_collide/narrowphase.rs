@@ -18,7 +18,7 @@ use crate::phys_collide::epa;
 use crate::phys_collide::face_clip::face_clip_manifold;
 use crate::phys_collide::gjk;
 use crate::phys_collide::manifold::{ContactPoint, Manifold};
-use crate::phys_collide::support::{transform_point, world_support};
+use crate::phys_collide::support::{GskFeatures, transform_point, world_support};
 
 /// Generate a contact manifold for a pair of shapes.
 ///
@@ -32,23 +32,72 @@ pub fn collide_with_tolerance(
     transform_b: &Transform,
     tolerance: f32,
 ) -> Option<Manifold> {
+    collide_with_tolerance_seeded(shape_a, transform_a, shape_b, transform_b, tolerance, None).0
+}
+
+/// Narrow-phase entry accepting a previous GJK witness list and returning the
+/// witnesses produced by this query.
+///
+/// Sphere-sphere, capsule-capsule and non-convex pairs ignore and produce no
+/// seed. The cold path delegates here with `seed = None`, preserving the
+/// existing manifold formulas and ordering.
+pub(crate) fn collide_with_tolerance_seeded(
+    shape_a: &dyn Shape,
+    transform_a: &Transform,
+    shape_b: &dyn Shape,
+    transform_b: &Transform,
+    tolerance: f32,
+    seed: Option<&GskFeatures>,
+) -> (Option<Manifold>, Option<GskFeatures>) {
     debug_assert!(tolerance >= 0.0 && tolerance.is_finite());
     if !shape_a.is_convex() || !shape_b.is_convex() {
-        return None;
+        return (None, None);
     }
 
     if let (Some(sphere_a), Some(sphere_b)) = (downcast_sphere(shape_a), downcast_sphere(shape_b)) {
-        return sphere_sphere(sphere_a, transform_a, sphere_b, transform_b, tolerance);
+        return (
+            sphere_sphere(sphere_a, transform_a, sphere_b, transform_b, tolerance),
+            None,
+        );
     }
 
     if let (Some(capsule_a), Some(capsule_b)) =
         (downcast_capsule(shape_a), downcast_capsule(shape_b))
     {
-        return capsule_capsule(capsule_a, transform_a, capsule_b, transform_b, tolerance);
+        return (
+            capsule_capsule(capsule_a, transform_a, capsule_b, transform_b, tolerance),
+            None,
+        );
     }
 
-    let result = gjk::closest_points(shape_a, transform_a, shape_b, transform_b)?;
+    let Some((result, features)) = gjk::closest_points_with_seed(
+        shape_a,
+        transform_a,
+        shape_b,
+        transform_b,
+        seed.map(|features| features.as_slice()),
+    ) else {
+        return (None, None);
+    };
+    let manifold = manifold_from_gjk(
+        shape_a,
+        transform_a,
+        shape_b,
+        transform_b,
+        &result,
+        tolerance,
+    );
+    (manifold, Some(features))
+}
 
+fn manifold_from_gjk(
+    shape_a: &dyn Shape,
+    transform_a: &Transform,
+    shape_b: &dyn Shape,
+    transform_b: &Transform,
+    result: &gjk::GjkResult,
+    tolerance: f32,
+) -> Option<Manifold> {
     if result.intersects {
         if let Some(penetration) =
             epa::penetration(shape_a, transform_a, shape_b, transform_b, &result.simplex)
@@ -453,6 +502,31 @@ mod tests {
 
     fn translation(x: f32, y: f32, z: f32) -> Transform {
         Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(x, y, z))
+    }
+
+    #[test]
+    fn seeded_narrow_phase_returns_reusable_features() {
+        let a = box_shape(1.0);
+        let b = box_shape(1.0);
+        let ta = Transform::IDENTITY;
+        let tb = translation(2.1, 0.0, 0.0);
+        let cold = collide_with_tolerance(a.as_ref(), &ta, b.as_ref(), &tb, 0.2)
+            .expect("speculative box contact");
+        let (initial, features) =
+            collide_with_tolerance_seeded(a.as_ref(), &ta, b.as_ref(), &tb, 0.2, None);
+        let features = features.expect("convex pair produces GSK features");
+        assert_eq!(initial, Some(cold.clone()));
+
+        let (warm, next) =
+            collide_with_tolerance_seeded(a.as_ref(), &ta, b.as_ref(), &tb, 0.2, Some(&features));
+        let warm = warm.expect("seeded contact");
+        assert!(!next.expect("reusable features").is_empty());
+        assert_eq!(warm.normal, cold.normal);
+        assert_eq!(warm.points.len(), cold.points.len());
+        for (left, right) in warm.points.iter().zip(&cold.points) {
+            assert_eq!(left.position, right.position);
+            assert_eq!(left.distance, right.distance);
+        }
     }
 
     #[test]

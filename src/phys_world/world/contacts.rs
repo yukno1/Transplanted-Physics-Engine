@@ -2,9 +2,13 @@
 
 use std::sync::Arc;
 
-use crate::phys_collide::{BodyAabb, BodyPair, collide_with_tolerance};
+use crate::phys_collide::support::GskFeatures;
+use crate::phys_collide::{
+    BodyAabb, BodyPair, collide_with_tolerance, collide_with_tolerance_seeded,
+};
 use crate::phys_types::{BodyId, CollisionFlags};
 use crate::phys_world::ContactManifold;
+use crate::phys_world::cache::{GskCacheKey, GskSnapshot};
 use crate::phys_world::tasks::{
     ParallelDispatch, collect_contacts as collect_contacts_with_dispatch,
 };
@@ -124,6 +128,8 @@ impl World {
                 transform_a: body_a.transform,
                 shape_b: Arc::clone(&body_b.shape),
                 transform_b: body_b.transform,
+                shape_version_a: body_a.mass_version,
+                shape_version_b: body_b.mass_version,
             });
         }
         candidates
@@ -156,4 +162,49 @@ pub(crate) fn collide_candidate(
         body_b: candidate.body_b,
         manifold,
     })
+}
+
+/// Narrow-phase one candidate with an optional persisted GSK seed.
+///
+/// Returns the manifold, the GSK witnesses to persist for the next step and
+/// whether a cached seed was consumed. Sphere/capsule pairs produce no
+/// witnesses, so they never enter the cache.
+pub(crate) fn collide_candidate_seeded(
+    candidate: &ContactCandidate,
+    tolerance: f32,
+    snapshot: Option<&GskSnapshot>,
+) -> (
+    Option<ContactManifold>,
+    Option<(GskCacheKey, GskFeatures)>,
+    bool,
+) {
+    let key = GskCacheKey::new(
+        candidate.body_a,
+        &candidate.shape_a,
+        candidate.shape_version_a,
+        candidate.body_b,
+        &candidate.shape_b,
+        candidate.shape_version_b,
+    );
+    let seed = snapshot.and_then(|entries| {
+        entries
+            .iter()
+            .find(|(entry, _)| *entry == key)
+            .map(|(_, features)| features)
+    });
+    let hit = seed.is_some();
+    let (manifold, features) = collide_with_tolerance_seeded(
+        candidate.shape_a.as_ref(),
+        &candidate.transform_a,
+        candidate.shape_b.as_ref(),
+        &candidate.transform_b,
+        tolerance,
+        seed,
+    );
+    let manifold = manifold.map(|manifold| ContactManifold {
+        body_a: candidate.body_a,
+        body_b: candidate.body_b,
+        manifold,
+    });
+    (manifold, features.map(|features| (key, features)), hit)
 }

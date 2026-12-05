@@ -16,7 +16,7 @@ use crate::phys_shape::{Shape, ShapeMassCache};
 use crate::phys_solver::{Solver, SolverSettings};
 use crate::phys_types::{BodyId, MotionId, ShapeKey};
 
-use crate::phys_world::cache::{ContactImpulseCache, RestitutionCache};
+use crate::phys_world::cache::{ContactImpulseCache, GskCache, RestitutionCache};
 use crate::phys_world::constraint::JointSlot;
 use crate::phys_world::contact_modifier::ContactModifierRegistry;
 use crate::phys_world::events::TriggerEventMerger;
@@ -94,6 +94,9 @@ pub(crate) struct ContactCandidate {
     transform_a: Transform,
     shape_b: Arc<dyn Shape>,
     transform_b: Transform,
+    /// Body version used to invalidate cached GSK witnesses on shape changes.
+    shape_version_a: u64,
+    shape_version_b: u64,
 }
 
 /// Physics world (`hknpWorld`).
@@ -127,6 +130,8 @@ pub struct World {
     /// Whether `dynamic_executor` was provided by the caller.
     executor_is_explicit: bool,
     contact_cache: ContactImpulseCache,
+    /// Opt-in persisted GJK witness cache (`hknpGskCollisionCache` subset).
+    gsk_cache: GskCache,
     /// `hknpWorld::m_materialLibrary` subset — materials resolved by body
     /// `material_id` during contact-row construction.
     material_library: MaterialLibrary,
@@ -172,6 +177,9 @@ pub struct World {
     /// Manifolds whose normals were unified by the opt-in neighbour welding
     /// pass during the most recent step (0 when welding is disabled).
     last_welded_manifold_count: usize,
+    /// Cached GSK witnesses consumed during the most recent step (0 when the
+    /// warm-start cache is disabled).
+    last_gsk_cache_hit_count: usize,
 }
 
 impl fmt::Debug for World {
@@ -198,6 +206,7 @@ impl fmt::Debug for World {
                     .map(|executor| executor.name()),
             )
             .field("contact_cache", &self.contact_cache)
+            .field("gsk_cache", &self.gsk_cache)
             .field("material_library", &self.material_library)
             .field("restitution_cache", &self.restitution_cache)
             .field(
@@ -224,6 +233,7 @@ impl fmt::Debug for World {
                 "last_welded_manifold_count",
                 &self.last_welded_manifold_count,
             )
+            .field("last_gsk_cache_hit_count", &self.last_gsk_cache_hit_count)
             .finish()
     }
 }
@@ -253,6 +263,7 @@ impl World {
             dynamic_executor: None,
             executor_is_explicit: false,
             contact_cache: ContactImpulseCache::default(),
+            gsk_cache: GskCache::default(),
             material_library: MaterialLibrary::new(),
             restitution_cache: RestitutionCache::default(),
             restitution_applied_bodies: BTreeSet::new(),
@@ -279,6 +290,7 @@ impl World {
             last_manifold_count: 0,
             last_contact_count: 0,
             last_welded_manifold_count: 0,
+            last_gsk_cache_hit_count: 0,
         }
     }
 
@@ -493,5 +505,5 @@ impl World {
     }
 }
 
-pub(crate) use contacts::{collide_candidate, contacts_from_candidates};
+pub(crate) use contacts::{collide_candidate, collide_candidate_seeded, contacts_from_candidates};
 pub(crate) use step::{IslandSolveBuffers, IslandSolveResult};

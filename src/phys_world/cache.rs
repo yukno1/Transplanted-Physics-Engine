@@ -9,7 +9,10 @@
 //! Only convex single-point contacts exist today, but the cache stores a list
 //! per pair so multi-point manifolds can reuse the same matching.
 
+use std::sync::Arc;
+
 use crate::base_math::{Vec4, Vec4Ext};
+use crate::phys_collide::support::GskFeatures;
 use crate::phys_solver::ContactImpulse;
 use crate::phys_types::BodyId;
 
@@ -181,9 +184,96 @@ impl RestitutionCache {
     }
 }
 
+/// Identity of one persisted GSK warm-start simplex.
+///
+/// Body ids are normalized before construction so the two broad-phase pair
+/// orders share one entry. Shape pointers and body versions invalidate the
+/// entry when a body's shape or mass/shape configuration changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GskCacheKey {
+    pub(crate) body_a: BodyId,
+    pub(crate) body_b: BodyId,
+    shape_a: usize,
+    shape_b: usize,
+    version_a: u64,
+    version_b: u64,
+}
+
+impl GskCacheKey {
+    pub(crate) fn new(
+        body_a: BodyId,
+        shape_a: &Arc<dyn crate::phys_shape::Shape>,
+        version_a: u64,
+        body_b: BodyId,
+        shape_b: &Arc<dyn crate::phys_shape::Shape>,
+        version_b: u64,
+    ) -> Self {
+        let ptr_a = Arc::as_ptr(shape_a) as *const () as usize;
+        let ptr_b = Arc::as_ptr(shape_b) as *const () as usize;
+        if body_a < body_b {
+            Self {
+                body_a,
+                body_b,
+                shape_a: ptr_a,
+                shape_b: ptr_b,
+                version_a,
+                version_b,
+            }
+        } else {
+            Self {
+                body_a: body_b,
+                body_b: body_a,
+                shape_a: ptr_b,
+                shape_b: ptr_a,
+                version_a: version_b,
+                version_b: version_a,
+            }
+        }
+    }
+}
+
+/// Read-only snapshot of cached GSK witnesses for one step.
+pub(crate) type GskSnapshot = Vec<(GskCacheKey, GskFeatures)>;
+
+/// Per-world GSK feature cache (`hknpGskCollisionCache` subset).
+///
+/// Entries are rebuilt from the contacts that actually produced GJK results;
+/// vanished pairs disappear naturally. The cache is opt-in and never changes
+/// the manifold formulas — it only supplies a starting simplex.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GskCache {
+    entries: GskSnapshot,
+}
+
+impl GskCache {
+    pub(crate) fn snapshot(&self) -> GskSnapshot {
+        self.entries.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, key: &GskCacheKey) -> bool {
+        self.entries.iter().any(|(entry, _)| entry == key)
+    }
+
+    pub(crate) fn replace(&mut self, entries: impl Iterator<Item = (GskCacheKey, GskFeatures)>) {
+        self.entries.clear();
+        self.entries.extend(entries);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phys_shape::{BoxShape, Shape};
 
     fn key(body_a: u64, local_x: f32, normal: Vec4) -> ContactKey {
         ContactKey {
@@ -200,6 +290,28 @@ mod tests {
             tangent_1: 0.0,
             tangent_2: 0.0,
         }
+    }
+
+    #[test]
+    fn gsk_cache_key_normalizes_pair_and_invalidates_shape() {
+        let a: Arc<dyn Shape> = Arc::new(BoxShape::with_convex_radius(Vec4::splat(1.0), 0.0));
+        let b: Arc<dyn Shape> = Arc::new(BoxShape::with_convex_radius(Vec4::splat(0.5), 0.0));
+        let id_a = BodyId::new(7);
+        let id_b = BodyId::new(3);
+        let forward = GskCacheKey::new(id_a, &a, 1, id_b, &b, 2);
+        let reversed = GskCacheKey::new(id_b, &b, 2, id_a, &a, 1);
+        assert_eq!(forward, reversed);
+
+        let mut cache = GskCache::default();
+        let features: GskFeatures = Vec::new();
+        cache.replace([(forward, features)].into_iter());
+        assert!(cache.contains(&reversed));
+        assert_eq!(cache.len(), 1);
+
+        let changed_version = GskCacheKey::new(id_a, &a, 2, id_b, &b, 2);
+        assert!(!cache.contains(&changed_version));
+        cache.clear();
+        assert!(cache.snapshot().is_empty());
     }
 
     #[test]

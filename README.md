@@ -808,7 +808,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 决策与偏差：
 
 - SDK 默认生成器 `hknpFaceClipConvexConvexManifoldGenerator` 的实现 cpp **不在源码分发中**（仅 capsule 特化可直译），face-clip 为 Rust 侧实现、对齐 SDK 可观测语义（`hknpManifold` ≤4 点槽、tolerance 过滤、B→A 法线、位置在 B）。
-- 凸半径圆角沿流形法线应用（非各形状自身入射面法线）；>4 点缩减用"最深点 + 两切向极值"确定性策略（SDK 四点缩减内部不可比对）；GSK 特征缓存跨步复用不做（沿用每步重生成 + warm-start 匹配）。
+- 凸半径圆角沿流形法线应用（非各形状自身入射面法线）；>4 点缩减用"最深点 + 两切向极值"确定性策略（SDK 四点缩减内部不可比对）；GSK 跨步复用只做 opt-in 局部 witness 单纯形 seed（见后续子集），不移植 SDK 顶点 ID/dimAb 缓存或 linear cast 续跑。
 - 数值基线故意变更：面接触每流形 1 → 最多 4 行；既有确定性测试（run-vs-run 逐位）不受影响，`GOLDEN_TRACE_30` 场景 30 步内未接触、轨迹逐位不变。下游建行/缓存/事件/modifier/hook 逐点路径零改动复用。
 - 验证：盒-面 4 点、倾斜盒多点、圆角修正、退化回退、sphere 不变、cylinder 侧面多点、capsule 平行/交叉/容差场景、S11 平面盒-地多点稳定、S12 双盒堆叠稳定；性能对比与逐位说明见 `docs/performance-baseline.md` §22；`fmt` / `clippy -D warnings` / `test`（838 通过 / 1 忽略）/ 严格 `doc` / release build 全绿。
 
@@ -869,6 +869,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 | 质量变更信号与缓存 | `ShapeMassCache` 按形状身份与 `MassConfig` 插入序缓存，`Body` 记录质量来源和版本号；`World` 的形状/质量配置/逆惯量变更在重建后派发线程安全 `MassChangeEvent`，订阅序、退订与嵌套 emit 语义与 `base-types::Signal` 对齐 |
 | Signal 重入语义 | 触发中退订 / 嵌套 emit / 触发中新增订阅（延迟到下一轮）已由 `base-types` 测试锁定，后续改动不得破坏 |
 | 材质库与 restitution | `phys_body/material.rs` 移植 `hknpMaterial`/`hknpMaterialLibrary` 子集（dynamic/static friction、restitution、5 种组合策略 + 默认全零优先级表、tie-break 取枚举值大者；4 个 `PRESET_*` 预置，INVALID/越界回退默认预设）；`World::set_material_library` 后行构建按 body pair 合成 dynamic friction（每 manifold 一次，modifier/hook 仍在其后生效）；restitution 按 `hknpRestitutionModifier::checkContactsForRestitution` 逐式子集：pair 级跨步速度缓存（`RestitutionCache`）、重力参照/10% 减速/单子步闭合判据、`World::restitution_applied_bodies`（`APPLIED_RESTITUTION` 子集）TOI 回退、rhs 按 baumgarte 系数补偿、命中流形摩擦有效质量 ×0.25、求解器法向行加 `deltaNormalVel` 偏置（`ContactConstraint::restitution_velocity`）。偏差：静摩擦不入求解器、无子步/积分速度导出机制、`Property` 随流形消失 prune、材质变更无需失效缓存；合成 restitution = 0 时整块跳过，默认材质路径逐位不变 |
+| GSK 局部 witness 缓存 | `WorldCinfo::enable_gsk_warm_start` 默认关闭；开启后按 `(body pair, shape Arc, body version)` 持久化上一 GJK 单纯形的局部见证点，作为下一步起点，完整 support/GJK/EPA/face-clip 仍每步执行；非有限/重复条目过滤，shape 替换即失效，1/4 线程轨迹逐位一致；不宣称 SDK 顶点 ID 或 C++/真实资产位级等价 |
 
 ---
 
@@ -967,6 +968,7 @@ CI：当前**未配置**（仓库内无 `.github/`），上述检查需在本地
 - [x] 后续子集（静摩擦接入，2026-12-04）：`Material.static_friction` 按 MAX 合成后的 extra 存进接触缓存，行构建按上一步摩擦是否饱和决定叠加；默认材质 extra 为 0，`GOLDEN_TRACE_30` 与既有材质/restitution 测试逐位不变；新增静置后小滑移对比、warm start 关闭与 1/4 线程逐位测试，详见 `docs/performance-baseline.md` §25
 - [x] 后续子集（连续摩擦 multiplier，2026-12-04）：求解器新增 crate-private 摩擦比例旁路输出，缓存反馈由 0/1 改为线性盒式锥裁剪比例 `[0, 1]`；`Solver`/`ContactImpulse` 公共签名不变，默认材质 extra 为 0 逐位不变；新增求解器比例、世界缓存恢复与中间静摩擦滑移测试，详见 `docs/performance-baseline.md` §26
 - [x] 后续子集（接触焊接 neighbor welding 降维子集，2026-12-04）：`Material.welding_tolerance` 按 MAX 合成；crate-private `phys_collide::welding` 按 master body 分组焊接邻流形法线并逐点重投影；`WorldCinfo::with_contact_welding` opt-in，默认关闭且 `GOLDEN_TRACE_30` 逐位不变；新增小/大台阶、零容差、1/4 线程逐位测试，详见 `docs/performance-baseline.md` §27（无 mesh 叶子遍历/motion welding，不宣称与原版逐位等价）
+- [x] 后续子集（GSK 局部 witness 缓存，2026-12-05）：`WorldCinfo::with_gsk_warm_start` opt-in（默认关闭）；按 `(body pair, shape Arc, body version)` 持久化 GJK 局部见证点，命中时作为单纯形起点，仍执行完整 support/GJK/EPA/face-clip；新增默认关闭、稳定接触命中、shape 替换失效、1/4 线程逐位与冷启动几何接近测试，详见 `docs/performance-baseline.md` §28（无 SDK 顶点 ID/dimAb 缓存或 linear cast 续跑，不宣称与 C++/真实资产逐位等价）
 - [ ] 后续：packfile 正文仍需外部 `hkCompatFormats.dll` 或等效转换器（源码分发内无解析器），真实 `.hkx` 资产与 DLL 转换结果等价性未验证；真实 VDB 流/可视化、`hknpSolverData` block-stream 内存级直写、`RayCasting` 独立刚体路线（SDK 无此类）仍未移植；形状质量属性附加信号与完整 `hknpMassDistribution` 仍缺真实资产 golden 校验；SDK 二进制 `hknpShapeKey` 位布局、GSK 内部实现与 `hkgpConvexHull` 随机简化/布尔运算未移植；C++ 黄金轨迹仍未验证，本子集不宣称与 C++ 或真实资产逐位等价。SIMD 路线：已评估不采用自研 SIMD 后端，数学层依赖 glam（x86_64 上内部 SSE2），仅个别 Ext 辅助被基准证明为热点且过 `glam_parity` 位级门后再局部优化（见 `docs/performance-baseline.md` §11）
 
 仓库现状（2026-11-25）：

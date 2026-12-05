@@ -27,7 +27,7 @@ use crate::phys_world::solver_data::{SolverDataHook, SolverDataView};
 use crate::phys_world::tasks::{
     ParallelDispatch, PreparedContactPoint, PreparedContactRowGroup, PreparedRestitution,
     build_contact_rows as build_contact_rows_stage,
-    collect_contacts as collect_contacts_with_dispatch,
+    collect_contacts as collect_contacts_with_dispatch, collect_contacts_seeded,
     compute_writeback as compute_writeback_candidates,
     solve_islands as solve_islands_with_dispatch,
 };
@@ -59,6 +59,12 @@ impl World {
         self.last_welded_manifold_count
     }
 
+    /// Cached GSK witnesses consumed during the most recent step (always 0
+    /// unless `WorldCinfo::enable_gsk_warm_start` is enabled).
+    pub fn last_gsk_cache_hit_count(&self) -> usize {
+        self.last_gsk_cache_hit_count
+    }
+
     /// Cumulative broad-phase rebuild path counters for the shared scratch.
     pub fn broad_phase_stats(&self) -> BroadPhaseRunStats {
         self.broad_phase_scratch.stats()
@@ -78,7 +84,9 @@ impl World {
     /// restitution velocity properties.
     pub fn clear_contact_cache(&mut self) {
         self.contact_cache.clear();
+        self.gsk_cache.clear();
         self.restitution_cache.clear();
+        self.last_gsk_cache_hit_count = 0;
     }
 
     /// Apply the opt-in neighbour-contact welding pass.
@@ -480,8 +488,22 @@ impl World {
         );
 
         let candidates = self.contact_candidates_scratch();
-        let mut contacts =
-            collect_contacts_with_dispatch(&candidates, self.cinfo.collision_tolerance, dispatch);
+        let mut contacts = if self.cinfo.enable_gsk_warm_start {
+            let snapshot = self.gsk_cache.snapshot();
+            let collected = collect_contacts_seeded(
+                &candidates,
+                self.cinfo.collision_tolerance,
+                Some(&snapshot),
+                dispatch,
+            );
+            self.gsk_cache.replace(collected.gsk.into_iter());
+            self.last_gsk_cache_hit_count = collected.hits;
+            collected.manifolds
+        } else {
+            self.gsk_cache.clear();
+            self.last_gsk_cache_hit_count = 0;
+            collect_contacts_with_dispatch(&candidates, self.cinfo.collision_tolerance, dispatch)
+        };
         // Opt-in welding runs before modifiers/hooks so every downstream
         // stage observes the welded normals and reprojected contact points.
         self.last_welded_manifold_count = self.weld_contact_manifolds(&mut contacts);

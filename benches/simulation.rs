@@ -99,6 +99,7 @@ fn main() {
         "world_fall_n_parallel_stages",
     );
     benchmark_world_stack(stack_steps);
+    benchmark_gsk_warm_start(stack_steps as u32);
     benchmark_raycast_world(query_iterations);
     benchmark_shape_cast_world(query_iterations);
     benchmark_joint_chain(joint_bodies, joint_steps);
@@ -443,6 +444,54 @@ fn benchmark_narrowphase(iterations: u32) {
         iterations,
         "ms/iter",
         String::from("overlapping"),
+    );
+}
+
+fn benchmark_gsk_warm_start(steps: u32) {
+    let build = |warm: bool| {
+        let mut world = World::new(WorldCinfo::new().with_gsk_warm_start(warm));
+        world.create_body(
+            &BodyCinfo::new(Arc::new(BoxShape::with_convex_radius(
+                Vec4::from_xyz(10.0, 0.5, 10.0),
+                0.0,
+            )) as Arc<dyn Shape>)
+            .with_position(Vec4::from_xyz(0.0, -0.5, 0.0)),
+        );
+        world.create_body(
+            &BodyCinfo::new(
+                Arc::new(BoxShape::with_convex_radius(Vec4::splat(0.5), 0.0)) as Arc<dyn Shape>,
+            )
+            .with_motion_type(MotionType::Dynamic)
+            .with_mass(1.0)
+            .with_position(Vec4::from_xyz(0.0, 0.6, 0.0)),
+        );
+        world
+    };
+
+    let mut cold = build(false);
+    let elapsed = measure(steps, || {
+        cold.step(1.0 / 60.0);
+        black_box(cold.last_contact_count())
+    });
+    report(
+        "world_gsk_cold",
+        elapsed,
+        steps,
+        "ms/step",
+        String::from("ground-box"),
+    );
+
+    let mut warm = build(true);
+    let elapsed = measure(steps, || {
+        warm.step(1.0 / 60.0);
+        black_box(warm.last_gsk_cache_hit_count())
+    });
+    report(
+        "world_gsk_warm",
+        elapsed,
+        steps,
+        "ms/step",
+        String::from("ground-box"),
     );
 }
 

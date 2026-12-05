@@ -55,6 +55,10 @@ pub struct WorldCinfo {
     /// normals may be unified to smooth adjacent surface tiles. The default
     /// false keeps every existing trajectory bit-identical.
     pub enable_contact_welding: bool,
+    /// Whether the previous GJK witness simplex is reused as the next step's
+    /// narrow-phase seed (default false). Disabled by default so every
+    /// existing trajectory and snapshot stays bit-identical.
+    pub enable_gsk_warm_start: bool,
     /// Whether a trigger pair that exits and re-enters in the same step emits
     /// `TriggerStatus::Updated` (`m_raiseTriggerUpdatedEvents`, default false).
     pub raise_trigger_updated_events: bool,
@@ -151,6 +155,7 @@ impl Default for WorldCinfo {
             sleeping_angular_threshold: 0.1,
             enable_warm_starting: true,
             enable_contact_welding: false,
+            enable_gsk_warm_start: false,
             raise_trigger_updated_events: false,
             expected_delta_time: 1.0 / 30.0,
         }
@@ -249,6 +254,13 @@ impl WorldCinfo {
         self
     }
 
+    /// Enable or disable persisted GSK witness warm starting.
+    #[must_use]
+    pub fn with_gsk_warm_start(mut self, enabled: bool) -> Self {
+        self.enable_gsk_warm_start = enabled;
+        self
+    }
+
     /// Enable or disable same-step trigger `Updated` events.
     #[must_use]
     pub fn with_raise_trigger_updated_events(mut self, enabled: bool) -> Self {
@@ -285,6 +297,7 @@ mod tests {
         assert!((cinfo.sleeping_angular_threshold - 0.1).abs() < 1e-6);
         assert!(cinfo.enable_warm_starting);
         assert!(!cinfo.enable_contact_welding);
+        assert!(!cinfo.enable_gsk_warm_start);
         assert!(!cinfo.raise_trigger_updated_events);
         assert!((cinfo.expected_delta_time - 1.0 / 30.0).abs() < 1e-6);
     }
@@ -303,6 +316,7 @@ mod tests {
             .with_sleeping_settings(1.0, 0.2, 0.3)
             .with_warm_starting(false)
             .with_contact_welding(true)
+            .with_gsk_warm_start(true)
             .with_raise_trigger_updated_events(true);
         assert_eq!(cinfo.name.as_deref(), Some("test"));
         assert_eq!(cinfo.body_buffer_capacity, 10);
@@ -315,6 +329,7 @@ mod tests {
         assert!((cinfo.sleeping_angular_threshold - 0.3).abs() < 1e-6);
         assert!(!cinfo.enable_warm_starting);
         assert!(cinfo.enable_contact_welding);
+        assert!(cinfo.enable_gsk_warm_start);
         assert!(cinfo.raise_trigger_updated_events);
     }
 

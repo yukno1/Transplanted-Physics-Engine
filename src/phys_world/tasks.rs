@@ -18,15 +18,16 @@ use std::sync::{Arc, Mutex};
 
 use crate::base_math::{Transform, Vec4, Vec4Ext};
 use crate::base_thread::{Priority, TaskExecutor, TaskGraph};
+use crate::phys_collide::support::GskFeatures;
 use crate::phys_solver::{ContactConstraint, ContactImpulse, Solver, SolverBody, contact_tangents};
 use crate::phys_types::{BodyId, MotionId};
 use crate::phys_world::ContactManifold;
-use crate::phys_world::cache::{ContactKey, RestitutionVelocities};
+use crate::phys_world::cache::{ContactKey, GskCacheKey, GskSnapshot, RestitutionVelocities};
 use crate::phys_world::events::{PostCollideContactPoint, PostCollideEvent};
 use crate::phys_world::island::Island;
 use crate::phys_world::world::{
     ContactCandidate, IslandSolveBuffers, IslandSolveResult, collide_candidate,
-    contacts_from_candidates,
+    collide_candidate_seeded, contacts_from_candidates,
 };
 
 /// Candidate count below which a scoped narrow phase costs more than it saves.
@@ -804,6 +805,164 @@ fn collect_contacts_pooled(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take()
         .unwrap_or_default()
+}
+
+/// Narrow-phase output including persisted GSK witnesses and cache hits.
+#[derive(Default)]
+pub(crate) struct CollectedContacts {
+    pub(crate) manifolds: Vec<ContactManifold>,
+    pub(crate) gsk: Vec<(GskCacheKey, GskFeatures)>,
+    pub(crate) hits: usize,
+}
+
+struct SeededContactChunk {
+    index: usize,
+    manifolds: Vec<(usize, ContactManifold)>,
+    gsk: Vec<(usize, GskCacheKey, GskFeatures)>,
+    hits: usize,
+}
+
+fn collect_contacts_seeded_chunk(
+    candidates: &[ContactCandidate],
+    tolerance: f32,
+    snapshot: Option<&GskSnapshot>,
+    start: usize,
+    end: usize,
+) -> SeededContactChunk {
+    let mut chunk = SeededContactChunk {
+        index: start,
+        manifolds: Vec::new(),
+        gsk: Vec::new(),
+        hits: 0,
+    };
+    for (index, candidate) in candidates.iter().enumerate().take(end).skip(start) {
+        let (manifold, features, hit) = collide_candidate_seeded(candidate, tolerance, snapshot);
+        if let Some(manifold) = manifold {
+            chunk.manifolds.push((index, manifold));
+        }
+        if let Some((key, features)) = features {
+            chunk.gsk.push((index, key, features));
+        }
+        chunk.hits += usize::from(hit);
+    }
+    chunk
+}
+
+fn merge_seeded_contacts(chunks: &mut [SeededContactChunk]) -> CollectedContacts {
+    chunks.sort_unstable_by_key(|chunk| chunk.index);
+    let mut manifolds = Vec::new();
+    let mut gsk = Vec::new();
+    let mut hits = 0usize;
+    for chunk in chunks.iter_mut() {
+        manifolds.append(&mut chunk.manifolds);
+        gsk.append(&mut chunk.gsk);
+        hits += chunk.hits;
+    }
+    sort_contacts(&mut manifolds);
+    gsk.sort_unstable_by_key(|(index, _, _)| *index);
+    CollectedContacts {
+        manifolds: manifolds
+            .into_iter()
+            .map(|(_, manifold)| manifold)
+            .collect(),
+        gsk: gsk
+            .into_iter()
+            .map(|(_, key, features)| (key, features))
+            .collect(),
+        hits,
+    }
+}
+
+/// Deterministic narrow phase with an optional persisted GSK witness cache.
+pub(crate) fn collect_contacts_seeded(
+    candidates: &[ContactCandidate],
+    tolerance: f32,
+    snapshot: Option<&GskSnapshot>,
+    dispatch: ParallelDispatch<'_>,
+) -> CollectedContacts {
+    if candidates.len() < MIN_PARALLEL_CANDIDATES || dispatch.threads() <= 1 {
+        let chunk =
+            collect_contacts_seeded_chunk(candidates, tolerance, snapshot, 0, candidates.len());
+        return merge_seeded_contacts(&mut [chunk]);
+    }
+
+    match dispatch {
+        ParallelDispatch::Scoped(threads) => {
+            let chunks: Mutex<Vec<SeededContactChunk>> = Mutex::new(Vec::new());
+            crate::base_thread::parallel::parallel_for_chunks(
+                candidates.len(),
+                threads,
+                |start, end| {
+                    let local =
+                        collect_contacts_seeded_chunk(candidates, tolerance, snapshot, start, end);
+                    chunks
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(local);
+                },
+            );
+            let mut chunks = chunks
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            merge_seeded_contacts(&mut chunks)
+        }
+        ParallelDispatch::Pooled(executor, threads, respect_priority) => {
+            let candidates = Arc::new(candidates.to_vec());
+            let snapshot = snapshot.map(|entries| Arc::new(entries.clone()));
+            let chunks: Arc<Mutex<Vec<SeededContactChunk>>> = Arc::new(Mutex::new(Vec::new()));
+            let merged: Arc<Mutex<Option<CollectedContacts>>> = Arc::new(Mutex::new(None));
+            let ranges = chunk_ranges(candidates.len(), threads);
+
+            let mut graph = TaskGraph::with_capacity(ranges.len() + 1, ranges.len());
+            let mut chunk_tasks = Vec::with_capacity(ranges.len());
+            for (start, end) in ranges {
+                let candidates = Arc::clone(&candidates);
+                let snapshot = snapshot.clone();
+                let chunks = Arc::clone(&chunks);
+                chunk_tasks.push(add_stage_task(
+                    &mut graph,
+                    respect_priority,
+                    Priority::High,
+                    move || {
+                        let local = collect_contacts_seeded_chunk(
+                            &candidates,
+                            tolerance,
+                            snapshot.as_deref(),
+                            start,
+                            end,
+                        );
+                        chunks
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(local);
+                    },
+                ));
+            }
+
+            let merge_chunks = Arc::clone(&chunks);
+            let merge_output = Arc::clone(&merged);
+            let merge_task =
+                add_stage_task(&mut graph, respect_priority, Priority::Medium, move || {
+                    let mut chunks = merge_chunks
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *merge_output
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(merge_seeded_contacts(&mut chunks));
+                });
+            for chunk in chunk_tasks {
+                graph.add_dependency(chunk, merge_task);
+            }
+
+            execute_graph(graph, executor, respect_priority, StepStage::NarrowPhase);
+            merged
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .unwrap_or_default()
+        }
+    }
 }
 
 /// Sequential island sweep, returning per-island state in island order.

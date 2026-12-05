@@ -1005,3 +1005,42 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 - `cargo test` 全绿（654 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S27、`glam_parity`）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --edition 2024 --check` 无 diff；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、两轮 `bench --quick` 与 `git diff --check` 通过。
 - 仍不宣称与 C++ 或真实 `.hkx` 资产逐位等价；SDK 的 mesh 内部边焊接、motion/triangle welding 与 block-stream Jacobian 缓存焊接均未移植。
+
+## 28. GSK 局部 witness 缓存（opt-in）
+
+### 28.1 落地范围
+
+- `src/phys_collide/support.rs` 新增 `LocalWitness` / `GskFeatures`，把 GJK 最终单纯形的世界 witness 逆变换到两侧形状局部空间；缓存还原时过滤非有限值、重复点和超过 4 个的条目，不依赖 C++ 顶点 ID。
+- `src/phys_collide/gjk.rs` 新增 crate-private `closest_points_with_seed`：有 seed 时先用当前变换还原为 Minkowski 单纯形，再完全复用原有 support 查询、progress/duplicate 终止判据与结果构造；`closest_points` 以 `None` 委托，冷启动数值路径不变。
+- `src/phys_collide/narrowphase.rs` 新增 crate-private `collide_with_tolerance_seeded`，返回 `(Option<Manifold>, Option<GskFeatures>)`；sphere-sphere、capsule-capsule 与非凸对不消费也不产出 seed。
+- `src/phys_world/cache.rs` 新增 `GskCache`；键由规范化 body pair、两侧 shape `Arc` 指针与 body 版本组成，shape 替换或 body id 变化不会命中旧 witness。缓存每步按实际 GJK 结果重建，消失的 pair 自然淘汰。
+- `src/phys_world/cinfo.rs` 新增 `enable_gsk_warm_start`（默认 false）与 `with_gsk_warm_start`；`World::step` 在窄相前传只读 snapshot，串行/并行窄相均按 candidate 索引归并，`World::last_gsk_cache_hit_count()` 报告上一步消费的 seed 数。`World::clear_contact_cache` 同时清空该缓存。
+- 并行窄相的新路径只在 opt-in 时启用；默认路径仍调用原 `collect_contacts_with_dispatch`，并把 GSK 命中计数与缓存状态清零。
+
+### 28.2 行为与逐位一致性
+
+- 关闭时 `GOLDEN_TRACE_30`、S1–S27、`glam_parity`、默认 world snapshot 与既有摩擦/焊接测试不变；命中计数恒 0。
+- 开启后 1/4 线程 `hvk-trace v1` 逐位一致；稳定落盒场景在第 9 步后开始命中，换 shape 后命中归零，下一步重建后再命中。
+- 新增 6 个集成测试 `tests/gsk_cache.rs`：默认关闭、稳定接触命中、shape 替换失效、1/4 线程逐位、热启动轨迹接近冷启动（几何误差 ≤ 1e-4）、默认 snapshot 不变。
+- 新增 GJK/窄相/缓存单测：局部 witness 往返、非有限 seed 回退冷启动、seeded manifold 与冷启动一致、缓存键规范化与版本失效。
+
+### 28.3 基线对比（quick 模式，同机，改动前后各两次采样）
+
+| 基准 | 改动前 quick | 本次 quick | 说明 |
+|---|---:|---:|---|
+| `narrowphase_box_pairs` (ms/iter) | 0.001 / 0.002 | 0.002 / 0.002 | 未触及默认路径，噪声带内 |
+| `narrowphase_face_clip_scratch` (ms/iter) | 0.005 / 0.005 | 0.005 / 0.006 | 未触及默认路径，噪声带内 |
+| `world_fall_n` (ms/step) | 0.024 / 0.021 | 0.023 / 0.024 | 默认关闭；接触数 15、包络 `full=1, envelope=9` 不变 |
+| `world_stack_10` (ms/step) | 0.005 / 0.005 | 0.007 / 0.006 | 噪声带内 |
+| `world_gsk_cold` (ms/step) | — | 0.004 / 0.004 | 新增 ground-box 关闭对照 |
+| `world_gsk_warm` (ms/step) | — | 0.004 / 0.004 | 新增 ground-box 开启对照，未观察到可分辨收益 |
+
+- 默认路径不新增每步工作；opt-in 路径在当前小规模 quick 场景中与冷启动同处噪声带，不宣称固定性能百分比。若后续更大 face 数或更慢 support 函数的场景出现稳定收益，再据此调整是否默认启用。
+- 缓存 seed 只是起点，完整 GJK/EPA/face-clip 仍每步执行；`hvk-trace v1` 输出格式与 solver 公共签名不变。
+
+### 28.4 偏差记录与门禁
+
+- 原版 `hkcdGsk::Cache` 存 `dimA/dimB` 与形状顶点 ID；Rust `Shape::support` 只返回点，故本子集存局部 witness，不移植顶点 ID、`dimAb` 字节布局、linear cast 续跑或 GSK 内部随机化/数值备份逻辑。
+- 缓存有效性由 shape 身份/版本、非有限/重复条目过滤和 GJK 原有收敛判据保证，不做逐点 support-plane 复验；该复验会在边/曲面委托点上误杀合法 seed，也抵消本子集的收益。
+- 仍不宣称与 C++ 或真实 `.hkx` 资产逐位等价；不处理 SDK 的 GSK 特征 ID 缓存、motion welding 与 block-stream Jacobian 缓存。
+- 门禁：`cargo test` 全绿（658 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S27、`glam_parity` 与新增 6 个 `gsk_cache` 测试）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、触及文件 `rustfmt --check`、`git diff --check` 与 `cargo bench --bench simulation -- --quick` 通过。

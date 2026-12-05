@@ -15,7 +15,9 @@ use glam::Vec4;
 use crate::base_math::{Transform, Vec4Ext};
 use crate::phys_shape::Shape;
 
-use crate::phys_collide::support::{SupportVertex, support_vertex};
+use crate::phys_collide::support::{
+    LocalWitness, SupportVertex, local_witnesses, restore_witnesses, support_vertex,
+};
 
 /// Maximum GJK iterations (the SDK uses a feature-based termination loop).
 const MAX_ITERATIONS: usize = 64;
@@ -62,28 +64,66 @@ pub fn closest_points(
     shape_b: &dyn Shape,
     transform_b: &Transform,
 ) -> Option<GjkResult> {
+    closest_points_with_seed(shape_a, transform_a, shape_b, transform_b, None)
+        .map(|(result, _)| result)
+}
+
+/// GJK query with an optional warm-start simplex from the previous step.
+///
+/// The seed only supplies the starting simplex; every support query,
+/// termination test and result construction below is identical to the cold
+/// path. A seed is accepted when it contains at least one finite, distinct
+/// witness pair; GJK's progress/duplicate checks then decide convergence.
+pub(crate) fn closest_points_with_seed(
+    shape_a: &dyn Shape,
+    transform_a: &Transform,
+    shape_b: &dyn Shape,
+    transform_b: &Transform,
+    seed: Option<&[LocalWitness]>,
+) -> Option<(GjkResult, Vec<LocalWitness>)> {
     if !shape_a.is_convex() || !shape_b.is_convex() {
         return None;
     }
 
-    let mut initial_direction = transform_a.translation - transform_b.translation;
-    if initial_direction.length3() <= ZERO_EPSILON {
-        initial_direction = Vec4::X;
-    }
-    let first = support_vertex(
-        shape_a,
-        transform_a,
-        shape_b,
-        transform_b,
-        initial_direction,
-    )?;
-    let mut simplex: Vec<SupportVertex> = vec![first];
-    let mut closest = first.minkowski;
+    let (mut simplex, mut closest) = match seed.and_then(|witnesses| {
+        let restored = restore_witnesses(witnesses, transform_a, transform_b);
+        (!restored.is_empty()).then_some(restored)
+    }) {
+        Some(restored) => {
+            let reduction = reduce_simplex(&restored);
+            if reduction.inside {
+                let features = local_witnesses(&restored, transform_a, transform_b);
+                return Some((
+                    intersection_result(restored, transform_a, transform_b),
+                    features,
+                ));
+            }
+            (restored, reduction.point)
+        }
+        None => {
+            let mut initial_direction = transform_a.translation - transform_b.translation;
+            if initial_direction.length3() <= ZERO_EPSILON {
+                initial_direction = Vec4::X;
+            }
+            let first = support_vertex(
+                shape_a,
+                transform_a,
+                shape_b,
+                transform_b,
+                initial_direction,
+            )?;
+            (vec![first], first.minkowski)
+        }
+    };
 
     for _ in 0..MAX_ITERATIONS {
         let distance_squared = closest.length_squared3();
         if distance_squared <= ZERO_EPSILON {
-            return Some(intersection_result(simplex, transform_a, transform_b));
+            return Some(finish(
+                intersection_result(simplex, transform_a, transform_b),
+                transform_a,
+                transform_b,
+            ));
         }
 
         let direction = -closest / distance_squared.sqrt();
@@ -92,27 +132,52 @@ pub fn closest_points(
         // No progress along the search direction: closest point found.
         let progress = distance_squared - closest.dot3(next.minkowski);
         if progress <= EPSILON * distance_squared {
-            return Some(separated_result(&simplex, &reduce_simplex(&simplex)));
+            return Some(finish(
+                separated_result(&simplex, &reduce_simplex(&simplex)),
+                transform_a,
+                transform_b,
+            ));
         }
 
         // The support point already exists in the simplex: converged.
         if simplex.iter().any(|vertex| {
             (vertex.minkowski - next.minkowski).length_squared3() <= DUPLICATE_EPSILON
         }) {
-            return Some(separated_result(&simplex, &reduce_simplex(&simplex)));
+            return Some(finish(
+                separated_result(&simplex, &reduce_simplex(&simplex)),
+                transform_a,
+                transform_b,
+            ));
         }
 
         simplex.push(next);
         let reduction = reduce_simplex(&simplex);
         if reduction.inside {
-            return Some(intersection_result(simplex, transform_a, transform_b));
+            return Some(finish(
+                intersection_result(simplex, transform_a, transform_b),
+                transform_a,
+                transform_b,
+            ));
         }
         closest = reduction.point;
         simplex = reduction.kept;
     }
 
     let reduction = reduce_simplex(&simplex);
-    Some(separated_result(&simplex, &reduction))
+    Some(finish(
+        separated_result(&simplex, &reduction),
+        transform_a,
+        transform_b,
+    ))
+}
+
+fn finish(
+    result: GjkResult,
+    transform_a: &Transform,
+    transform_b: &Transform,
+) -> (GjkResult, Vec<LocalWitness>) {
+    let features = local_witnesses(&result.simplex, transform_a, transform_b);
+    (result, features)
 }
 
 /// Convenience boolean intersection query.
@@ -427,6 +492,52 @@ mod tests {
 
     fn translation(x: f32, y: f32, z: f32) -> Transform {
         Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(x, y, z))
+    }
+
+    #[test]
+    fn seeded_query_reuses_witnesses_and_matches_cold_geometry() {
+        let a = box_shape(1.0);
+        let b = box_shape(0.5);
+        let ta = translation(0.0, 0.0, 0.0);
+        let tb = translation(2.0, 0.2, 0.0);
+
+        let (cold, witnesses) = closest_points_with_seed(a.as_ref(), &ta, b.as_ref(), &tb, None)
+            .expect("cold GJK query");
+        assert!(!witnesses.is_empty() && witnesses.len() <= 4);
+
+        let (warm, next) =
+            closest_points_with_seed(a.as_ref(), &ta, b.as_ref(), &tb, Some(&witnesses))
+                .expect("seeded GJK query");
+        assert!(!next.is_empty());
+        assert!((warm.distance - cold.distance).abs() <= 1e-5);
+        assert!((warm.normal - cold.normal).length3() <= 1e-5);
+        assert!((warm.point_a - cold.point_a).length3() <= 1e-4);
+        assert!((warm.point_b - cold.point_b).length3() <= 1e-4);
+
+        let (again, _) = closest_points_with_seed(a.as_ref(), &ta, b.as_ref(), &tb, Some(&next))
+            .expect("second seeded GJK query");
+        assert!((again.distance - warm.distance).abs() <= 1e-5);
+    }
+
+    #[test]
+    fn non_finite_seed_falls_back_to_the_cold_start() {
+        let a = box_shape(1.0);
+        let b = box_shape(0.5);
+        let ta = translation(0.0, 0.0, 0.0);
+        let tb = translation(2.0, 0.2, 0.0);
+        let cold = closest_points(a.as_ref(), &ta, b.as_ref(), &tb).expect("cold GJK query");
+        let invalid = vec![LocalWitness {
+            point_a: Vec4::new(f32::NAN, 0.0, 0.0, 0.0),
+            point_b: Vec4::ZERO,
+        }];
+        let (fallback, _) =
+            closest_points_with_seed(a.as_ref(), &ta, b.as_ref(), &tb, Some(&invalid))
+                .expect("fallback GJK query");
+
+        assert_eq!(cold.distance.to_bits(), fallback.distance.to_bits());
+        assert_eq!(cold.normal, fallback.normal);
+        assert_eq!(cold.point_a, fallback.point_a);
+        assert_eq!(cold.point_b, fallback.point_b);
     }
 
     #[test]
