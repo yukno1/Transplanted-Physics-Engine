@@ -39,7 +39,7 @@ pub use flags::{CollisionFlags, ShapeFlags, WorldAddedState};
 pub use handles::{
     BodyQualityId, ConnectivityEdgeId, ConnectivityNodeId, ConstraintId, ConstraintIndex,
     ConstraintSolverId, ImmediateConstraintId, MaterialId, MaterialPaletteEntryId, MotionId,
-    MotionPropertiesId, ShapeKey, SolverId,
+    MotionPropertiesId, ShapeKey, ShapeKeyPath, SolverId,
 };
 
 #[cfg(test)]

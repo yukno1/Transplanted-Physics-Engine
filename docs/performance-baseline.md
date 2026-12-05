@@ -1044,3 +1044,36 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 缓存有效性由 shape 身份/版本、非有限/重复条目过滤和 GJK 原有收敛判据保证，不做逐点 support-plane 复验；该复验会在边/曲面委托点上误杀合法 seed，也抵消本子集的收益。
 - 仍不宣称与 C++ 或真实 `.hkx` 资产逐位等价；不处理 SDK 的 GSK 特征 ID 缓存、motion welding 与 block-stream Jacobian 缓存。
 - 门禁：`cargo test` 全绿（658 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S27、`glam_parity` 与新增 6 个 `gsk_cache` 测试）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、触及文件 `rustfmt --check`、`git diff --check` 与 `cargo bench --bench simulation -- --quick` 通过。
+
+## 29. SDK 风格 ShapeKey 位布局（opt-in）
+
+### 29.1 落地范围
+
+- `src/phys_types/handles.rs` 新增 `ShapeKeyPath`，直译 SDK `hknpTypes.h:187` / `hknpTypes.inl:27` 的左对齐 key path：`makeKey(child, bits)` 用 `((child + 1) << (32 - size)) - 1`，未用低位为 `1`；`setUnusedBits`、高位掩码、`calcLocalShapeKey` 与 size=32/溢出安全回退一并移植。`src/phys_types/mod.rs` 导出该类型。
+- `src/phys_collide/query.rs` 新增 `ShapeKeyLayout::{Portable, SdkBits}`；旧 `raycast` / `leaf_key_at_local_point` 与 `shape_cast` 签名不变并委托 `Portable`，新增 `raycast_with_layout` / `leaf_key_at_local_point_with_layout` / `shape_cast_with_layout`。内部 leaf resolver 返回 `(ShapeKey, bit_size)`，compound 递归保留完整内层路径，不再截断到 16 位。
+- `src/phys_world/cinfo.rs` 新增 `shape_key_layout`（默认 `Portable`）与 `with_sdk_shape_keys()`；`World::raycast_filtered` / `cast_shape` 与自动 trigger pair key 读取当前布局。`record_trigger_transition_with_keys` 仍按调用方传入的 key 原样记录。
+- 布局只改变 query/trigger 输出的 leaf key；窄相几何、命中选择、排序、碰撞与求解数值路径不参与分派。
+
+### 29.2 SDK 风格位宽
+
+| Leaf | 位数 | 本地 key 规则 |
+|---|---:|---|
+| Mesh triangle | 25 | 24 位三角形索引 + 1 sentinel 位，避免 `0xffffffff` 与 `INVALID` 冲突 |
+| Height field | `bits_x + bits_z + 2` | SDK `shapeKeyFromCoordinates`：`(z << (1 + bits_x)) \| (x << 1) \| tri`；`bits_x = bit_width(edges_x)`，`bits_z = bit_width(edges_z)` |
+| Compound child | `max(1, bit_width(children.len()))` | 从空 path 起 `extend_key(child_index, child_bits)`，再按内层实际位数追加内层 local key |
+| Convex hull face | 9 | 本仓库诊断扩展：8 位 face index + 1 sentinel 位；其他直接凸形状仍 `ShapeKey::INVALID` |
+
+### 29.3 行为与一致性
+
+- 默认 `Portable` 时 `GOLDEN_TRACE_30`、S1–S27、`glam_parity`、默认 world snapshot、既有 trigger/raycast/shape-cast 测试与所有 leaf key 位值逐位不变。
+- `SdkBits` 下 mesh/heightfield/compound/hull face 的 key 左对齐且未用低位全 1；geometry、hit fraction、position、normal 与 portable 路径完全相同；仅 shape key 改变。
+- 1/4 线程的 opt-in trigger 事件逐位一致；新增 `tests/sdk_shape_keys.rs` 4 个集成测试覆盖默认键不变、四类 leaf 的 SDK 编码、几何不变与跨线程确定性。
+- 新增 `ShapeKeyPath` 单测（左对齐、高位掩码、低位补 1、size=32/溢出安全）与 `phys_collide::query` 单测（portable 键不变、heightfield 坐标公式、nested compound 完整路径、raycast 仅改 key）。
+
+### 29.4 边界与门禁
+
+- 移植 SDK key path 构建算法与 heightfield/compound 位推导；不移植 mesh section/material/LOD 分段、shape key mask、SDK 形状 key 的资产级字节布局，也不宣称与 C++ 或真实 `.hkx` 资产逐位等价。
+- convex hull face key 是本仓库查询诊断扩展，按 SDK 风格左对齐但不是 SDK 原生 leaf key。
+- 不处理 block-stream Jacobian、真实 VDB、C++ 黄金轨迹；本阶段不提交。
+- 门禁：`cargo test` 全绿（664 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S27、`glam_parity` 与新增 4 个 `sdk_shape_keys` 测试）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、触及文件 `rustfmt --check`、`git diff --check` 与 `cargo bench --bench simulation -- --quick` 通过。
+- quick 基准同机对照 §28：`narrowphase_box_pairs 0.002`、`narrowphase_face_clip_scratch 0.006`、`world_fall_n 0.022`、`world_stack_10 0.006 ms/step`；默认路径无新增每步工作，数值处于既有噪声带，不宣称性能收益。

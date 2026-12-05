@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::base_math::Vec4;
-use crate::phys_collide::{BodyAabb, closest_points, leaf_key_at_local_point};
+use crate::phys_collide::{BodyAabb, closest_points, leaf_key_at_local_point_with_layout};
 use crate::phys_types::{BodyId, CollisionFlags, ShapeKey};
 use crate::phys_world::contact_modifier::{ContactModifier, ContactModifierId};
 use crate::phys_world::events::TriggerEvent;
@@ -220,13 +220,15 @@ impl World {
             &body_b.transform,
         ) {
             return (
-                leaf_key_at_local_point(
+                leaf_key_at_local_point_with_layout(
                     body_a.shape.as_ref(),
                     body_a.transform.inverse_transform_point(result.point_a),
+                    self.cinfo.shape_key_layout,
                 ),
-                leaf_key_at_local_point(
+                leaf_key_at_local_point_with_layout(
                     body_b.shape.as_ref(),
                     body_b.transform.inverse_transform_point(result.point_b),
+                    self.cinfo.shape_key_layout,
                 ),
             );
         }
@@ -237,13 +239,15 @@ impl World {
         let centre_a = body_a.transform.transform_point(Vec4::ZERO);
         let centre_b = body_b.transform.transform_point(Vec4::ZERO);
         (
-            leaf_key_at_local_point(
+            leaf_key_at_local_point_with_layout(
                 body_a.shape.as_ref(),
                 body_a.transform.inverse_transform_point(centre_b),
+                self.cinfo.shape_key_layout,
             ),
-            leaf_key_at_local_point(
+            leaf_key_at_local_point_with_layout(
                 body_b.shape.as_ref(),
                 body_b.transform.inverse_transform_point(centre_a),
+                self.cinfo.shape_key_layout,
             ),
         )
     }
@@ -253,7 +257,8 @@ impl World {
     /// The detector uses broad-phase AABB pairs (canonical `(low, high)` order)
     /// so static, sleeping and non-convex trigger bodies all participate.
     /// `DONT_COLLIDE` and the world collision filter are honoured. Narrow-phase
-    /// witnesses are resolved via [`leaf_key_at_local_point`], so hull faces,
+    /// witnesses are resolved via [`crate::phys_collide::leaf_key_at_local_point`],
+    /// so hull faces,
     /// mesh triangles, height-field cells and compound children can produce
     /// leaf keys; other shapes fall back to `ShapeKey::INVALID`. Non-convex
     /// shapes have no GJK witness, so their body centre is projected into the

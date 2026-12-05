@@ -1,6 +1,7 @@
 //! `hknpWorldCinfo` — world construction info.
 
 use crate::base_math::{Vec4, Vec4Ext};
+use crate::phys_collide::ShapeKeyLayout;
 
 /// Construction info for a [`crate::phys_world::World`] (`hknpWorldCinfo`).
 ///
@@ -59,6 +60,10 @@ pub struct WorldCinfo {
     /// narrow-phase seed (default false). Disabled by default so every
     /// existing trajectory and snapshot stays bit-identical.
     pub enable_gsk_warm_start: bool,
+    /// Leaf shape-key encoding used by world queries and automatic trigger
+    /// events (default [`ShapeKeyLayout::Portable`]). SDK-style left-aligned
+    /// keys are opt-in and never affect collision/solver numerics.
+    pub shape_key_layout: ShapeKeyLayout,
     /// Whether a trigger pair that exits and re-enters in the same step emits
     /// `TriggerStatus::Updated` (`m_raiseTriggerUpdatedEvents`, default false).
     pub raise_trigger_updated_events: bool,
@@ -156,6 +161,7 @@ impl Default for WorldCinfo {
             enable_warm_starting: true,
             enable_contact_welding: false,
             enable_gsk_warm_start: false,
+            shape_key_layout: ShapeKeyLayout::Portable,
             raise_trigger_updated_events: false,
             expected_delta_time: 1.0 / 30.0,
         }
@@ -261,6 +267,20 @@ impl WorldCinfo {
         self
     }
 
+    /// Select the leaf shape-key layout emitted by queries and trigger events.
+    #[must_use]
+    pub fn with_shape_key_layout(mut self, layout: ShapeKeyLayout) -> Self {
+        self.shape_key_layout = layout;
+        self
+    }
+
+    /// Emit SDK-style left-aligned shape keys instead of the portable encoding.
+    #[must_use]
+    pub fn with_sdk_shape_keys(mut self) -> Self {
+        self.shape_key_layout = ShapeKeyLayout::SdkBits;
+        self
+    }
+
     /// Enable or disable same-step trigger `Updated` events.
     #[must_use]
     pub fn with_raise_trigger_updated_events(mut self, enabled: bool) -> Self {
@@ -298,6 +318,7 @@ mod tests {
         assert!(cinfo.enable_warm_starting);
         assert!(!cinfo.enable_contact_welding);
         assert!(!cinfo.enable_gsk_warm_start);
+        assert_eq!(cinfo.shape_key_layout, ShapeKeyLayout::Portable);
         assert!(!cinfo.raise_trigger_updated_events);
         assert!((cinfo.expected_delta_time - 1.0 / 30.0).abs() < 1e-6);
     }
@@ -317,6 +338,7 @@ mod tests {
             .with_warm_starting(false)
             .with_contact_welding(true)
             .with_gsk_warm_start(true)
+            .with_sdk_shape_keys()
             .with_raise_trigger_updated_events(true);
         assert_eq!(cinfo.name.as_deref(), Some("test"));
         assert_eq!(cinfo.body_buffer_capacity, 10);
@@ -330,6 +352,7 @@ mod tests {
         assert!(!cinfo.enable_warm_starting);
         assert!(cinfo.enable_contact_welding);
         assert!(cinfo.enable_gsk_warm_start);
+        assert_eq!(cinfo.shape_key_layout, ShapeKeyLayout::SdkBits);
         assert!(cinfo.raise_trigger_updated_events);
     }
 

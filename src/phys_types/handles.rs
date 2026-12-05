@@ -140,6 +140,141 @@ define_handle! {
     ShapeKey, u32, 0xFFFF_FFFF
 }
 
+/// Port of `hknpShapeKeyPath`: a left-aligned hierarchy of shape-key parts.
+///
+/// The SDK fills a `u32` key from the most significant bit downwards and sets
+/// every unused low bit to `1`. This struct keeps the same key/size pair and
+/// reproduces `hknpShapeKeyPath::makeKey` without requiring the SDK's lookup
+/// table. Invalid/overflowing operations leave the path unchanged rather than
+/// panicking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeKeyPath {
+    key: ShapeKey,
+    size: u8,
+}
+
+impl ShapeKeyPath {
+    /// Mask of the `size` most significant bits (`hknpShapeKeyPath_usedBitsMaskTable`).
+    #[inline]
+    fn used_bits_mask(size: u8) -> u32 {
+        match size {
+            0 => 0,
+            size if size >= 32 => u32::MAX,
+            size => u32::MAX << (32 - size),
+        }
+    }
+
+    /// `hknpShapeKeyPath()` — empty path with the invalid sentinel.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            key: ShapeKey::INVALID,
+            size: 0,
+        }
+    }
+
+    /// `hknpShapeKeyPath(sourceKey, bitSize)`.
+    #[inline]
+    pub const fn from_key(key: ShapeKey, bit_size: u8) -> Self {
+        Self {
+            key,
+            size: if bit_size > 32 { 32 } else { bit_size },
+        }
+    }
+
+    /// `setFromLocalKey`: left-align a right-aligned local key and fill the
+    /// remaining low bits with `1`.
+    #[inline]
+    pub fn from_local_key(local_key: u32, bit_size: u8) -> Self {
+        if bit_size == 0 {
+            return Self::new();
+        }
+        let bits = bit_size.min(32);
+        let local = if bits == 32 {
+            local_key
+        } else {
+            local_key & ((1u32 << bits) - 1)
+        };
+        let key = if bits == 32 {
+            local
+        } else {
+            (local.wrapping_add(1) << (32 - bits)).wrapping_sub(1)
+        };
+        Self {
+            key: ShapeKey::new(key),
+            size: bits,
+        }
+    }
+
+    /// `makeKey(childId, sizeInBits)`; returns `INVALID` on overflow.
+    #[inline]
+    pub fn make_key(self, child_id: u32, child_bits: u8) -> ShapeKey {
+        let size = self.size as u16 + child_bits as u16;
+        if size > 32 {
+            return ShapeKey::INVALID;
+        }
+        let size = size as u8;
+        let child = if child_bits == 32 {
+            child_id
+        } else {
+            child_id & ((1u32 << child_bits) - 1)
+        };
+        let subkey = if size == 32 {
+            child
+        } else {
+            (child.wrapping_add(1) << (32 - size)).wrapping_sub(1)
+        };
+        ShapeKey::new((self.key.raw() & Self::used_bits_mask(self.size)) | subkey)
+    }
+
+    /// `extendKey`: append a child part in place. Overflow leaves the path
+    /// unchanged so malformed keys cannot produce a bogus `INVALID` sentinel.
+    #[inline]
+    pub fn extend_key(&mut self, child_id: u32, child_bits: u8) {
+        let extended = self.make_key(child_id, child_bits);
+        if extended.is_valid() || child_bits == 0 {
+            self.key = extended;
+            self.size = (self.size as u16 + child_bits as u16) as u8;
+        }
+    }
+
+    /// `getKey()`.
+    #[inline]
+    pub const fn get_key(self) -> ShapeKey {
+        self.key
+    }
+
+    /// `getKeySize()`.
+    #[inline]
+    pub const fn get_key_size(self) -> u8 {
+        self.size
+    }
+
+    /// `setUnusedBits()`.
+    #[inline]
+    pub fn set_unused_bits(&mut self) {
+        let unused = !Self::used_bits_mask(self.size);
+        self.key = ShapeKey::new(self.key.raw() | unused);
+    }
+
+    /// `calcLocalShapeKey`: right-aligned local part of the stored key.
+    #[inline]
+    pub fn local_key(self) -> u32 {
+        if self.size == 0 {
+            0
+        } else {
+            self.key.raw() >> (32 - self.size)
+        }
+    }
+}
+
+impl Default for ShapeKeyPath {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 define_handle! {
     /// `hknpSolverId` — solver identifier (`hkUint32`, invalid `HK_INT32_MAX`).
     SolverId, u32, 0x7FFF_FFFF
@@ -281,6 +416,46 @@ mod tests {
         assert_eq!(MaterialId::PRESET_DEFAULT.raw(), 0);
         assert_eq!(MaterialId::PRESET_CONTACT_SOLVER_TRIGGER.raw(), 3);
         assert_eq!(BodyQualityId::PRESET_DEBRIS_TRIANGLE_WELDED.raw(), 2);
+    }
+
+    #[test]
+    fn shape_key_path_matches_sdk_left_aligned_layout() {
+        let empty = ShapeKeyPath::new();
+        assert_eq!(empty.get_key(), ShapeKey::INVALID);
+        assert_eq!(empty.get_key_size(), 0);
+        assert_eq!(empty.local_key(), 0);
+
+        let local = ShapeKeyPath::from_local_key(5, 8);
+        assert_eq!(local.get_key().raw(), 0x05FF_FFFF);
+        assert_eq!(local.get_key_size(), 8);
+        assert_eq!(local.local_key(), 5);
+
+        let extended = local.make_key(2, 4);
+        assert_eq!(extended.raw(), 0x052F_FFFF);
+        assert_eq!(ShapeKeyPath::from_key(extended, 12).local_key(), 0x052);
+
+        let mut path = local;
+        path.extend_key(2, 4);
+        assert_eq!(path.get_key(), extended);
+        assert_eq!(path.get_key_size(), 12);
+    }
+
+    #[test]
+    fn shape_key_path_marks_unused_bits_and_handles_overflow() {
+        let mut path = ShapeKeyPath::from_key(ShapeKey::new(0x1234_5678), 16);
+        path.set_unused_bits();
+        assert_eq!(path.get_key().raw(), 0x1234_FFFF);
+
+        let full = ShapeKeyPath::from_local_key(u32::MAX, 32);
+        assert_eq!(full.get_key_size(), 32);
+        let _ = full.local_key();
+        let _ = full.make_key(0, 1);
+
+        let mut guarded = ShapeKeyPath::from_local_key(1, 8);
+        let before = guarded;
+        assert_eq!(guarded.make_key(1, 25), ShapeKey::INVALID);
+        guarded.extend_key(1, 25);
+        assert_eq!(guarded, before);
     }
 
     #[test]

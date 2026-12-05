@@ -41,7 +41,7 @@ use crate::phys_shape::{CompoundShape, HeightFieldShape, MeshShape, Shape, Trian
 use crate::phys_types::{ShapeKey, ShapeType};
 
 use crate::phys_collide::gjk::closest_points;
-use crate::phys_collide::query::leaf_key;
+use crate::phys_collide::query::{ShapeKeyLayout, compound_key, height_field_key, mesh_leaf_key};
 
 /// `HKNP_DEFAULT_SHAPE_CAST_ACCURACY`.
 pub const DEFAULT_SHAPE_CAST_TOLERANCE: f32 = 0.001;
@@ -79,6 +79,33 @@ pub fn shape_cast(
     max_distance: f32,
     tolerance: f32,
 ) -> Option<ShapeCastHit> {
+    shape_cast_with_layout(
+        query_shape,
+        query_transform,
+        target_shape,
+        target_transform,
+        direction,
+        max_distance,
+        tolerance,
+        ShapeKeyLayout::Portable,
+    )
+}
+
+/// Cast a shape with an explicit leaf [`ShapeKeyLayout`].
+///
+/// Geometry, hit selection and ordering are identical to [`shape_cast`]; only
+/// the emitted `shape_key` encoding changes.
+#[allow(clippy::too_many_arguments)]
+pub fn shape_cast_with_layout(
+    query_shape: &dyn Shape,
+    query_transform: &Transform,
+    target_shape: &dyn Shape,
+    target_transform: &Transform,
+    direction: Vec4,
+    max_distance: f32,
+    tolerance: f32,
+    layout: ShapeKeyLayout,
+) -> Option<ShapeCastHit> {
     if !query_shape.is_convex() {
         return None;
     }
@@ -96,10 +123,16 @@ pub fn shape_cast(
         direction,
         max_distance,
         tolerance,
+        layout,
     )
+    .map(|(hit, _)| hit)
 }
 
+/// Internal hit plus the number of used bits in its SDK-style shape key.
+type KeyedShapeCastHit = (ShapeCastHit, u8);
+
 /// glam 内部实现：`direction` 已归一化。复合形状递归也走此入口。
+#[allow(clippy::too_many_arguments)]
 fn shape_cast_impl(
     query_shape: &dyn Shape,
     query_transform: &Transform,
@@ -108,7 +141,8 @@ fn shape_cast_impl(
     direction: Vec4,
     max_distance: f32,
     tolerance: f32,
-) -> Option<ShapeCastHit> {
+    layout: ShapeKeyLayout,
+) -> Option<KeyedShapeCastHit> {
     match target_shape.shape_type() {
         ShapeType::Mesh => cast_mesh(
             query_shape,
@@ -121,6 +155,7 @@ fn shape_cast_impl(
             direction,
             max_distance,
             tolerance,
+            layout,
         ),
         ShapeType::HeightField => cast_height_field(
             query_shape,
@@ -133,6 +168,7 @@ fn shape_cast_impl(
             direction,
             max_distance,
             tolerance,
+            layout,
         ),
         ShapeType::Compound => cast_compound(
             query_shape,
@@ -145,6 +181,7 @@ fn shape_cast_impl(
             direction,
             max_distance,
             tolerance,
+            layout,
         ),
         _ => cast_convex(
             query_shape,
@@ -155,7 +192,8 @@ fn shape_cast_impl(
             max_distance,
             tolerance,
             ShapeKey::INVALID,
-        ),
+        )
+        .map(|hit| (hit, 0)),
     }
 }
 
@@ -296,6 +334,7 @@ fn local_swept_aabb(
     crate::phys_shape::transform_aabb(&target_transform.inverse(), &swept)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cast_mesh(
     query_shape: &dyn Shape,
     query_transform: &Transform,
@@ -304,7 +343,8 @@ fn cast_mesh(
     direction: Vec4,
     max_distance: f32,
     tolerance: f32,
-) -> Option<ShapeCastHit> {
+    layout: ShapeKeyLayout,
+) -> Option<KeyedShapeCastHit> {
     let local_swept = local_swept_aabb(
         query_shape,
         query_transform,
@@ -312,7 +352,7 @@ fn cast_mesh(
         direction,
         max_distance,
     );
-    let mut best: Option<(f32, u32, ShapeCastHit)> = None;
+    let mut best: Option<(f32, u32, ShapeCastHit, u8)> = None;
     if mesh.bvh_nodes().is_empty() {
         return None;
     }
@@ -339,7 +379,7 @@ fn cast_mesh(
                     ];
                     let leaf =
                         TriangleShape::with_convex_radius(points[0], points[1], points[2], 0.0);
-                    let key = leaf_key::new(leaf_key::MESH, triangle_index);
+                    let (key, bits) = mesh_leaf_key(triangle_index, layout);
                     let Some(hit) = cast_convex(
                         query_shape,
                         query_transform,
@@ -353,21 +393,22 @@ fn cast_mesh(
                         continue;
                     };
                     let better = match &best {
-                        Some((fraction, index, _)) => {
+                        Some((fraction, index, _, _)) => {
                             (hit.fraction, triangle_index) < (*fraction, *index)
                         }
                         None => true,
                     };
                     if better {
-                        best = Some((hit.fraction, triangle_index, hit));
+                        best = Some((hit.fraction, triangle_index, hit, bits));
                     }
                 }
             }
         }
     }
-    best.map(|(_, _, hit)| hit)
+    best.map(|(_, _, hit, bits)| (hit, bits))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cast_height_field(
     query_shape: &dyn Shape,
     query_transform: &Transform,
@@ -376,7 +417,8 @@ fn cast_height_field(
     direction: Vec4,
     max_distance: f32,
     tolerance: f32,
-) -> Option<ShapeCastHit> {
+    layout: ShapeKeyLayout,
+) -> Option<KeyedShapeCastHit> {
     let local_swept = local_swept_aabb(
         query_shape,
         query_transform,
@@ -401,7 +443,7 @@ fn cast_height_field(
     if cell_min_x > cell_max_x || cell_min_z > cell_max_z {
         return None;
     }
-    let mut best: Option<(f32, ShapeKey, ShapeCastHit)> = None;
+    let mut best: Option<(f32, ShapeKey, u8, ShapeCastHit)> = None;
     for z in cell_min_z..=cell_max_z {
         for x in cell_min_x..=cell_max_x {
             let p00 = heightfield.vertex(x, z);
@@ -410,7 +452,7 @@ fn cast_height_field(
             let p11 = heightfield.vertex(x + 1, z + 1);
             for (points, sub) in [([p00, p10, p11], 0usize), ([p00, p11, p01], 1usize)] {
                 let leaf = TriangleShape::with_convex_radius(points[0], points[1], points[2], 0.0);
-                let key = leaf_key::height_field(z, x, sub);
+                let (key, bits) = height_field_key(heightfield, z, x, sub, layout);
                 let Some(hit) = cast_convex(
                     query_shape,
                     query_transform,
@@ -424,18 +466,19 @@ fn cast_height_field(
                     continue;
                 };
                 let better = match &best {
-                    Some((fraction, current, _)) => (hit.fraction, key) < (*fraction, *current),
+                    Some((fraction, current, _, _)) => (hit.fraction, key) < (*fraction, *current),
                     None => true,
                 };
                 if better {
-                    best = Some((hit.fraction, key, hit));
+                    best = Some((hit.fraction, key, bits, hit));
                 }
             }
         }
     }
-    best.map(|(_, _, hit)| hit)
+    best.map(|(_, _, bits, hit)| (hit, bits))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cast_compound(
     query_shape: &dyn Shape,
     query_transform: &Transform,
@@ -444,7 +487,8 @@ fn cast_compound(
     direction: Vec4,
     max_distance: f32,
     tolerance: f32,
-) -> Option<ShapeCastHit> {
+    layout: ShapeKeyLayout,
+) -> Option<KeyedShapeCastHit> {
     let local_swept = local_swept_aabb(
         query_shape,
         query_transform,
@@ -452,13 +496,13 @@ fn cast_compound(
         direction,
         max_distance,
     );
-    let mut best: Option<(f32, usize, ShapeCastHit)> = None;
+    let mut best: Option<(f32, usize, ShapeCastHit, u8)> = None;
     for (child_index, child) in compound.children().iter().enumerate() {
         if !child.calc_aabb().overlaps(&local_swept) {
             continue;
         }
         let child_transform = compose_transform(compound_transform, &child.transform);
-        let Some(hit) = shape_cast_impl(
+        let Some((child_hit, inner_bits)) = shape_cast_impl(
             query_shape,
             query_transform,
             child.shape.as_ref(),
@@ -466,22 +510,29 @@ fn cast_compound(
             direction,
             max_distance,
             tolerance,
+            layout,
         ) else {
             continue;
         };
+        let (key, bits) = compound_key(
+            compound,
+            child_index,
+            (child_hit.shape_key, inner_bits),
+            layout,
+        );
         let hit = ShapeCastHit {
-            shape_key: leaf_key::compound_child(child_index, hit.shape_key),
-            ..hit
+            shape_key: key,
+            ..child_hit
         };
         let better = match &best {
-            Some((fraction, index, _)) => (hit.fraction, child_index) < (*fraction, *index),
+            Some((fraction, index, _, _)) => (hit.fraction, child_index) < (*fraction, *index),
             None => true,
         };
         if better {
-            best = Some((hit.fraction, child_index, hit));
+            best = Some((hit.fraction, child_index, hit, bits));
         }
     }
-    best.map(|(_, _, hit)| hit)
+    best.map(|(_, _, hit, bits)| (hit, bits))
 }
 
 /// Compose a parent world transform with a child local transform.

@@ -59,5 +59,10 @@ pub use gjk::{GjkResult, closest_points, intersects};
 pub use manifold::{ContactPoint, Manifold};
 pub(crate) use narrowphase::collide_with_tolerance_seeded;
 pub use narrowphase::{collide, collide_with_tolerance};
-pub use query::{RayHit, leaf_key_at_local_point, point_distance, ray_aabb, raycast};
-pub use shape_cast::{DEFAULT_SHAPE_CAST_TOLERANCE, ShapeCastHit, shape_cast};
+pub use query::{
+    RayHit, ShapeKeyLayout, leaf_key_at_local_point, leaf_key_at_local_point_with_layout,
+    point_distance, ray_aabb, raycast, raycast_with_layout,
+};
+pub use shape_cast::{
+    DEFAULT_SHAPE_CAST_TOLERANCE, ShapeCastHit, shape_cast, shape_cast_with_layout,
+};

@@ -37,7 +37,7 @@ use crate::phys_shape::{
     BoxShape, CapsuleShape, CompoundShape, ConvexHullShape, CylinderShape, HeightFieldShape,
     MeshShape, Shape, SphereShape,
 };
-use crate::phys_types::{ShapeKey, ShapeType};
+use crate::phys_types::{ShapeKey, ShapeKeyPath, ShapeType};
 
 use crate::phys_collide::gjk::{GjkResult, closest_points};
 use crate::phys_collide::support::inverse_rotate;
@@ -104,6 +104,112 @@ pub mod leaf_key {
     }
 }
 
+/// Encoding used for the leaf [`ShapeKey`] attached to query results.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShapeKeyLayout {
+    /// The existing portable `(kind << 24) | index` encoding (default).
+    #[default]
+    Portable,
+    /// SDK-style left-aligned keys built with [`ShapeKeyPath`].
+    SdkBits,
+}
+
+impl ShapeKeyLayout {
+    /// Whether keys are emitted in SDK-style left-aligned form.
+    #[inline]
+    fn is_sdk(self) -> bool {
+        matches!(self, Self::SdkBits)
+    }
+}
+
+/// Number of bits required to represent `value` (`32 - clz(value)`).
+fn bit_width(value: usize) -> u8 {
+    if value == 0 {
+        0
+    } else {
+        (usize::BITS - value.leading_zeros()) as u8
+    }
+}
+
+/// Mesh leaf keys use 24 triangle-index bits plus one sentinel bit so a
+/// representable key can never collide with `ShapeKey::INVALID`.
+const MESH_KEY_BITS: u8 = 25;
+/// Convex-hull face keys are a local diagnostic extension: 8 face-index bits
+/// plus one sentinel bit.
+const HULL_FACE_KEY_BITS: u8 = 9;
+
+/// Encode a mesh triangle key and report its used-bit count.
+pub(crate) fn mesh_leaf_key(index: u32, layout: ShapeKeyLayout) -> (ShapeKey, u8) {
+    if layout.is_sdk() {
+        (
+            ShapeKeyPath::from_local_key(index, MESH_KEY_BITS).get_key(),
+            MESH_KEY_BITS,
+        )
+    } else {
+        (leaf_key::new(leaf_key::MESH, index), 0)
+    }
+}
+
+/// Encode a convex-hull face key and report its used-bit count.
+fn hull_face_key(index: u32, layout: ShapeKeyLayout) -> (ShapeKey, u8) {
+    if layout.is_sdk() {
+        (
+            ShapeKeyPath::from_local_key(index, HULL_FACE_KEY_BITS).get_key(),
+            HULL_FACE_KEY_BITS,
+        )
+    } else {
+        (leaf_key::new(leaf_key::CONVEX_HULL_FACE, index), 0)
+    }
+}
+
+/// SDK height-field bit count: `bits_x + bits_z + 1` for coordinates/triangle
+/// plus one sentinel bit (`hknpHeightFieldShape.cpp:75`).
+fn height_field_key_bits(height_field: &HeightFieldShape) -> u8 {
+    let edges_x = height_field.int_size_x().saturating_sub(1);
+    let edges_z = height_field.int_size_z().saturating_sub(1);
+    bit_width(edges_x) + bit_width(edges_z) + 2
+}
+
+/// Encode a height-field cell/sub-triangle key and report its used-bit count.
+pub(crate) fn height_field_key(
+    height_field: &HeightFieldShape,
+    cell_z: usize,
+    cell_x: usize,
+    sub_triangle: usize,
+    layout: ShapeKeyLayout,
+) -> (ShapeKey, u8) {
+    if layout.is_sdk() {
+        let bits_x = bit_width(height_field.int_size_x().saturating_sub(1));
+        let bits = height_field_key_bits(height_field);
+        let local =
+            ((cell_z as u32) << (1 + bits_x)) | ((cell_x as u32) << 1) | (sub_triangle as u32 & 1);
+        (ShapeKeyPath::from_local_key(local, bits).get_key(), bits)
+    } else {
+        (leaf_key::height_field(cell_z, cell_x, sub_triangle), 0)
+    }
+}
+
+/// Prepend a compound child id to an already encoded inner key.
+pub(crate) fn compound_key(
+    compound: &CompoundShape,
+    child_index: usize,
+    inner: (ShapeKey, u8),
+    layout: ShapeKeyLayout,
+) -> (ShapeKey, u8) {
+    if layout.is_sdk() {
+        let child_bits = bit_width(compound.children().len()).max(1);
+        let mut path = ShapeKeyPath::new();
+        path.extend_key(child_index as u32, child_bits);
+        if inner.1 > 0 && inner.0.is_valid() {
+            let local = ShapeKeyPath::from_key(inner.0, inner.1).local_key();
+            path.extend_key(local, inner.1);
+        }
+        (path.get_key(), path.get_key_size())
+    } else {
+        (leaf_key::compound_child(child_index, inner.0), 0)
+    }
+}
+
 /// Maximum conservative-advancement steps before giving up.
 const MAX_ADVANCE_STEPS: usize = 32;
 /// Contact threshold for the ray point.
@@ -134,13 +240,38 @@ pub fn raycast(
     direction: Vec4,
     max_length: f32,
 ) -> Option<RayHit> {
+    raycast_with_layout(
+        shape,
+        transform,
+        origin,
+        direction,
+        max_length,
+        ShapeKeyLayout::Portable,
+    )
+}
+
+/// Cast a ray with an explicit leaf [`ShapeKeyLayout`].
+///
+/// Geometry, hit selection and ordering are identical to [`raycast`]; only the
+/// emitted `shape_key` encoding changes.
+pub fn raycast_with_layout(
+    shape: &dyn Shape,
+    transform: &Transform,
+    origin: Vec4,
+    direction: Vec4,
+    max_length: f32,
+    layout: ShapeKeyLayout,
+) -> Option<RayHit> {
     let direction_length = direction.length3();
     if direction_length <= 1e-10 || max_length <= 0.0 {
         return None;
     }
     let direction = direction / direction_length;
-    raycast_impl(shape, transform, origin, direction, max_length)
+    raycast_impl(shape, transform, origin, direction, max_length, layout).map(|(hit, _)| hit)
 }
+
+/// Internal hit plus the number of used bits in its SDK-style shape key.
+type KeyedRayHit = (RayHit, u8);
 
 /// glam 内部实现：`direction` 已归一化。复合形状递归也走此入口。
 fn raycast_impl(
@@ -149,7 +280,8 @@ fn raycast_impl(
     origin: Vec4,
     direction: Vec4,
     max_length: f32,
-) -> Option<RayHit> {
+    layout: ShapeKeyLayout,
+) -> Option<KeyedRayHit> {
     match shape.shape_type() {
         ShapeType::Mesh => raycast_mesh(
             shape
@@ -160,6 +292,7 @@ fn raycast_impl(
             origin,
             direction,
             max_length,
+            layout,
         ),
         ShapeType::HeightField => raycast_height_field(
             shape
@@ -170,6 +303,7 @@ fn raycast_impl(
             origin,
             direction,
             max_length,
+            layout,
         ),
         ShapeType::Compound => raycast_compound(
             shape
@@ -180,30 +314,31 @@ fn raycast_impl(
             origin,
             direction,
             max_length,
+            layout,
         ),
         ShapeType::Convex => {
             if let Some(sphere) = shape.as_any().downcast_ref::<SphereShape>() {
                 if let Some(hit) = raycast_sphere(sphere, transform, origin, direction, max_length)
                 {
-                    return Some(hit);
+                    return Some((hit, 0));
                 }
             }
             if let Some(box_shape) = shape.as_any().downcast_ref::<BoxShape>() {
                 if let Some(hit) = raycast_box(box_shape, transform, origin, direction, max_length)
                 {
-                    return Some(hit);
+                    return Some((hit, 0));
                 }
             }
             if let Some(hull) = shape.as_any().downcast_ref::<ConvexHullShape>() {
-                if let Some(hit) =
-                    raycast_convex_hull_faces(hull, transform, origin, direction, max_length)
-                {
+                if let Some(hit) = raycast_convex_hull_faces(
+                    hull, transform, origin, direction, max_length, layout,
+                ) {
                     return Some(hit);
                 }
             }
-            raycast_convex(shape, transform, origin, direction, max_length)
+            raycast_convex(shape, transform, origin, direction, max_length).map(|hit| (hit, 0))
         }
-        _ => raycast_convex(shape, transform, origin, direction, max_length),
+        _ => raycast_convex(shape, transform, origin, direction, max_length).map(|hit| (hit, 0)),
     }
 }
 
@@ -313,7 +448,8 @@ fn raycast_convex_hull_faces(
     origin: Vec4,
     direction: Vec4,
     max_length: f32,
-) -> Option<RayHit> {
+    layout: ShapeKeyLayout,
+) -> Option<KeyedRayHit> {
     if hull.faces().is_empty() || hull.convex_radius().abs() > 1e-6 {
         return None;
     }
@@ -340,11 +476,20 @@ fn raycast_convex_hull_faces(
             best = Some((fraction, index, normal));
         }
     }
-    best.map(|(fraction, index, local_normal)| RayHit {
-        hit_fraction: fraction,
-        position: transform_point_glam(transform, local_origin + local_direction * fraction),
-        normal: rotate_vec(transform.rotation, local_normal),
-        shape_key: leaf_key::new(leaf_key::CONVEX_HULL_FACE, index as u32),
+    best.map(|(fraction, index, local_normal)| {
+        let (shape_key, bits) = hull_face_key(index as u32, layout);
+        (
+            RayHit {
+                hit_fraction: fraction,
+                position: transform_point_glam(
+                    transform,
+                    local_origin + local_direction * fraction,
+                ),
+                normal: rotate_vec(transform.rotation, local_normal),
+                shape_key,
+            },
+            bits,
+        )
     })
 }
 
@@ -576,35 +721,56 @@ fn closest_point_on_triangle(p: Vec4, a: Vec4, b: Vec4, c: Vec4) -> Vec4 {
 /// two streams share one encoding. Returns `ShapeKey::INVALID` for shapes that
 /// have no ported leaf subdivision or when no leaf can be resolved.
 pub fn leaf_key_at_local_point(shape: &dyn Shape, local_point: Vec4) -> ShapeKey {
+    leaf_key_with_bits_at_local_point(shape, local_point, ShapeKeyLayout::Portable).0
+}
+
+/// Resolve a leaf key with an explicit [`ShapeKeyLayout`].
+pub fn leaf_key_at_local_point_with_layout(
+    shape: &dyn Shape,
+    local_point: Vec4,
+    layout: ShapeKeyLayout,
+) -> ShapeKey {
+    leaf_key_with_bits_at_local_point(shape, local_point, layout).0
+}
+
+fn leaf_key_with_bits_at_local_point(
+    shape: &dyn Shape,
+    local_point: Vec4,
+    layout: ShapeKeyLayout,
+) -> (ShapeKey, u8) {
     match shape.shape_type() {
         ShapeType::Convex => {
             if let Some(hull) = shape.as_any().downcast_ref::<ConvexHullShape>() {
-                return hull_face_key_at_local_point(hull, local_point);
+                return hull_face_key_at_local_point(hull, local_point, layout);
             }
         }
         ShapeType::Mesh => {
             if let Some(mesh) = shape.as_any().downcast_ref::<MeshShape>() {
-                return mesh_leaf_key_at_local_point(mesh, local_point);
+                return mesh_leaf_key_at_local_point(mesh, local_point, layout);
             }
         }
         ShapeType::HeightField => {
             if let Some(height_field) = shape.as_any().downcast_ref::<HeightFieldShape>() {
-                return height_field_leaf_key_at_local_point(height_field, local_point);
+                return height_field_leaf_key_at_local_point(height_field, local_point, layout);
             }
         }
         ShapeType::Compound => {
             if let Some(compound) = shape.as_any().downcast_ref::<CompoundShape>() {
-                return compound_leaf_key_at_local_point(compound, local_point);
+                return compound_leaf_key_at_local_point(compound, local_point, layout);
             }
         }
         _ => {}
     }
-    ShapeKey::INVALID
+    (ShapeKey::INVALID, 0)
 }
 
-fn hull_face_key_at_local_point(hull: &ConvexHullShape, local_point: Vec4) -> ShapeKey {
+fn hull_face_key_at_local_point(
+    hull: &ConvexHullShape,
+    local_point: Vec4,
+    layout: ShapeKeyLayout,
+) -> (ShapeKey, u8) {
     if hull.faces().is_empty() {
-        return ShapeKey::INVALID;
+        return (ShapeKey::INVALID, 0);
     }
     let vertices = hull.vertices();
     let mut best: Option<(f32, u32)> = None;
@@ -622,14 +788,18 @@ fn hull_face_key_at_local_point(hull: &ConvexHullShape, local_point: Vec4) -> Sh
             best = Some((distance_sq, index as u32));
         }
     }
-    best.map_or(ShapeKey::INVALID, |(_, index)| {
-        leaf_key::new(leaf_key::CONVEX_HULL_FACE, index)
+    best.map_or((ShapeKey::INVALID, 0), |(_, index)| {
+        hull_face_key(index, layout)
     })
 }
 
-fn mesh_leaf_key_at_local_point(mesh: &MeshShape, local_point: Vec4) -> ShapeKey {
+fn mesh_leaf_key_at_local_point(
+    mesh: &MeshShape,
+    local_point: Vec4,
+    layout: ShapeKeyLayout,
+) -> (ShapeKey, u8) {
     if mesh.bvh_nodes().is_empty() {
-        return ShapeKey::INVALID;
+        return (ShapeKey::INVALID, 0);
     }
     let mut best: Option<(f32, u32)> = None;
     let mut stack = vec![0usize];
@@ -663,19 +833,20 @@ fn mesh_leaf_key_at_local_point(mesh: &MeshShape, local_point: Vec4) -> ShapeKey
             }
         }
     }
-    best.map_or(ShapeKey::INVALID, |(_, index)| {
-        leaf_key::new(leaf_key::MESH, index)
+    best.map_or((ShapeKey::INVALID, 0), |(_, index)| {
+        mesh_leaf_key(index, layout)
     })
 }
 
 fn height_field_leaf_key_at_local_point(
     height_field: &HeightFieldShape,
     local_point: Vec4,
-) -> ShapeKey {
+    layout: ShapeKeyLayout,
+) -> (ShapeKey, u8) {
     let size_x = height_field.int_size_x();
     let size_z = height_field.int_size_z();
     if size_x < 2 || size_z < 2 {
-        return ShapeKey::INVALID;
+        return (ShapeKey::INVALID, 0);
     }
     let scale = height_field.scale();
     let cell_x = (local_point.x / scale.x).floor().max(0.0) as usize;
@@ -695,13 +866,17 @@ fn height_field_leaf_key_at_local_point(
             best = Some((distance_sq, sub_triangle));
         }
     }
-    best.map_or(ShapeKey::INVALID, |(_, sub_triangle)| {
-        leaf_key::height_field(cell_z, cell_x, sub_triangle)
+    best.map_or((ShapeKey::INVALID, 0), |(_, sub_triangle)| {
+        height_field_key(height_field, cell_z, cell_x, sub_triangle, layout)
     })
 }
 
-fn compound_leaf_key_at_local_point(compound: &CompoundShape, local_point: Vec4) -> ShapeKey {
-    let mut best: Option<(f32, usize, ShapeKey)> = None;
+fn compound_leaf_key_at_local_point(
+    compound: &CompoundShape,
+    local_point: Vec4,
+    layout: ShapeKeyLayout,
+) -> (ShapeKey, u8) {
+    let mut best: Option<(f32, usize, (ShapeKey, u8))> = None;
     for (child_index, child) in compound.children().iter().enumerate() {
         let child_point = inverse_transform_point(&child.transform, local_point);
         let distance = closest_points(
@@ -720,12 +895,13 @@ fn compound_leaf_key_at_local_point(compound: &CompoundShape, local_point: Vec4)
                 .max(0.0)
         });
         if best.is_none_or(|(current, _, _)| distance < current) {
-            let inner = leaf_key_at_local_point(child.shape.as_ref(), child_point);
+            let inner =
+                leaf_key_with_bits_at_local_point(child.shape.as_ref(), child_point, layout);
             best = Some((distance, child_index, inner));
         }
     }
-    best.map_or(ShapeKey::INVALID, |(_, child_index, inner)| {
-        leaf_key::compound_child(child_index, inner)
+    best.map_or((ShapeKey::INVALID, 0), |(_, child_index, inner)| {
+        compound_key(compound, child_index, inner, layout)
     })
 }
 
@@ -736,13 +912,14 @@ fn raycast_mesh(
     origin: Vec4,
     direction: Vec4,
     max_length: f32,
-) -> Option<RayHit> {
+    layout: ShapeKeyLayout,
+) -> Option<KeyedRayHit> {
     if mesh.bvh_nodes().is_empty() {
         return None;
     }
     let local_origin = inverse_transform_point(transform, origin);
     let local_direction = inverse_rotate(transform.rotation, direction);
-    let mut best: Option<(f32, ShapeKey, Vec4, Vec4)> = None;
+    let mut best: Option<(f32, ShapeKey, u8, Vec4, Vec4)> = None;
 
     let mut stack = vec![0usize];
     while let Some(node_index) = stack.pop() {
@@ -772,30 +949,37 @@ fn raycast_mesh(
                     if t > max_length {
                         continue;
                     }
-                    let key = leaf_key::new(leaf_key::MESH, triangle_index);
+                    let (key, bits) = mesh_leaf_key(triangle_index, layout);
                     let better = match &best {
-                        Some((current, current_key, _, _)) => (t, key) < (*current, *current_key),
+                        Some((current, current_key, _, _, _)) => {
+                            (t, key) < (*current, *current_key)
+                        }
                         None => true,
                     };
                     if better {
-                        best = Some((t, key, local_origin + local_direction * t, normal));
+                        best = Some((t, key, bits, local_origin + local_direction * t, normal));
                     }
                 }
             }
         }
     }
 
-    best.map(|(fraction, key, position, normal)| RayHit {
-        hit_fraction: fraction,
-        position: transform_point_glam(transform, position),
-        normal: rotate_vec(transform.rotation, normal),
-        shape_key: key,
+    best.map(|(fraction, key, bits, position, normal)| {
+        (
+            RayHit {
+                hit_fraction: fraction,
+                position: transform_point_glam(transform, position),
+                normal: rotate_vec(transform.rotation, normal),
+                shape_key: key,
+            },
+            bits,
+        )
     })
 }
 
 /// Best height-field leaf hit: `(distance, leaf key, local position, local
 /// normal)`.
-type HeightFieldHit = (f32, ShapeKey, Vec4, Vec4);
+type HeightFieldHit = (f32, ShapeKey, u8, Vec4, Vec4);
 
 /// Walk the height-field cells inside the ray interval.
 fn raycast_height_field(
@@ -804,7 +988,8 @@ fn raycast_height_field(
     origin: Vec4,
     direction: Vec4,
     max_length: f32,
-) -> Option<RayHit> {
+    layout: ShapeKeyLayout,
+) -> Option<KeyedRayHit> {
     let size_x = heightfield.int_size_x();
     let size_z = heightfield.int_size_z();
     if size_x < 2 || size_z < 2 {
@@ -854,23 +1039,28 @@ fn raycast_height_field(
                 if t > max_length {
                     continue;
                 }
-                let key = leaf_key::height_field(z, x, sub);
+                let (key, bits) = height_field_key(heightfield, z, x, sub, layout);
                 let better = match &best {
-                    Some((current, current_key, _, _)) => (t, key) < (*current, *current_key),
+                    Some((current, current_key, _, _, _)) => (t, key) < (*current, *current_key),
                     None => true,
                 };
                 if better {
-                    best = Some((t, key, local_origin + local_direction * t, normal));
+                    best = Some((t, key, bits, local_origin + local_direction * t, normal));
                 }
             }
         }
     }
 
-    best.map(|(fraction, key, position, normal)| RayHit {
-        hit_fraction: fraction,
-        position: transform_point_glam(transform, position),
-        normal: rotate_vec(transform.rotation, normal),
-        shape_key: key,
+    best.map(|(fraction, key, bits, position, normal)| {
+        (
+            RayHit {
+                hit_fraction: fraction,
+                position: transform_point_glam(transform, position),
+                normal: rotate_vec(transform.rotation, normal),
+                shape_key: key,
+            },
+            bits,
+        )
     })
 }
 
@@ -881,32 +1071,40 @@ fn raycast_compound(
     origin: Vec4,
     direction: Vec4,
     max_length: f32,
-) -> Option<RayHit> {
-    let mut best: Option<(f32, usize, RayHit)> = None;
+    layout: ShapeKeyLayout,
+) -> Option<KeyedRayHit> {
+    let mut best: Option<(f32, usize, RayHit, u8)> = None;
     for (child_index, child) in compound.children().iter().enumerate() {
         let child_transform = compose_transform(transform, &child.transform);
-        let Some(hit) = raycast_impl(
+        let Some((child_hit, inner_bits)) = raycast_impl(
             child.shape.as_ref(),
             &child_transform,
             origin,
             direction,
             max_length,
+            layout,
         ) else {
             continue;
         };
+        let (key, bits) = compound_key(
+            compound,
+            child_index,
+            (child_hit.shape_key, inner_bits),
+            layout,
+        );
         let hit = RayHit {
-            shape_key: leaf_key::compound_child(child_index, hit.shape_key),
-            ..hit
+            shape_key: key,
+            ..child_hit
         };
         let better = match &best {
-            Some((fraction, index, _)) => (hit.hit_fraction, child_index) < (*fraction, *index),
+            Some((fraction, index, _, _)) => (hit.hit_fraction, child_index) < (*fraction, *index),
             None => true,
         };
         if better {
-            best = Some((hit.hit_fraction, child_index, hit));
+            best = Some((hit.hit_fraction, child_index, hit, bits));
         }
     }
-    best.map(|(_, _, hit)| hit)
+    best.map(|(_, _, hit, bits)| (hit, bits))
 }
 
 /// Analytic two-sided ray/triangle intersection (Möller–Trumbore).
@@ -1532,5 +1730,84 @@ mod tests {
             leaf_key_at_local_point(&compound, Vec4::from_xyz(1.0, 0.0, 0.0)),
             leaf_key::compound_child(0, ShapeKey::INVALID)
         );
+    }
+
+    #[test]
+    fn sdk_leaf_keys_use_left_aligned_layout_without_changing_portable_keys() {
+        let (portable_mesh, portable_bits) = mesh_leaf_key(3, ShapeKeyLayout::Portable);
+        assert_eq!(portable_mesh, leaf_key::new(leaf_key::MESH, 3));
+        assert_eq!(portable_bits, 0);
+
+        let (key, bits) = mesh_leaf_key(3, ShapeKeyLayout::SdkBits);
+        assert_eq!(bits, MESH_KEY_BITS);
+        assert_eq!(
+            key,
+            ShapeKeyPath::from_local_key(3, MESH_KEY_BITS).get_key()
+        );
+        assert_eq!(ShapeKeyPath::from_key(key, bits).local_key(), 3);
+        assert_eq!(
+            key.raw() & ((1u32 << (32 - bits)) - 1),
+            (1u32 << (32 - bits)) - 1
+        );
+        assert!(key.is_valid());
+
+        let (hull_key, hull_bits) = hull_face_key(2, ShapeKeyLayout::SdkBits);
+        assert_eq!(hull_bits, HULL_FACE_KEY_BITS);
+        assert_eq!(ShapeKeyPath::from_key(hull_key, hull_bits).local_key(), 2);
+        assert!(hull_key.is_valid());
+    }
+
+    #[test]
+    fn sdk_height_field_key_matches_sdk_coordinate_formula() {
+        let heightfield = HeightFieldShape::new(4, 4, Vec4::ONE, vec![0.0; 16]).unwrap();
+        let (key, bits) = height_field_key(&heightfield, 1, 2, 1, ShapeKeyLayout::SdkBits);
+        assert_eq!(bits, 6);
+        assert_eq!(ShapeKeyPath::from_key(key, bits).local_key(), 13);
+        assert_eq!(
+            height_field_key(&heightfield, 1, 2, 1, ShapeKeyLayout::Portable).0,
+            leaf_key::height_field(1, 2, 1)
+        );
+    }
+
+    #[test]
+    fn sdk_compound_key_keeps_the_full_inner_path() {
+        use crate::phys_shape::ShapeInstance;
+        let compound = CompoundShape::new(vec![
+            ShapeInstance::new(Transform::IDENTITY, sphere(1.0, Vec4::ZERO)),
+            ShapeInstance::new(Transform::IDENTITY, sphere(1.0, Vec4::ZERO)),
+        ]);
+        let inner = mesh_leaf_key(7, ShapeKeyLayout::SdkBits);
+        let (key, bits) = compound_key(&compound, 1, inner, ShapeKeyLayout::SdkBits);
+        assert_eq!(bits, 2 + MESH_KEY_BITS);
+        assert_eq!(
+            ShapeKeyPath::from_key(key, bits).local_key(),
+            (1 << MESH_KEY_BITS) | 7
+        );
+        assert_eq!(
+            compound_key(&compound, 1, inner, ShapeKeyLayout::Portable).0,
+            leaf_key::compound_child(1, inner.0)
+        );
+    }
+
+    #[test]
+    fn raycast_layout_changes_only_the_shape_key() {
+        let mesh = quad_mesh(1.0);
+        let origin = Vec4::from_xyz(0.0, 5.0, 0.0);
+        let portable = raycast(mesh.as_ref(), &Transform::IDENTITY, origin, -Vec4::Y, 10.0)
+            .expect("ray must hit the mesh");
+        let sdk = raycast_with_layout(
+            mesh.as_ref(),
+            &Transform::IDENTITY,
+            origin,
+            -Vec4::Y,
+            10.0,
+            ShapeKeyLayout::SdkBits,
+        )
+        .expect("ray must hit the mesh");
+        assert_eq!(portable.hit_fraction, sdk.hit_fraction);
+        assert_eq!(portable.position, sdk.position);
+        assert_eq!(portable.normal, sdk.normal);
+        assert_eq!(portable.shape_key, leaf_key::new(leaf_key::MESH, 0));
+        assert_eq!(sdk.shape_key, mesh_leaf_key(0, ShapeKeyLayout::SdkBits).0);
     }
 }

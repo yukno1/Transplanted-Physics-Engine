@@ -122,6 +122,7 @@ pub mod solver_data;
 pub(crate) mod tasks;
 pub mod world;
 
+pub use crate::phys_collide::ShapeKeyLayout;
 pub use cinfo::{ExecutorKind, SchedulerConfig, WorldCinfo};
 pub use constraint::{
     BallAndSocketCinfo, FixedCinfo, HingeCinfo, HingeLimitsCinfo, HingeMotorCinfo,

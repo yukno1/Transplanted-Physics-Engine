@@ -15,7 +15,8 @@ use crate::base_math::{Aabb, Transform, Vec4, Vec4Ext};
 use crate::phys_body::Body;
 use crate::phys_collide::query::ray_aabb;
 use crate::phys_collide::{
-    DEFAULT_SHAPE_CAST_TOLERANCE, closest_points as gjk_closest_points, point_distance, shape_cast,
+    DEFAULT_SHAPE_CAST_TOLERANCE, closest_points as gjk_closest_points, point_distance,
+    raycast_with_layout, shape_cast_with_layout,
 };
 use crate::phys_shape::Shape;
 use crate::phys_types::{BodyId, ShapeKey};
@@ -221,12 +222,13 @@ impl World {
             if entry > max_length || exit < 0.0 {
                 continue;
             }
-            let Some(hit) = crate::phys_collide::raycast(
+            let Some(hit) = raycast_with_layout(
                 body.shape.as_ref(),
                 &body.transform,
                 origin,
                 direction,
                 max_length,
+                self.cinfo().shape_key_layout,
             ) else {
                 continue;
             };
@@ -283,7 +285,7 @@ impl World {
             if !body.aabb.overlaps(&swept) {
                 continue;
             }
-            let Some(hit) = shape_cast(
+            let Some(hit) = shape_cast_with_layout(
                 shape,
                 transform,
                 body.shape.as_ref(),
@@ -291,6 +293,7 @@ impl World {
                 direction,
                 max_distance,
                 DEFAULT_SHAPE_CAST_TOLERANCE,
+                self.cinfo().shape_key_layout,
             ) else {
                 continue;
             };
