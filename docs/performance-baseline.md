@@ -1077,3 +1077,56 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 不处理 block-stream Jacobian、真实 VDB、C++ 黄金轨迹；本阶段不提交。
 - 门禁：`cargo test` 全绿（664 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S27、`glam_parity` 与新增 4 个 `sdk_shape_keys` 测试）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、触及文件 `rustfmt --check`、`git diff --check` 与 `cargo bench --bench simulation -- --quick` 通过。
 - quick 基准同机对照 §28：`narrowphase_box_pairs 0.002`、`narrowphase_face_clip_scratch 0.006`、`world_fall_n 0.022`、`world_stack_10 0.006 ms/step`；默认路径无新增每步工作，数值处于既有噪声带，不宣称性能收益。
+
+## 30. SolverData block-stream 行视图（opt-in）
+
+### 30.1 落地范围
+
+- `src/phys_world/solver_data.rs` 新增 `SOLVER_BLOCK_ROWS = 16`、`SolverBlockRow`、`SolverBlockStream`、`SolverRowFlags`、`SolverRowBinding`、`SolverBlockContext`、`ImmediateContactDesc` / `ImmediateContactPoint`。行缓冲按固定 16 行分块，记录 manifold group offset 与每行回写绑定；这是确定性 Rust 行视图，不是 `hkBlockStream` 字节布局。
+- `SolverDataHook` 新增默认空实现 `modify_block(&mut SolverBlockStream, &SolverBlockContext)`；旧 `modify(&mut SolverDataView)` 与 `SolverDataHookRegistry` 的注册顺序/快照语义不变，既有 hook 无需改动。
+- `WorldCinfo::with_solver_block_stream(bool)` 默认关闭；关闭时 `World::step` 不构建行缓冲、不调用新回调，两个新计数器恒 0。开启时在 `prepare_contact_rows` 完成、进入 `build_contact_rows_stage` 之前按 hook 注册序执行块回调，再把行编辑写回 `PreparedContactRowGroup` 并追加 immediate 行。
+- `SolverBlockContext` 提供 `solver_index`、`transform`、`friction_for_pair`、`step_number`、`delta_time`，hook 不需要访问 `World` 内部结构。`add_immediate_contact` 过滤空点集、缺失 body、非有限点/法线/标量；非法输入整体忽略，不改变已有行。
+- `World::last_solver_block_row_count()` 与 `World::last_immediate_contact_row_count()` 报告最近一步的行数和 immediate 行数；与 `last_gsk_cache_hit_count()` 一样在步开始和关闭时清零。
+
+### 30.2 字段映射（语义子集）
+
+| SDK `hknpStreamContactJacobian` | Rust 行视图 | 说明 |
+|---|---|---|
+| `m_bodyA` / `m_bodyB` | `body_a` / `body_b` | 使用 `BodyId`，不是原始 `hknpBodyIndex` |
+| solver velocity id | `solver_a` / `solver_b` | 来自当前步 `index_map` |
+| `m_normal.xyz` | `normal` | 世界空间 B → A；最终建行仍做防御性归一化 |
+| `m_normal.w`（clip max impulse） | 未移植 | 当前求解器无对应裁剪项 |
+| manifold point | `position` / `penetration` | 复用 prepared point 的世界位置与穿透 |
+| `m_friction` / static friction | `friction` / `static_friction_extra` / `friction_fraction` | 保留现有材质与连续摩擦反馈，hook 可改三者 |
+| warm-start impulses | `normal_impulse` / `tangent_impulse_1` / `tangent_impulse_2` | 写回后由既有盒式摩擦锥钳制 |
+| modifier 输出 | `restitution_velocity` / `friction_scale` | restitution 判据在块回调前完成，回调不再触发判据 |
+| flags / `dimB` / `m_manifoldType` | `SolverRowFlags` | 仅 `IMMEDIATE`、`STATIC_A`、`STATIC_B` 语义位 |
+| `m_manifoldCache` / `m_solverVelId*` / `m_normalLocalA` / `m_normalDotArm` | 未移植 | 不暴露指针、局部法线或半精度臂长 |
+
+### 30.3 行为与逐位一致性
+
+- 默认关闭时 `GOLDEN_TRACE_30`、S1–S29、`glam_parity`、既有 trigger/raycast/`character_solver_data` 测试与默认 world snapshot 不变；`modify_block` 不被调用。
+- opt-in 时 hook 可修改最终 solver 行字段；post-collide 事件与接触数在最终建行后观察到修改值。immediate contact 当步进入约束列表，`last_contact_count()` 增加；非法 immediate 输入被忽略且不产生行。
+- 1/4 线程 opt-in 轨迹逐位一致；块回调仍按注册序执行，且并行接触行构建消费的是同一份写回后的 prepared 数据。
+- 新增 5 个核心单测（16 行分块/group offset、行写回、immediate 追加与非法输入、hook 默认空实现与注册序）与 6 个 `tests/solver_block_stream.rs` 集成测试（默认关闭、行编辑、注册序、跨线程逐位、immediate 集成、非法输入）。
+
+### 30.4 基线对比（quick 模式，同机，改动前后各两次采样）
+
+| 基准 | 改动前 quick | 本次 quick | 说明 |
+|---|---:|---:|---|
+| `narrowphase_box_pairs` (ms/iter) | 0.002 / 0.001 | 0.001 / 0.001 | 未触及路径，噪声带内 |
+| `narrowphase_face_clip_scratch` (ms/iter) | 0.005 / 0.005 | 0.005 / 0.005 | 未触及路径，噪声带内 |
+| `world_fall_n` (ms/step) | 0.021 / 0.021 | 0.022 / 0.021 | 默认关闭；接触数 15、包络 `full=1, envelope=9` 不变 |
+| `world_stack_10` (ms/step) | 0.006 / 0.006 | 0.006 / 0.006 | 接触数 12 不变 |
+| `world_solver_block_stream_off` (ms/step) | — | 0.004 / 0.003 | 新增 ground-box 关闭对照 |
+| `world_solver_block_stream_on` (ms/step) | — | 0.004 / 0.004 | 新增 ground-box 开启对照，未观察到可分辨收益 |
+
+- 默认路径不新增每步工作；opt-in 构建/写回行缓冲的额外成本在本小规模场景中处于噪声带，不宣称固定性能百分比。该子集的收益是 SDK 风格的可编辑行视图与 immediate contact 入口，而不是加速。
+- 格式化与文档更新后的最终复核：`narrowphase_box_pairs 0.002`、`narrowphase_face_clip_scratch 0.005`、`world_fall_n 0.024`、`world_stack_10 0.006`、`world_solver_block_stream_off 0.003`、`world_solver_block_stream_on 0.003 ms/step`；数值仍落在改动前后噪声带内，不改变结论。
+
+### 30.5 边界与门禁
+
+- 不移植 `hkBlockStream` 分配器、`hkInPlaceArray`/指针语义、`hkBlockStreamWriter`、64 字节 Jacobian 布局、`m_normal.w` 裁剪冲量、live welding、clip mode、circular symmetry、solver temp 或 `addImmediateConstraint`。immediate contact 只生成单帧接触行，不生成持久约束。
+- 不重新触发接触 modifier、restitution 检查或 warm-start 匹配；hook 修改的是最终求解行字段。非有限行索引、缺失 body 与非法 immediate 输入均安全忽略。
+- 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；本阶段不提交。
+- 门禁：`cargo test` 全绿（668 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S29、`glam_parity` 与新增 6 个 `solver_block_stream` 测试）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、触及文件 `rustfmt --check`、`git diff --check` 与 `cargo bench --bench simulation -- --quick` 通过。

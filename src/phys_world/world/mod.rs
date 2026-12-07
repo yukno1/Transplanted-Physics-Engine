@@ -180,6 +180,10 @@ pub struct World {
     /// Cached GSK witnesses consumed during the most recent step (0 when the
     /// warm-start cache is disabled).
     last_gsk_cache_hit_count: usize,
+    /// Rows exposed to block-stream hooks during the most recent step.
+    last_solver_block_row_count: usize,
+    /// Immediate-contact rows appended during the most recent step.
+    last_immediate_contact_row_count: usize,
 }
 
 impl fmt::Debug for World {
@@ -234,6 +238,14 @@ impl fmt::Debug for World {
                 &self.last_welded_manifold_count,
             )
             .field("last_gsk_cache_hit_count", &self.last_gsk_cache_hit_count)
+            .field(
+                "last_solver_block_row_count",
+                &self.last_solver_block_row_count,
+            )
+            .field(
+                "last_immediate_contact_row_count",
+                &self.last_immediate_contact_row_count,
+            )
             .finish()
     }
 }
@@ -291,6 +303,8 @@ impl World {
             last_contact_count: 0,
             last_welded_manifold_count: 0,
             last_gsk_cache_hit_count: 0,
+            last_solver_block_row_count: 0,
+            last_immediate_contact_row_count: 0,
         }
     }
 

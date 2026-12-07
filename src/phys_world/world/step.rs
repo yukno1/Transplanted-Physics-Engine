@@ -23,7 +23,9 @@ use crate::phys_world::cache::{ContactKey, RestitutionVelocities};
 use crate::phys_world::contact_modifier::{ContactEditAction, ContactModifier, EditableContact};
 use crate::phys_world::island::build_islands;
 use crate::phys_world::signals::PostSolveEvent;
-use crate::phys_world::solver_data::{SolverDataHook, SolverDataView};
+use crate::phys_world::solver_data::{
+    SolverBlockContext, SolverBlockStream, SolverDataHook, SolverDataView,
+};
 use crate::phys_world::tasks::{
     ParallelDispatch, PreparedContactPoint, PreparedContactRowGroup, PreparedRestitution,
     build_contact_rows as build_contact_rows_stage,
@@ -63,6 +65,18 @@ impl World {
     /// unless `WorldCinfo::enable_gsk_warm_start` is enabled).
     pub fn last_gsk_cache_hit_count(&self) -> usize {
         self.last_gsk_cache_hit_count
+    }
+
+    /// Rows exposed to block-stream hooks during the most recent step (always
+    /// 0 unless `WorldCinfo::enable_solver_block_stream` is enabled).
+    pub fn last_solver_block_row_count(&self) -> usize {
+        self.last_solver_block_row_count
+    }
+
+    /// Immediate-contact rows appended during the most recent step (always 0
+    /// unless block streams are enabled).
+    pub fn last_immediate_contact_row_count(&self) -> usize {
+        self.last_immediate_contact_row_count
     }
 
     /// Cumulative broad-phase rebuild path counters for the shared scratch.
@@ -486,6 +500,8 @@ impl World {
             delta_time >= 0.0 && delta_time.is_finite(),
             "invalid step delta time"
         );
+        self.last_solver_block_row_count = 0;
+        self.last_immediate_contact_row_count = 0;
 
         let candidates = self.contact_candidates_scratch();
         let mut contacts = if self.cinfo.enable_gsk_warm_start {
@@ -566,15 +582,53 @@ impl World {
         // step over a snapshot so parallel workers cannot see partial edits.
         let modifier_snapshot = self.contact_modifiers.snapshot();
         let hook_snapshot = self.solver_data_hooks.snapshot();
-        let prepared = self.prepare_contact_rows(
+        let step_number = self.step_count + 1;
+        let mut prepared = self.prepare_contact_rows(
             &contacts,
             &index_map,
             &modifier_snapshot,
             &hook_snapshot,
-            self.step_count + 1,
+            step_number,
             delta_time,
             &solver_bodies,
         );
+        if self.cinfo.enable_solver_block_stream {
+            let mut stream;
+            {
+                let transform_of =
+                    |body: BodyId| self.bodies.get(body).map(|entry| entry.transform);
+                let friction_of = |body_a: BodyId, body_b: BodyId| {
+                    let material_a = self
+                        .bodies
+                        .get(body_a)
+                        .map(|body| body.material_id)
+                        .unwrap_or(MaterialId::PRESET_DEFAULT);
+                    let material_b = self
+                        .bodies
+                        .get(body_b)
+                        .map(|body| body.material_id)
+                        .unwrap_or(MaterialId::PRESET_DEFAULT);
+                    combined_dynamic_friction(
+                        &self.material_library.get(material_a),
+                        &self.material_library.get(material_b),
+                    )
+                };
+                let ctx = SolverBlockContext::new(
+                    &index_map,
+                    &transform_of,
+                    &friction_of,
+                    step_number,
+                    delta_time,
+                );
+                stream = SolverBlockStream::from_prepared(&prepared);
+                for hook in &hook_snapshot {
+                    hook.modify_block(&mut stream, &ctx);
+                }
+            }
+            self.last_solver_block_row_count = stream.len();
+            self.last_immediate_contact_row_count = stream.immediate_row_count();
+            stream.write_back(&mut prepared);
+        }
         let (constraints, contact_keys, mut contact_impulses, post_collide_events) =
             if parallel_contact_rows {
                 build_contact_rows_stage(&prepared, dispatch)

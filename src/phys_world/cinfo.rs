@@ -64,6 +64,11 @@ pub struct WorldCinfo {
     /// events (default [`ShapeKeyLayout::Portable`]). SDK-style left-aligned
     /// keys are opt-in and never affect collision/solver numerics.
     pub shape_key_layout: ShapeKeyLayout,
+    /// Whether solver-data hooks receive a deterministic block stream before
+    /// final contact-row construction (default false). Disabled by default so
+    /// every existing trajectory and the old `SolverDataView` path stay
+    /// bit-identical.
+    pub enable_solver_block_stream: bool,
     /// Whether a trigger pair that exits and re-enters in the same step emits
     /// `TriggerStatus::Updated` (`m_raiseTriggerUpdatedEvents`, default false).
     pub raise_trigger_updated_events: bool,
@@ -162,6 +167,7 @@ impl Default for WorldCinfo {
             enable_contact_welding: false,
             enable_gsk_warm_start: false,
             shape_key_layout: ShapeKeyLayout::Portable,
+            enable_solver_block_stream: false,
             raise_trigger_updated_events: false,
             expected_delta_time: 1.0 / 30.0,
         }
@@ -281,6 +287,13 @@ impl WorldCinfo {
         self
     }
 
+    /// Enable or disable pre-solve block-stream row editing.
+    #[must_use]
+    pub fn with_solver_block_stream(mut self, enabled: bool) -> Self {
+        self.enable_solver_block_stream = enabled;
+        self
+    }
+
     /// Enable or disable same-step trigger `Updated` events.
     #[must_use]
     pub fn with_raise_trigger_updated_events(mut self, enabled: bool) -> Self {
@@ -319,6 +332,7 @@ mod tests {
         assert!(!cinfo.enable_contact_welding);
         assert!(!cinfo.enable_gsk_warm_start);
         assert_eq!(cinfo.shape_key_layout, ShapeKeyLayout::Portable);
+        assert!(!cinfo.enable_solver_block_stream);
         assert!(!cinfo.raise_trigger_updated_events);
         assert!((cinfo.expected_delta_time - 1.0 / 30.0).abs() < 1e-6);
     }
@@ -339,6 +353,7 @@ mod tests {
             .with_contact_welding(true)
             .with_gsk_warm_start(true)
             .with_sdk_shape_keys()
+            .with_solver_block_stream(true)
             .with_raise_trigger_updated_events(true);
         assert_eq!(cinfo.name.as_deref(), Some("test"));
         assert_eq!(cinfo.body_buffer_capacity, 10);
@@ -353,6 +368,7 @@ mod tests {
         assert!(cinfo.enable_contact_welding);
         assert!(cinfo.enable_gsk_warm_start);
         assert_eq!(cinfo.shape_key_layout, ShapeKeyLayout::SdkBits);
+        assert!(cinfo.enable_solver_block_stream);
         assert!(cinfo.raise_trigger_updated_events);
     }
 

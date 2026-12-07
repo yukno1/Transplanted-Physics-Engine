@@ -100,6 +100,7 @@ fn main() {
     );
     benchmark_world_stack(stack_steps);
     benchmark_gsk_warm_start(stack_steps as u32);
+    benchmark_solver_block_stream(stack_steps as u32);
     benchmark_raycast_world(query_iterations);
     benchmark_shape_cast_world(query_iterations);
     benchmark_joint_chain(joint_bodies, joint_steps);
@@ -488,6 +489,54 @@ fn benchmark_gsk_warm_start(steps: u32) {
     });
     report(
         "world_gsk_warm",
+        elapsed,
+        steps,
+        "ms/step",
+        String::from("ground-box"),
+    );
+}
+
+fn benchmark_solver_block_stream(steps: u32) {
+    let build = |enabled: bool| {
+        let mut world = World::new(WorldCinfo::new().with_solver_block_stream(enabled));
+        world.create_body(
+            &BodyCinfo::new(Arc::new(BoxShape::with_convex_radius(
+                Vec4::from_xyz(10.0, 0.5, 10.0),
+                0.0,
+            )) as Arc<dyn Shape>)
+            .with_position(Vec4::from_xyz(0.0, -0.5, 0.0)),
+        );
+        world.create_body(
+            &BodyCinfo::new(
+                Arc::new(BoxShape::with_convex_radius(Vec4::splat(0.5), 0.0)) as Arc<dyn Shape>,
+            )
+            .with_motion_type(MotionType::Dynamic)
+            .with_mass(1.0)
+            .with_position(Vec4::from_xyz(0.0, 0.6, 0.0)),
+        );
+        world
+    };
+
+    let mut off = build(false);
+    let elapsed = measure(steps, || {
+        off.step(1.0 / 60.0);
+        black_box(off.last_solver_block_row_count())
+    });
+    report(
+        "world_solver_block_stream_off",
+        elapsed,
+        steps,
+        "ms/step",
+        String::from("ground-box"),
+    );
+
+    let mut on = build(true);
+    let elapsed = measure(steps, || {
+        on.step(1.0 / 60.0);
+        black_box(on.last_solver_block_row_count())
+    });
+    report(
+        "world_solver_block_stream_on",
         elapsed,
         steps,
         "ms/step",

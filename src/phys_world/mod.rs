@@ -145,7 +145,11 @@ pub use signals::{
     PostCollideConnectionId, PostCollideSignal, PostSolveConnectionId, PostSolveEvent,
     PostSolveSignal, TriggerConnectionId, TriggerSignal,
 };
-pub use solver_data::{SolverDataHook, SolverDataHookId, SolverDataHookRegistry, SolverDataView};
+pub use solver_data::{
+    ImmediateContactDesc, ImmediateContactPoint, SOLVER_BLOCK_ROWS, SolverBlockContext,
+    SolverBlockRow, SolverBlockStream, SolverDataHook, SolverDataHookId, SolverDataHookRegistry,
+    SolverDataView, SolverRowBinding, SolverRowFlags,
+};
 pub use world::{MotionMassUpdateMode, World};
 
 /// Deterministic per-body state captured by [`World::snapshot`].

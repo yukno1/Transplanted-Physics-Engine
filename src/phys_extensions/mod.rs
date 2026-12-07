@@ -40,11 +40,14 @@ pub mod world_hash;
 /// query-based character [`TriggerEvent`] / [`TriggerStatus`] pair.
 pub use crate::phys_world::{
     ContactEditAction, ContactModifier, ContactModifierId, ContactModifierRegistry,
-    EditableContact, PostCollideEvent as WorldPostCollideEvent,
-    SolverDataHook as WorldSolverDataHook, SolverDataHookId as WorldSolverDataHookId,
-    SolverDataView as WorldSolverDataView, TriggerEvent as WorldTriggerEvent,
-    TriggerEventMerger as WorldTriggerEventMerger, TriggerSignal as WorldTriggerSignal,
-    TriggerStatus as WorldTriggerStatus,
+    EditableContact, ImmediateContactDesc as WorldImmediateContactDesc,
+    ImmediateContactPoint as WorldImmediateContactPoint, PostCollideEvent as WorldPostCollideEvent,
+    SolverBlockContext as WorldSolverBlockContext, SolverBlockRow as WorldSolverBlockRow,
+    SolverBlockStream as WorldSolverBlockStream, SolverDataHook as WorldSolverDataHook,
+    SolverDataHookId as WorldSolverDataHookId, SolverDataView as WorldSolverDataView,
+    SolverRowBinding as WorldSolverRowBinding, SolverRowFlags as WorldSolverRowFlags,
+    TriggerEvent as WorldTriggerEvent, TriggerEventMerger as WorldTriggerEventMerger,
+    TriggerSignal as WorldTriggerSignal, TriggerStatus as WorldTriggerStatus,
 };
 
 pub use character::{
