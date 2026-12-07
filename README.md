@@ -331,7 +331,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 ### Phase 9：测试与验证（✅ Rust 侧完成；C++ 黄金基准外部阻塞，2026-11-11）
 交付：
 
-- **测试矩阵**：[docs/phase9-test-matrix.md](docs/phase9-test-matrix.md)——41 个原版 UnitTest 的逐项映射（6 个 Ported、3 个 Partial、32 个 Blocked 并注明前置系统），以及 S1–S12 场景矩阵、基准矩阵与验收标准
+- **测试矩阵**：[docs/phase9-test-matrix.md](docs/phase9-test-matrix.md)——41 个原版 UnitTest 的逐项映射（7 个 Ported、5 个 Partial、29 个 Blocked 并注明前置系统），以及 S1–S12 场景矩阵、基准矩阵与验收标准
 - **新增集成测试 19 个**（`tests/`）：
   - `simulation_scenarios.rs`（10）：自由落体解析解、球/盒堆叠/胶囊/圆柱落地、摩擦滑动、流形约定、宽相确定性、DONT_COLLIDE、transform/orientation
   - `original_unit_tests.rs`（6）：`NpBodyAllocationTest`、`NpBoxShapeUnitTest`、`NpBoundingSphereTest`、`NpMeshShapeUnitTest`（结构）、`NpHeightFieldShapeUnitTest`（结构）、`NpManyBodiesTest`
@@ -812,6 +812,24 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 - 数值基线故意变更：面接触每流形 1 → 最多 4 行；既有确定性测试（run-vs-run 逐位）不受影响，`GOLDEN_TRACE_30` 场景 30 步内未接触、轨迹逐位不变。下游建行/缓存/事件/modifier/hook 逐点路径零改动复用。
 - 验证：盒-面 4 点、倾斜盒多点、圆角修正、退化回退、sphere 不变、cylinder 侧面多点、capsule 平行/交叉/容差场景、S11 平面盒-地多点稳定、S12 双盒堆叠稳定；性能对比与逐位说明见 `docs/performance-baseline.md` §22；`fmt` / `clippy -D warnings` / `test`（838 通过 / 1 忽略）/ 严格 `doc` / release build 全绿。
 
+### 后续子集：缩放凸形状（✅ 已完成，2026-12-07）
+
+交付（`phys-shape` 12 个、`tests/scaled_convex_shapes.rs` 5 个单元测试/集成测试，`original_unit_tests` 新增/扩展 2 个）：
+
+| 模块 | 内容 |
+|---|---|
+| `phys-shape/scaled.rs` | `ScaleMode::{ScaleSurface, ScaleVertices}` + `ScaledConvexShape`：按 `hknpShapeUtil::calcScalingParameters` 推导有效 scale/offset/radius，缓存 uniform-positive 与 mirroring 标志；实现 `Shape` 的 AABB（含旋转列缩放）、support、bounding radius、volume、质量属性与 dispatch/flags |
+| `phys-shape/mod.rs` | `convex_vertices_into` 确定性顶点枚举；`polytope_faces_into` / `has_polytope_faces` / `convex_radius_of` 识别缩放包装器，面顶点按 `scale*v + translation` 变换，非均匀缩放走逆尺度法线，镜像反转绕序 |
+| `convert.rs` | `hknpScaledConvexShape` 的 generic record 分支：嵌套子形状 record + `m_scale` + 可选 `m_scaleMode`，错误输入返回 `ConvertError` |
+
+决策与偏差：
+
+- 包装器是显式 opt-in 构造；既有形状与世界默认路径零改动，`GOLDEN_TRACE_30`、S1–S29 与 `glam_parity` 逐位不变。
+- 质量属性按 SDK 的“子形状质量属性 + AABB 推导的 `massScale`/`massTranslation`”实现，包含 `hkMassProperties::applyScale` 的均匀/非均匀惯量分支与 `HK_DIV_SET_ZERO` 回退；不按缩放后几何重新积分。
+- 缩放 sphere/capsule 强制按 X 分量均匀缩放；窄相仍走通用 convex 路径而非 sphere-sphere 解析特化，沿用 SDK 的 `USE_SINGLE_POINT_MANIFOLD` 语义。
+- 不移植 mutable scale / mutation signals、transformed/masked/LOD/breakable 装饰器、shape key mask 或真实资产 byte-level 布局；不宣称与 C++ 或真实 `.hkx` 资产逐位等价。
+- 验证：19 个新/扩展测试、`cargo test` 685 通过 / 0 失败；`clippy -D warnings` 零警告、release build、严格 `doc`、`bench --quick` 全绿；详见 `docs/performance-baseline.md` §32 与 `docs/phase9-test-matrix.md` #3/#6。
+
 ---
 
 ## 5. 关键技术难点与对策
@@ -851,7 +869,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 | Ragdoll 状态机 + 电机 blender | Keyframed/Dynamic/Powered 按 bone strength（tag mask 子集）切换 body 运动类型，`keyframeRoot` 用单骨硬关键帧锁根；Powered 因 `RagdollJoint` 无位置电机而走 `drive_to_pose` 速度驱动，`maxForce`/`tau`/`damping` 仍按原版 `lerp(lower, upper, sqrt(strength))` 计算并暴露；timed transition 先按 `elapsed/duration` 淡出再累加时间，终态在 `elapsed+dt>=duration` 时切入 |
 | Ragdoll penetration utility | 根用 closest-point 深度阈值（负 tolerance）判定嵌入、回退射线找背面；父→子骨骼段 ray 命中记在父节点并级联 ANCESTOR；只给 RAY 且非 ANCESTOR 的顶层节点施加 `maxResolutionSpeed - 相对点速度·法线` 修正冲量（含重力抵消），分层场景下对被穿透子树置 `DONT_COLLIDE`；状态步前检测，快照无穿透即视为已解决 |
 | Ragdoll 约束松弛 | 状态按 `Enforce` / `LoosenNoRestore` / `LoosenThenRestore` 管理 action（切换时按**目标态**决定是否立即还原）；放宽量 = 当前相对 twist/cone + 0.01，回弹权重 `dt/(duration−elapsed)` 保证任意 dt 序列下线性收敛；`LimitSnapshot` 已覆盖 ragdoll、limited-hinge、6DOF 三族，其中 6DOF 放宽为 Rust 侧保守实现 |
-| 测试/黄金基准 | 41 个原版 UnitTest：6 Ported + 3 Partial + 32 Blocked（依赖未迁移系统）；Phase 9 新增 19 个集成测试，后续子集持续扩充；`World::snapshot` 输出 `hvk-trace v1` 位级文本；C++ 黄金基准因 SDK 无生成构建链暂阻塞，不宣称逐位对齐 |
+| 测试/黄金基准 | 41 个原版 UnitTest：7 Ported + 5 Partial + 29 Blocked（依赖未迁移系统）；Phase 9 新增 19 个集成测试，后续子集持续扩充；`World::snapshot` 输出 `hvk-trace v1` 位级文本；C++ 黄金基准因 SDK 无生成构建链暂阻塞，不宣称逐位对齐 |
 | 多线程/序列化 | 窄相按确定性 chunk 并行，结果按 pair 序回排，接触顺序与单线程一致；HFF/Tagfile 解析容器，Phase 16 重建 generic `Value` 树、Phase 17 由门面 `convert` 按 type name 分发为 shape/body（不做反向依赖）；`TCM0` compendium 用 `TCID` 签名校验 `TCRF` 引用后合并类型表，bundle 本地 `TYPE` 最后覆盖；2014 legacy tagfile 为独立变长 tag 流（符号-幅度整数 + 字符串表 + 元数据 + 对象位图 + 前向引用），不套 HFF 段树；WorldHash 按 snapshot 的 f32 位值做 FNV-1a |
 | hkx 格式/版本 patching | 格式嗅探覆盖 2014 packfile 16 字节头、TAG0/TCM0/TAGF/TCMP、NT6、2014 tagfile 双端序 magic 与 XML；2021.2 的 patch 是编译期 `PatchInfo` 常量而非文件数据，Rust 侧用 `PatchSet` 按 `TypeMeta.name`/`version` 选择并递归改写 `Value` 树（rename/remove/add/default-set），SDKV 字符串保留在 `Bundle.sdk_version`；真 packfile 转换仍需外部 DLL |
 | hkx packfile 适配与扩展 patching | `PackfileHeader` 校验 16 字节头并按可选 `PackfilePolicy` 检查 user tag/version，`PackfileConverter` 只负责把 packfile 转成现有 TAG0/2014 tagfile reader 可消费的字节；`load_hkx` 统一分流 TAG0/TCM0/legacy/packfile 并在加载后应用补丁；`PatchComponent` 增加 data-object/field 函数回调与 type-change 转换，函数指针 + 显式 helper 保证确定性；`apply_chain` 推进类型元数据并报告重复、循环、超长链 |
@@ -873,6 +891,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 | ShapeKey 位布局 | `phys_types::ShapeKeyPath` 直译 SDK 左对齐 key path（未用低位全 1）；`WorldCinfo::with_sdk_shape_keys` opt-in 后，query/trigger 的 mesh/heightfield/compound/hull face leaf key 按 SDK 风格编码，默认 portable 键与 golden trace 逐位不变；不宣称 mesh section/LOD、shape key mask 或真实资产位级等价 |
 | SolverData block-stream 行视图 | `WorldCinfo::with_solver_block_stream` opt-in（默认关闭）；hook 新增默认空实现 `modify_block`，在最终建行前按 16 行一块读取/修改全部接触行，并可追加单帧 immediate contact；默认 `SolverDataView` 路径、golden trace 与 1/4 线程快照逐位不变；不提供 `hkBlockStream` 字节布局、原始 Jacobian 指针或 asset 级等价 |
 | ConvexHull 简化子集 | `base_geometry::{merge_coplanar_planes, simplify_convex_hull}` 显式调用；按面索引顺序合并近共面面并用三平面求交重建，再按“体积损失最小、索引最小”保守缩减顶点；`ConvexHullShape::try_from_points_simplified` 为 opt-in 入口，默认构造器与物理世界路径不变；不宣称 QEM/随机简化、布尔运算或 C++/真实资产逐位等价 |
+| 缩放凸形状 | `phys_shape::ScaledConvexShape` 显式包装凸子形状；`ScaleSurface` 同时缩放顶点与凸半径并推导 offset，`ScaleVertices` 只缩放顶点；AABB/support/质量属性/面枚举/包围半径按 SDK 公式变换，负 scale 镜像反转绕序；不进入默认世界路径，不宣称与 C++ 或真实资产逐位等价 |
 
 ---
 
@@ -925,7 +944,7 @@ CI：当前**未配置**（仓库内无 `.github/`），上述检查需在本地
 - [x] Phase 6：`phys-body` + `phys-world` —— Body/BodyCinfo/BodyManager、Motion/MotionManager、WorldCinfo/World 与单线程运动学 step 骨架完成，18 + 10 个单元测试
 - [x] Phase 7：`phys-collide` —— 网格宽相、GJK 最近点/相交、EPA 穿透、单点凸-凸流形与 sphere-sphere 解析特化完成，22 个单元测试
 - [x] Phase 8：`phys-solver` + 完整步进 —— 顺序脉冲接触求解器与 gravity→collide→solve→integrate 管线完成，5 + 13 个单元测试
-- [x] Phase 9：测试与验证（Rust 侧）—— 41 个原版 UnitTest 矩阵（6 Ported / 3 Partial / 32 Blocked）、19 个集成测试、确定性 trace、无依赖基准 harness 完成；C++ 黄金基准待原版 SDK 可构建
+- [x] Phase 9：测试与验证（Rust 侧）—— 41 个原版 UnitTest 矩阵（7 Ported / 5 Partial / 29 Blocked）、19 个集成测试、确定性 trace、无依赖基准 harness 完成；C++ 黄金基准待原版 SDK 可构建
 - [x] Phase 10（可交付子集）：并行窄相 + `step_with_threads`、HFF + Tagfile 容器解析、WorldHash 完成
 - [x] Phase 10（后续子集，2026-11-12）：约束/joint 系统（BallSocket/Hinge/Fixed + 世界接入）、查询系统（world raycast / closest point）与铰链 limits/motors 完成
 - [x] Phase 11（约束/joint + 查询系统，2026-11-16）：Ragdoll cone/twist、Prismatic、StiffSpring、PointToPlane 关节与约束碰撞屏蔽、body↔constraint 映射；shape cast（凸-凸 conservative advancement + mesh/height field/compound 目标）、mesh/height field/compound raycast、`QueryFilter`、`closest_points_to_shape`、AABB 查询完成
@@ -975,13 +994,14 @@ CI：当前**未配置**（仓库内无 `.github/`），上述检查需在本地
 - [x] 后续子集（SDK 风格 ShapeKey 位布局，2026-12-05）：`phys_types::ShapeKeyPath` 直译 SDK 左对齐 key path；`WorldCinfo::with_sdk_shape_keys` opt-in 后 query/trigger 的 mesh/heightfield/compound/hull face leaf key 走 SDK 风格，默认 portable 键、golden trace 与几何结果逐位不变；新增 4 个集成测试与 key path/编码单测，详见 `docs/performance-baseline.md` §29（无 mesh section/LOD、shape key mask 或真实资产位级等价）
 - [x] 后续子集（SolverData block-stream 行视图，2026-12-07）：`WorldCinfo::with_solver_block_stream` opt-in（默认关闭）；`SolverDataHook::modify_block` 默认空实现，hook 在最终建行前按 16 行一块读取/修改全部接触行并可追加单帧 immediate contact；默认 `SolverDataView` 路径、golden trace、1/4 线程快照逐位不变；新增 5 个核心单测与 6 个集成测试，详见 `docs/performance-baseline.md` §30（无 `hkBlockStream` 字节布局、原始 Jacobian 指针或 C++/真实资产逐位等价）
 - [x] 后续子集（ConvexHull 确定性简化子集，2026-12-07）：`HullSimplifyConfig` + `merge_coplanar_planes` / `simplify_convex_hull` 显式调用，近共面面片按支撑平面合并并三平面求交重建，可选保守顶点缩减；`ConvexHullShape::try_from_points_simplified` 为 opt-in 构造入口，默认点云构造器与 golden trace 不变；新增 5 个核心单测与 4 个集成测试，详见 `docs/performance-baseline.md` §31（无 QEM/随机简化、布尔运算或 C++/真实资产逐位等价）
+- [x] 后续子集（缩放凸形状，2026-12-07）：`phys_shape::ScaledConvexShape` 显式包装凸子形状，`ScaleSurface` / `ScaleVertices` 按 `hknpShapeUtil::calcScalingParameters` 推导 scale/offset/radius；AABB（含旋转列缩放）、support、bounding radius、volume、质量属性与面枚举按 SDK 公式变换；新增 12 个核心单测、5 个集成测试并扩展原版 #3/#6 映射；`cargo test` 685 通过 / 0 失败，详见 `docs/performance-baseline.md` §32（不宣称与 C++ 或真实 `.hkx` 资产逐位等价）
 - [ ] 后续：packfile 正文仍需外部 `hkCompatFormats.dll` 或等效转换器（源码分发内无解析器），真实 `.hkx` 资产与 DLL 转换结果等价性未验证；真实 VDB 流/可视化、`hknpSolverData` 字节布局/Jacobian 原始指针直写（本阶段仅确定性行视图与 immediate contact 子集）、`RayCasting` 独立刚体路线（SDK 无此类）仍未移植；形状质量属性附加信号与完整 `hknpMassDistribution` 仍缺真实资产 golden 校验；SDK 二进制 `hknpShapeKey` 位布局已做 opt-in 子集（无 mesh section/LOD、mask 与真实资产等价），GSK 内部实现与 `hkgpConvexHull` 布尔运算未移植（`hkgpConvexHull` 简化仅做确定性子集）；C++ 黄金轨迹仍未验证，本子集不宣称与 C++ 或真实资产逐位等价。SIMD 路线：已评估不采用自研 SIMD 后端，数学层依赖 glam（x86_64 上内部 SSE2），仅个别 Ext 辅助被基准证明为热点且过 `glam_parity` 位级门后再局部优化（见 `docs/performance-baseline.md` §11）
 
 仓库现状（2026-11-25）：
 
 - 工具链：`rustc 1.102.0-nightly`（性能基线采集版本；README 快速开始仍以 MSRV 1.85 为准）；manifest `rust-version = "1.85"`、`edition = "2024"`
 - 命名迁移（2026-11-16 完成）：门面 crate 位于根并改名 `proton-engine`（lib 名 `proton`）；14 个模块目录与代码引用由 `hk-*` / `hknp-*` 改为 `base-*` / `phys-*`（2026-11-24 起不再有子 crate manifest）（`hk_types → base_types` 等），C++ 符号名（`hknpWorld`、`hkVector4f`、`HK_ASSERT` 等）保持不变；clippy 与全量测试通过
-- git：Phase 12/13/14/15 均已提交（`faf2ce5 CharacterControl`）；Phase 16 为 `37497d6`（hkx 对象加载子集）、Phase 17 为 `a8873e2`（generic Value 树桥接物理对象）、compendium 为 `f2ce9d8`、2014 legacy tagfile 为 `504dfff`、Ragdoll 调度层为 `728e672`、Ragdoll 状态机为 `f24ab05`、penetration utility 为 `d70f86d`、约束松弛/at-rest 为 `31eed77`、hkx 嗅探/patching 为 `1357eab`、Climbing/trigger 为 `381d0c2`、CharacterControl listener/phantom 为 `0cc9743`、Ragdoll 扩展余项为 `4914e50`；hkx packfile 适配 + 函数/type-change patching 为 `5478d25`、Ragdoll 细节补齐为 `74b7217`、Ragdoll 深度补齐为 `93fde26`、质量属性后续边界为 `742210e`、CharacterControl 剩余项为 `d114a1a`；CharacterControl 补齐与余项已提交（`ec8d120`、`c501758`）；base-geometry 补齐已提交（`ae4a916`）；查询精度补齐已提交（`0e54310`）；大世界与位级对齐已提交（`84421d0`）；性能与 SIMD 阶段已提交（`eaf28f1`），单 crate 化已提交（`80b874b`）；多线程仿真调度阶段已提交（`f3f823e`）；调度器深化阶段已提交（`0a75687`）；阶段级并行扩展已提交（`b26d45a`）；宽相数据布局/radix sort/增量宽相四步/路径统计见 `docs/performance-baseline.md` §13–§20；world 模块拆分为 `133c9c3`；多点接触流形为 `5fa76ca`/`8dc9426`/`1a1d785`
+- git：Phase 12/13/14/15 均已提交（`faf2ce5 CharacterControl`）；Phase 16 为 `37497d6`（hkx 对象加载子集）、Phase 17 为 `a8873e2`（generic Value 树桥接物理对象）、compendium 为 `f2ce9d8`、2014 legacy tagfile 为 `504dfff`、Ragdoll 调度层为 `728e672`、Ragdoll 状态机为 `f24ab05`、penetration utility 为 `d70f86d`、约束松弛/at-rest 为 `31eed77`、hkx 嗅探/patching 为 `1357eab`、Climbing/trigger 为 `381d0c2`、CharacterControl listener/phantom 为 `0cc9743`、Ragdoll 扩展余项为 `4914e50`；hkx packfile 适配 + 函数/type-change patching 为 `5478d25`、Ragdoll 细节补齐为 `74b7217`、Ragdoll 深度补齐为 `93fde26`、质量属性后续边界为 `742210e`、CharacterControl 剩余项为 `d114a1a`；CharacterControl 补齐与余项已提交（`ec8d120`、`c501758`）；base-geometry 补齐已提交（`ae4a916`）；查询精度补齐已提交（`0e54310`）；大世界与位级对齐已提交（`84421d0`）；性能与 SIMD 阶段已提交（`eaf28f1`），单 crate 化已提交（`80b874b`）；多线程仿真调度阶段已提交（`f3f823e`）；调度器深化阶段已提交（`0a75687`）；阶段级并行扩展已提交（`b26d45a`）；宽相数据布局/radix sort/增量宽相四步/路径统计见 `docs/performance-baseline.md` §13–§20；world 模块拆分为 `133c9c3`；多点接触流形为 `5fa76ca`/`8dc9426`/`1a1d785`；缩放凸形状本阶段未提交（待用户决定）
 - 外部依赖：0
 
 ## 9. 文档

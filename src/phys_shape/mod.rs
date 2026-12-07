@@ -29,7 +29,8 @@
 //! solid primitives and deterministic aggregation/approximation for composites.
 //! [`polytope_faces`] exposes the nominal polygon faces of convex shapes
 //! (boxes, cylinders, triangles, face-carrying hulls) for the face-clip
-//! manifold generator.
+//! manifold generator. [`ScaledConvexShape`] is an explicit convex decorator
+//! that applies a scale/offset to vertices, AABB, support and mass properties.
 //!
 //! The default [`Shape::dispatch_type`]/[`Shape::flags`] implementations mirror
 //! the C++ `hknpShape::getDispatchType()`/`FlagsEnum` mapping: convex shapes
@@ -46,7 +47,7 @@
 //! # Not ported in this phase
 //!
 //! `hknpCompressedMeshShape`, `hknpExternMeshShape`, `hknpBreakableCompoundShape`,
-//! `hknpLodShape`, decorator/masked shapes, shape tag codecs, shape key masks/
+//! `hknpLodShape`, transformed/masked decorators, shape tag codecs, shape key masks/
 //! iterators, attached `hknpShapeMassProperties` and the full `hknpShapeFunctions`
 //! surface (queries/GSK). Mass-property building is available through
 //! [`Shape::mass_properties`], with a portable compressed representation and
@@ -68,6 +69,7 @@ pub mod cylinder;
 pub mod height_field;
 pub mod mass;
 pub mod mesh;
+pub mod scaled;
 pub mod sphere;
 pub mod triangle;
 
@@ -83,6 +85,7 @@ pub use mass::{
     ShapeMassCache, diagonalize_symmetric,
 };
 pub use mesh::{BvhNode, MeshShape};
+pub use scaled::{ScaleMode, ScaledConvexShape, ScaledShapeError};
 pub use sphere::SphereShape;
 pub use triangle::TriangleShape;
 
@@ -155,6 +158,10 @@ pub fn polytope_faces_into(shape: &dyn Shape, out: &mut Vec<ShapeFace>) -> bool 
                 hull.write_polytope_faces_into(out);
                 !out.is_empty()
             }),
+        ShapeType::ScaledConvex => shape
+            .as_any()
+            .downcast_ref::<ScaledConvexShape>()
+            .is_some_and(|scaled| scaled::write_scaled_faces_into(scaled, out) && !out.is_empty()),
         _ => false,
     }
 }
@@ -180,6 +187,10 @@ pub fn has_polytope_faces(shape: &dyn Shape) -> bool {
             .as_any()
             .downcast_ref::<ConvexHullShape>()
             .is_some_and(|hull| !hull.faces().is_empty()),
+        ShapeType::ScaledConvex => shape
+            .as_any()
+            .downcast_ref::<ScaledConvexShape>()
+            .is_some_and(|scaled| has_polytope_faces(scaled.child())),
         _ => false,
     }
 }
@@ -211,6 +222,10 @@ pub fn convex_radius_of(shape: &dyn Shape) -> f32 {
             .as_any()
             .downcast_ref::<ConvexHullShape>()
             .map_or(0.0, ConvexHullShape::convex_radius),
+        ShapeType::ScaledConvex => shape
+            .as_any()
+            .downcast_ref::<ScaledConvexShape>()
+            .map_or(0.0, ScaledConvexShape::convex_radius),
         _ => 0.0,
     }
 }
@@ -325,6 +340,70 @@ pub fn transform_aabb(transform: &Transform, local: &Aabb) -> Aabb {
             center.z + extent_z,
         ),
     )
+}
+
+/// Write a convex shape's nominal vertices (convex radius excluded) into
+/// `out` in a deterministic order.
+///
+/// This is the vertex-level counterpart of [`polytope_faces_into`]. It is used
+/// by scaling (`hknpShapeUtil::calcScalingParameters` consumes vertices) and
+/// by bounding-radius computation. Duplicate ring vertices on cylinders are
+/// harmless for maxima and keep the face enumeration order unchanged.
+pub(crate) fn convex_vertices_into(shape: &dyn Shape, out: &mut Vec<Vec4>) -> bool {
+    out.clear();
+    match shape.shape_type() {
+        ShapeType::Sphere => shape
+            .as_any()
+            .downcast_ref::<SphereShape>()
+            .is_some_and(|sphere| {
+                out.push(sphere.center);
+                true
+            }),
+        ShapeType::Capsule => {
+            shape
+                .as_any()
+                .downcast_ref::<CapsuleShape>()
+                .is_some_and(|capsule| {
+                    out.push(capsule.point_a);
+                    out.push(capsule.point_b);
+                    true
+                })
+        }
+        ShapeType::Box => shape
+            .as_any()
+            .downcast_ref::<BoxShape>()
+            .is_some_and(|box_| {
+                let h = box_.half_extents;
+                for x in [-h.x, h.x] {
+                    for y in [-h.y, h.y] {
+                        for z in [-h.z, h.z] {
+                            out.push(Vec4::from_xyz(x, y, z));
+                        }
+                    }
+                }
+                true
+            }),
+        ShapeType::Cylinder | ShapeType::Triangle => {
+            let mut faces = Vec::new();
+            if !polytope_faces_into(shape, &mut faces) {
+                return false;
+            }
+            out.extend(faces.iter().flat_map(|face| face.vertices.iter().copied()));
+            true
+        }
+        ShapeType::Convex => shape
+            .as_any()
+            .downcast_ref::<ConvexHullShape>()
+            .is_some_and(|hull| {
+                out.extend(hull.vertices().iter().copied());
+                true
+            }),
+        ShapeType::ScaledConvex => shape
+            .as_any()
+            .downcast_ref::<ScaledConvexShape>()
+            .is_some_and(|scaled| scaled.write_vertices_into(out)),
+        _ => false,
+    }
 }
 
 /// Bounding radius of an AABB around the origin.

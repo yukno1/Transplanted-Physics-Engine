@@ -11,7 +11,8 @@ use proton::body::BodyCinfo;
 use proton::math::{Vec4, Vec4Ext};
 use proton::np_types::MotionType;
 use proton::shape::{
-    BoxShape, CapsuleShape, ConvexHullShape, HeightFieldShape, MeshShape, Shape, SphereShape,
+    BoxShape, CapsuleShape, ConvexHullShape, HeightFieldShape, MeshShape, ScaleMode,
+    ScaledConvexShape, Shape, SphereShape,
 };
 use proton::world::{World, WorldCinfo};
 
@@ -95,9 +96,9 @@ fn assert_bounding_radius_contains_aabb(shape: &dyn Shape) {
 
 #[test]
 fn np_bounding_sphere_test() {
-    // Port of NpBoundingSphereTest for the convex shapes currently implemented.
-    // Scaled convex and compound bounding spheres are blocked by missing
-    // shape variants; see the matrix.
+    // Port of NpBoundingSphereTest for the convex shapes currently implemented,
+    // including the scaled convex decorator. Compound bounding spheres remain
+    // blocked; see the matrix.
     assert_bounding_radius_contains_aabb(&SphereShape::new(Vec4::from_xyz(1.0, 2.0, 3.0), 2.0));
     assert_bounding_radius_contains_aabb(&BoxShape::with_convex_radius(
         Vec4::from_xyz(1.0, 2.0, 3.0),
@@ -123,6 +124,56 @@ fn np_bounding_sphere_test() {
         0.0,
     );
     assert_bounding_radius_contains_aabb(&hull);
+
+    let scaled = ScaledConvexShape::new(
+        Arc::new(BoxShape::with_convex_radius(
+            Vec4::from_xyz(1.0, 2.0, 3.0),
+            0.1,
+        )),
+        Vec4::from_xyz(2.0, 0.5, -1.0),
+        ScaleMode::ScaleSurface,
+    )
+    .expect("scaled convex box");
+    // SDK calcBoundingRadius is max(scaled vertex distance) + radius, which
+    // need not contain the corners of the inflated AABB under non-uniform
+    // scale; assert the vertex formula instead of AABB containment.
+    let scale = scaled.scale();
+    let expected = ((scale.x * 1.0).powi(2) + (scale.y * 2.0).powi(2) + (scale.z * 3.0).powi(2))
+        .sqrt()
+        + scaled.convex_radius();
+    assert!((scaled.bounding_radius() - expected).abs() < 1e-5);
+}
+
+#[test]
+fn np_calc_aabb_with_scale_test() {
+    // Port of NpCalcAabbWithScaleTest for convex children: SCALE_VERTICES
+    // scales nominal extents, SCALE_SURFACE additionally rescales the radius
+    // while keeping the outer surface within the requested scale.
+    let vertices = ScaledConvexShape::new(
+        Arc::new(BoxShape::with_convex_radius(
+            Vec4::from_xyz(1.0, 2.0, 3.0),
+            0.0,
+        )),
+        Vec4::from_xyz(2.0, 0.5, 1.5),
+        ScaleMode::ScaleVertices,
+    )
+    .expect("vertices-scaled box");
+    let aabb = vertices.aabb();
+    assert!(aabb.min.abs_diff_eq(Vec3A::new(-2.0, -1.0, -4.5), 1e-6));
+    assert!(aabb.max.abs_diff_eq(Vec3A::new(2.0, 1.0, 4.5), 1e-6));
+
+    let surface = ScaledConvexShape::new(
+        Arc::new(BoxShape::with_convex_radius(
+            Vec4::from_xyz(1.0, 2.0, 3.0),
+            0.5,
+        )),
+        Vec4::from_xyz(2.0, 0.5, 1.0),
+        ScaleMode::ScaleSurface,
+    )
+    .expect("surface-scaled box");
+    let aabb = surface.aabb();
+    assert!(aabb.min.abs_diff_eq(Vec3A::new(-3.0, -1.25, -3.5), 1e-6));
+    assert!(aabb.max.abs_diff_eq(Vec3A::new(3.0, 1.25, 3.5), 1e-6));
 }
 
 #[test]

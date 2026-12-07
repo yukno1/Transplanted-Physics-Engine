@@ -34,10 +34,10 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 |---|---|---|---|---|
 | 1 | `NpBodyAllocationTest` | body 分配/销毁/索引复用 | Ported | `BodyManager` + serial；显式 desired `BodyIndex` 预留未实现 |
 | 2 | `NpBodyToConstraintsMapTest` | body↔constraint 映射 | Partial（Phase 11） | `World::constraints_of_body` / `constraints_of_body` 槽序遍历已实现；SDK 的 `hknpBodyToConstraintsMap` 增量映射对象未移植 |
-| 3 | `NpBoundingSphereTest` | 形状包围球 | Ported（凸体） | sphere/box/capsule/hull 的 `bounding_radius`；scaled/compound 依赖未移植 |
+| 3 | `NpBoundingSphereTest` | 形状包围球 | Ported（凸体 + scaled 凸体） | sphere/box/capsule/hull 与 `ScaledConvexShape` 的 `bounding_radius`（按缩放顶点最远距离 + 半径）；compound 依赖未移植 |
 | 4 | `NpBoxShapeUnitTest` | box AABB/凸半径 | Ported（基础） | AABB/support/volume；`shrinkByRadius`/makeFromVertices 未实现 |
 | 5 | `NpBreakableCompoundShapeTest` | 可破坏复合体 | Blocked | `hknpBreakableCompoundShape` 未移植 |
-| 6 | `NpCalcAabbWithScaleTest` | 缩放形状 AABB | Blocked | `hknpScaledConvexShape` 未移植 |
+| 6 | `NpCalcAabbWithScaleTest` | 缩放形状 AABB | Ported（scaled convex） | `ScaledConvexShape` 支持 `ScaleSurface`/`ScaleVertices` 与旋转世界 AABB；compound/mesh 的缩放仍未移植 |
 | 7 | `NpCollisionCachePropertiesTest` | 碰撞缓存属性 | Blocked | collision cache 未移植 |
 | 8 | `NpCompressedIntArrayTest` | 压缩整数数组 | Blocked | 相关容器未移植 |
 | 9 | `NpConnectivityGraphTest` | 凸体连接图 | Blocked | connectivity graph 未移植 |
@@ -74,7 +74,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 40 | `NpWorldSnapshotTest` | world 快照/拷贝 | Partial | 已新增 `World::snapshot`/`hvk-trace`；完整 world copy 未移植 |
 | 41 | `TimeStampHash` | 时间戳哈希（辅助） | Blocked | 原版 determinism util 未移植 |
 
-**结论**：41 个中当前可落地 6 个 Ported + 5 个 Partial（Phase 11 将 #28/#31 转为 Ported、#2/#35 转为 Partial），其余 30 个有明确前置系统。Phase 9 不假装“41 个全部通过”，而是把可测部分测透、把不可测部分记录为依赖阻塞。
+**结论**：41 个中当前可落地 7 个 Ported + 5 个 Partial（Phase 11 将 #28/#31 转为 Ported、#2/#35 转为 Partial；缩放凸形状将 #3/#6 转为 Ported），其余 29 个有明确前置系统。Phase 9 不假装“41 个全部通过”，而是把可测部分测透、把不可测部分记录为依赖阻塞。
 
 ## 3. Rust 测试矩阵（新增）
 

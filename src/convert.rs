@@ -30,7 +30,7 @@ use crate::np_types::{BodyId, MotionType};
 use crate::serialize::{Bundle, Record, TypeId, Value};
 use crate::shape::{
     BoxShape, CapsuleShape, CompoundShape, ConvexHullShape, CylinderShape, HeightFieldShape,
-    MeshShape, Shape, ShapeInstance, SphereShape,
+    MeshShape, ScaleMode, ScaledConvexShape, Shape, ShapeInstance, SphereShape,
 };
 use crate::world::{World, WorldCinfo};
 
@@ -256,7 +256,42 @@ fn shape_from_record(
     record: &Record,
     type_name: &str,
 ) -> Result<Arc<dyn Shape>, ConvertError> {
-    let shape: Arc<dyn Shape> = if type_name.contains("Sphere") {
+    let shape: Arc<dyn Shape> = if type_name.contains("ScaledConvex") {
+        let child_value = field(record, &["m_shape", "m_childShape", "shape", "childShape"])
+            .ok_or(ConvertError::MissingField("m_shape"))?;
+        let Value::Record(child_record) = child_value else {
+            return Err(ConvertError::ExpectedRecord("m_shape"));
+        };
+        let child_type = crate::convert::type_name(bundle, child_record.type_id).ok_or(
+            ConvertError::UnknownType {
+                type_id: child_record.type_id,
+                name: None,
+            },
+        )?;
+        let child = shape_from_record(bundle, child_record, &child_type)?;
+        let scale = field(record, &["m_scale", "scale"])
+            .map(|value| as_vector(value, "m_scale"))
+            .transpose()?
+            .unwrap_or(Vec4::ONE);
+        let raw_mode = field(record, &["m_scaleMode", "scaleMode"])
+            .map(|value| as_int(value, "m_scaleMode"))
+            .transpose()?
+            .unwrap_or(0);
+        let mode = match raw_mode {
+            0 => ScaleMode::ScaleSurface,
+            1 => ScaleMode::ScaleVertices,
+            other => {
+                return Err(ConvertError::InvalidEnum {
+                    field: "m_scaleMode",
+                    value: other,
+                });
+            }
+        };
+        Arc::new(
+            ScaledConvexShape::new(child, scale, mode)
+                .map_err(|error| ConvertError::InvalidShape(error.to_string()))?,
+        )
+    } else if type_name.contains("Sphere") {
         let center = field(record, &["m_center", "center"])
             .map(|value| as_vector(value, "m_center"))
             .transpose()?

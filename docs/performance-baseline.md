@@ -1176,3 +1176,53 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；原版 `hkgpConvexHull.cpp` 未在源码分发中提供，本子集只保留可验证的确定性语义。
 - 不移植 QEM/随机边折叠、`ensureContainment`、`volumeSimplify`、布尔运算、face connectivity、运行时质量属性与网格抽取；顶点缩减不保证包住原输入。
 - 门禁：`cargo test` 全绿（673 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S29、`glam_parity` 与新增 4 个 `convex_hull_simplification` 测试）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、触及文件 `rustfmt --check`、`git diff --check` 与 `cargo bench --bench simulation -- --quick` 通过。
+
+## 32. 缩放凸形状（`hknpScaledConvexShape` 显式子集）
+
+### 32.1 落地范围
+
+- 新增 `src/phys_shape/scaled.rs`：`ScaleMode::{ScaleSurface, ScaleVertices}`、`ScaledConvexShape`、`ScaledShapeError` 与 `calc_scaling_parameters`。构造器只接受 convex dispatch 子形状，按 `hknpShapeUtil.cpp:1758-1854` 推导有效 scale/offset/radius；球/胶囊按 X 分量均匀缩放，scale 绝对值下限 0.001；缓存 uniform-positive 与 mirroring 标志。
+- `Shape` 实现覆盖 `shape_type`/`dispatch_type`/`flags`/`aabb`/`calc_aabb`/`support`/`bounding_radius`/`volume`/`mass_properties`。`calc_aabb` 覆写默认路径：按 `hkTransformUtil::_mulTransformWithScale` 缩放旋转列并旋转 offset，再作用于子形状去半径 AABB，最后扩展新半径。
+- `mass_properties` 按 `hknpScaledConvexShape.cpp:815-887` 从子形状质量属性与两侧 AABB 联立 `massScale`/`massTranslation`，并按 `hkInertiaTensorComputer.cpp:1733-1795` 实现均匀/非均匀惯量缩放与 `HK_DIV_SET_ZERO` 回退；不重新积分缩放后几何。
+- `src/phys_shape/mod.rs` 新增 `convex_vertices_into`，并在 `polytope_faces_into`/`has_polytope_faces`/`convex_radius_of` 中识别包装器：面顶点按 `scale*v + translation` 变换，非均匀缩放以逆尺度法线归一化，镜像反转绕序。
+- `src/convert.rs` 新增 `hknpScaledConvexShape` generic record 分支：嵌套子形状 record + `m_scale` + 可选 `m_scaleMode`（默认 0 = `ScaleSurface`）；只支持嵌套 record，不支持外部 ref 解析。
+
+### 32.2 SDK 映射与边界
+
+| SDK | 本子集 | 说明 |
+|---|---|---|
+| `hknpShape::SCALE_SURFACE` / `SCALE_VERTICES` | `ScaleMode::{ScaleSurface, ScaleVertices}` | 默认 `ScaleSurface`，与 SDK 一致 |
+| `hknpShapeUtil::calcScalingParameters` | `calc_scaling_parameters` | 含 0.001 钳制、球/胶囊均匀化、表面缩放 offset |
+| `getScale` / `getTranslation` / `getConvexRadius` | `scale()` / `translation()` / `convex_radius()` | 返回推导后的有效值 |
+| `isScaleUniformPositive` / `isScaleMirroring` | 同名访问器 | 构造时缓存，非 mutable |
+| `calcAabb` / `calcBoundingRadius` / `getSupportingVertex` | `aabb` / `calc_aabb` / `bounding_radius` / `support` | `bounding_radius` 无 pivot 参数，固定绕原点 |
+| `buildMassProperties` + `hkMassProperties::applyScale` | `mass_properties` | AABB 推导的近似缩放，不按新几何积分 |
+| `getFaceVertices` / `getFaceInfo` | `polytope_faces_into` | 逆尺度法线 + 镜像绕序；无 plane `m_minAngle` 字段 |
+| mutable scale / mutation signals / `makeClone` | 未移植 | 需要新构造包装器；无运行时变更信号 |
+| transformed/masked/LOD/breakable 装饰器、shape key mask | 未移植 | 本轮只覆盖 scaled convex |
+| 真实 `.hkx` 资产字节布局 | 未验证 | record 桥接仅支持嵌套 record；外部 DLL 转换仍阻塞 |
+
+### 32.3 行为与逐位一致性
+
+- 默认形状与 `WorldCinfo` 路径零改动；`GOLDEN_TRACE_30`、S1–S29、`glam_parity`、既有 trigger/raycast/shape-cast/材质/流形测试全部通过。
+- 新增 12 个核心单测：两种 scale 模式、0.001 钳制、镜像/uniform 标志、球/胶囊均匀缩放、非凸子形状与非有限输入、AABB/support/包围半径/体积、质量属性对照与缩放面。
+- 新增 `tests/scaled_convex_shapes.rs` 5 个集成测试：旋转世界 AABB、落体静止与接触、1/4 线程 `hvk-trace v1` 逐位一致、面枚举参与 face-clip、hkx record 桥接。
+- `tests/original_unit_tests.rs` #3 扩展到 scaled convex（按缩放顶点公式断言包围半径，非 AABB 角点包含——非均匀缩放下 SDK 公式本身不保证角点包含）；新增 #6 `NpCalcAabbWithScaleTest`；测试矩阵 #3/#6 转为 Ported，计数更新为 7 Ported / 5 Partial / 29 Blocked。
+
+### 32.4 基线对比（quick 模式，同机）
+
+| 基准 | §31 quick | 本次 quick | 说明 |
+|---|---:|---:|---|
+| `narrowphase_box_pairs` (ms/iter) | 0.001 | 0.002 | 未触及默认路径 |
+| `narrowphase_face_clip_scratch` (ms/iter) | 0.005 | 0.005 | 缩放面走同一 face-clip，未改默认路径 |
+| `world_fall_n` (ms/step) | 0.022 | 0.022 | 默认场景无缩放形状，噪声带内 |
+| `world_stack_10` (ms/step) | 0.005 | 0.006 | 默认场景无缩放形状 |
+| `convex_hull_simplify_octagonal_prism` (ms/iter) | 1.196 | 1.205 | 未触及该路径，噪声带内 |
+
+- 改动后另一次 quick 采样为 `0.001 / 0.005 / 0.023 / 0.005 / 1.138`，与表中数值的差异均在既有噪声带内。默认路径没有新增每步工作；缩放形状的开销只出现在显式构造和显式使用该形状的场景，不宣称性能收益或回归。
+
+### 32.5 边界与门禁
+
+- 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；`hknpScaledConvexShape` 的 C++ 源码在分发中可直接参照，但真实资产加载仍受外部转换器限制。
+- 不移植 mutable scale、mutation signals、transformed/masked/LOD/breakable 装饰器、shape key mask、GSK 缓存内部、真实资产 byte-level 布局。
+- 门禁：`cargo test` 全绿（685 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S29、`glam_parity` 与新增 19 个测试）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、触及文件 `rustfmt --check`、`git diff --check` 与 `cargo bench --bench simulation -- --quick` 通过。本阶段不提交。
