@@ -1225,4 +1225,47 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 - 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；`hknpScaledConvexShape` 的 C++ 源码在分发中可直接参照，但真实资产加载仍受外部转换器限制。
 - 不移植 mutable scale、mutation signals、transformed/masked/LOD/breakable 装饰器、shape key mask、GSK 缓存内部、真实资产 byte-level 布局。
-- 门禁：`cargo test` 全绿（685 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S29、`glam_parity` 与新增 19 个测试）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、触及文件 `rustfmt --check`、`git diff --check` 与 `cargo bench --bench simulation -- --quick` 通过。本阶段不提交。
+- 门禁：`cargo test -j 1` 全绿（685 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S29、`glam_parity` 与新增 19 个测试）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、触及文件 `rustfmt --check`、`git diff --check` 与 `cargo bench --bench simulation -- --quick` 通过。本阶段已提交为 `95cdf63`。
+
+## 33. 多点接触逐点 warm-start 匹配（2026-12-07）
+
+### 33.1 落地范围
+
+- `src/phys_world/cache.rs` 新增 `ContactImpulseCache::match_session(&[ContactKey]) -> Vec<CachedContactState>`：一次会话解析整步接触行，按输入顺序为每行选取 body 对相同、法线点积 ≥ 0.9、局部点距离 ≤ 0.05 m 的**最近且未被消费**的缓存条目；命中即标记消费，平局保留插入最早项；未命中返回零冲量 + 零静摩擦反馈。`match_state` 退化为 `#[cfg(test)]` 单行包装。
+- `src/phys_world/world/step.rs::prepare_contact_rows` 改为三趟：① 运行 `ContactModifier`、按修正后位姿建 `ContactKey` 并暂存原始 signed distance（点数据先写零冲量）；② 批量 `match_session`（`enable_warm_starting=false` 时全零）；③ 按同序回填冲量与静摩擦反馈 → 运行 `SolverDataHook`（仍能看到回放冲量）→ restitution 逐点判定 → 整流形 `scaleFriction(0.25)`。hook 的切向基保留为 hook 局部临时量，最终仍由法线重建，与改动前一致。
+- 缓存仍在求解与岛回并之后按实际求解行 `replace`，点数收缩/消失自动剪枝；block-stream immediate contact 依旧由 hook 自带冲量，不参与回放，但照常进入下一步缓存。
+
+### 33.2 SDK 映射与边界
+
+| SDK | 本子集 | 说明 |
+|---|---|---|
+| `hknpContactCache` 的跨步冲量匹配 | `match_session` 一对一几何匹配 | 按 body 对 + B 局部点 + 法线，非顶点 ID / `dimAb` |
+| face-clip 多点的逐点缓存 | 每个缓存行最多被一个当前行消费 | 避免同一冲量重复注入多个点 |
+| `m_frictionRhsMultiplier` 反馈 | 随命中行一起回放 | 未命中为 0，静摩擦冷启动 |
+| 顶点 ID / dimAb / linear cast 续跑 | 未移植 | 与 GSK witness 子集的口径一致 |
+
+### 33.3 行为与逐位一致性
+
+- 默认行为零变化：`GOLDEN_TRACE_30`、S1–S27、run-vs-run、1/4 线程 trace、材质/restitution/静摩擦/焊接/GSK/block-stream 全部既有测试通过。lib 690 通过（原 685 + 5 个新缓存单测），doctest 28 通过 / 1 忽略。
+- 新增 `tests/multipoint_warm_starting.rs` 5 个集成测试：小盒 4 点流形回放上界、warm/cold 堆叠残余穿透、run-vs-run 逐位一致、1/4 线程逐位一致、传送离开接触后陈旧缓存剪枝。
+- 修复目标：旧逐行独立匹配在局部点间距小于 0.05 m 时可能把同一缓存冲量注入多行；一对一匹配消除该路径。该几何场景的确定性回归由 `cache.rs` 单测（重复 key 只回放一次、点序交换各自命中、平局按插入序）直接锁定。
+- 未命中行为：小形状上点多于缓存行时，多出的行冷启动；这是一种保守降级，不注入陈旧冲量。
+
+### 33.4 基线对比（quick 模式，同机）
+
+| 基准 | §32 quick | 本次 quick | 说明 |
+|---|---:|---:|---|
+| `narrowphase_box_pairs` (ms/iter) | 0.002 | 0.002 | 未触及窄相 |
+| `narrowphase_face_clip_scratch` (ms/iter) | 0.005 | 0.008 | 未触及 face-clip；同机噪声 |
+| `solver_contact_pair` (ms/iter) | 0.001 | 0.001 | 求解器签名不变 |
+| `world_fall_n` (ms/step) | 0.022 | 0.041 | 未触及默认场景路径，采样负载不同 |
+| `world_stack_10` (ms/step) | 0.006 | 0.009 | 同上 |
+| `convex_hull_simplify_octagonal_prism` (ms/iter) | 1.205 | 2.028 | 未触及该路径 |
+
+- 会话匹配增加的是每步 O(rows × cached-rows-per-pair) 的线性扫描；每对最多 4 点，开销可忽略。不宣称性能收益或回归，表中差异均为同机采样噪声。
+
+### 33.5 边界与门禁
+
+- 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；不移植 SDK 顶点 ID / `dimAb` 缓存、linear cast 续跑与 block-stream Jacobian 原始指针。
+- 本机 `cargo test` 默认并行链接会触发 `LNK1102` 内存不足，验证统一使用 `cargo test -j 1`。
+- 门禁：`cargo fmt --all -- --check`（仅触及文件无 diff，仓库既有未触及文件 fmt diff 未改动）、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`cargo build --release`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。

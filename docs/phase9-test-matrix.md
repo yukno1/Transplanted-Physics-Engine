@@ -43,16 +43,16 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 9 | `NpConnectivityGraphTest` | 凸体连接图 | Blocked | connectivity graph 未移植 |
 | 10 | `NpConstraintDataMemoryMapTest` | 约束内存布局 | Blocked | 约束系统未移植 |
 | 11 | `NpConstraintDeepCopyTest` | 约束深拷贝 | Blocked | 约束系统未移植 |
-| 12 | `NpConvexHullSimplificationLimitTest` | 凸包简化上限 | Blocked | 凸包构建器未移植 |
-| 13 | `NpConvexHullUtilTest` | 点云→凸包 | Blocked | `hknpConvexHullUtil` 未移植 |
-| 14 | `NpConvexShapeConstructionTest` | 凸形状构建/面信息 | Blocked | 凸包构建与 face connectivity 未移植 |
+| 12 | `NpConvexHullSimplificationLimitTest` | 凸包简化上限 | Partial（2026-12-07） | `base_geometry::{merge_coplanar_planes, simplify_convex_hull}` 与 `try_from_points_simplified` 已实现；SDK 的 `m_minArea`/`m_minEdgeLength`/`ensureContainment` 与布尔运算未移植 |
+| 13 | `NpConvexHullUtilTest` | 点云→凸包 | Partial（2026-11-23） | `ConvexHullShape::try_from_points`/`from_points` + `base_geometry` 确定性 QuickHull 子集已实现；`hknpConvexHullUtil` 的 face connectivity/质量属性未移植 |
+| 14 | `NpConvexShapeConstructionTest` | 凸形状构建/面信息 | Partial（2026-12-03） | 点云凸包 + `ShapeFace`/`polytope_faces` + 确定性简化已实现；SDK 的完整 face connectivity 与 mutable shape 未移植 |
 | 15 | `NpDeflectedSphereCastTest` | 偏转球投射 | Blocked | 基础 `shape_cast` 已实现（Phase 11）；`hknpDeflectedLinearCast` 未移植 |
 | 16 | `NpEstimateNumShapeKeysTest` | shape key 数量估计 | Blocked | shape key 迭代器未移植 |
 | 17 | `NpEventsAfterWorldCopyTest` | world 拷贝后事件 | Blocked | world copy/事件未移植 |
 | 18 | `NpHeightFieldShapeUnitTest` | 高度场采样/AABB/单元 | Partial | 网格/scale/AABB 已覆盖；shape key、min/max 查询未移植 |
 | 19 | `NpInnerSphereTest` | 内接球 | Blocked | `calcInnerSphere` 未移植 |
 | 20 | `NpManyBodiesTest` | 大量 body 创建/销毁 | Ported（结构） | body 数量/生命周期；原测试的 capacity/碰撞统计语义有差异 |
-| 21 | `NpMassPropertiesTreeTest` | 质量属性树 | Blocked | mass properties 未移植 |
+| 21 | `NpMassPropertiesTreeTest` | 质量属性树 | Partial（2026-11-22） | `MassPropertiesTree`/`CompressedMassProperties` 四子成组压缩聚合已实现；真实资产 golden 未验证 |
 | 22 | `NpMeshShapeCompressionTests` | 压缩网格 | Blocked | `hknpCompressedMeshShape` 未移植 |
 | 23 | `NpMeshShapeInteriorPrimitivesTest` | 网格内部图元 | Blocked | 复合窄相/内部三角形未移植 |
 | 24 | `NpMeshShapeUnitTest` | 网格 BVH/三角形 | Partial | 顶点/三角形/BVH 叶子覆盖已覆盖；leaf shape 查询未移植 |
@@ -60,7 +60,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 26 | `NpMutableConvexShapeTest` | 可变凸形状 | Blocked | mutability/signals 未移植 |
 | 27 | `NpMutablePrimitiveConvexShapeTest` | 可变基础凸体 | Blocked | 同上 |
 | 28 | `NpRayCastTest` | 射线查询 | Ported（Phase 11） | 凸体 raycast + mesh/height field/compound 遍历、范围/内部命中、确定性排序；`hkcdRayQueryFlags`/shape tag 解码未移植 |
-| 29 | `NpRebuildConvexShapeMassPropertiesAccuracyTest` | 重建质量属性精度 | Blocked | mass properties 未移植 |
+| 29 | `NpRebuildConvexShapeMassPropertiesAccuracyTest` | 重建质量属性精度 | Partial（2026-11-21） | `MassConfig`/`MassProperties` 含各形状解析与复合聚合、`set_body_mass_distribution` 已实现；真实 C++ 资产精度逐位对齐未验证 |
 | 30 | `NpSerializeConvexTest` | 凸体序列化 | Blocked | hkx 序列化未移植 |
 | 31 | `NpShapeCastTest` | 形状投射 | Ported（Phase 11） | 凸-凸 conservative advancement + 复合目标叶子遍历、容差、起始穿透；旋转 cast 未移植 |
 | 32 | `NpShapeManagerUnitTest` | shape manager | Blocked | shape manager 未移植 |
@@ -74,7 +74,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 40 | `NpWorldSnapshotTest` | world 快照/拷贝 | Partial | 已新增 `World::snapshot`/`hvk-trace`；完整 world copy 未移植 |
 | 41 | `TimeStampHash` | 时间戳哈希（辅助） | Blocked | 原版 determinism util 未移植 |
 
-**结论**：41 个中当前可落地 7 个 Ported + 5 个 Partial（Phase 11 将 #28/#31 转为 Ported、#2/#35 转为 Partial；缩放凸形状将 #3/#6 转为 Ported），其余 29 个有明确前置系统。Phase 9 不假装“41 个全部通过”，而是把可测部分测透、把不可测部分记录为依赖阻塞。
+**结论**：41 个中当前可落地 7 个 Ported + 10 个 Partial（Phase 11 将 #28/#31 转为 Ported、#2/#35 转为 Partial；缩放凸形状将 #3/#6 转为 Ported；凸包构建/简化、质量属性树与重建精度将 #12/#13/#14/#21/#29 转为 Partial），其余 24 个有明确前置系统。Phase 9 不假装“41 个全部通过”，而是把可测部分测透、把不可测部分记录为依赖阻塞。
 
 ## 3. Rust 测试矩阵（新增）
 
@@ -107,6 +107,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | S25 | 持久池任务图逐位一致 | L6 | 显式 `ThreadPool` 与惰性池在窄相/岛求解场景和 `step` 的 `hvk-trace v1` 相等；30 步 trace 等于 `GOLDEN_TRACE_30`；池创建/扩容/清理行为确定 | `sleeping_and_parallel_solving.rs`、`determinism.rs` |
 | S26 | 多执行器调度逐位一致 | L6 | FIFO / priority FIFO / work-stealing / priority work-stealing 四后端与显式执行器均与单线程 `hvk-trace v1` 相等；30 步 trace 等于 `GOLDEN_TRACE_30`；优先级仅改变同层提交顺序 | `sleeping_and_parallel_solving.rs`、`determinism.rs`、`base_thread` 单元 |
 | S27 | 阶段级并行逐位一致 | L6 | 开启 `parallel_contact_rows` / `parallel_writeback` 后，36 球休眠场景的 180 步 trace、休眠体数与单线程一致；30 步 trace 等于 `GOLDEN_TRACE_30`；modifier/hook 回调仍按注册序执行 | `sleeping_and_parallel_solving.rs`、`determinism.rs` |
+| S28 | 多点接触逐点 warm-start | L4/L6 | 4 点流形的回放冲量不重复注入（上界）、传送后陈旧缓存剪枝、run-vs-run 与 1/4 线程 `hvk-trace v1` 逐位一致 | `tests/multipoint_warm_starting.rs`、`src/phys_world/cache.rs` |
 
 ## 4. 基准场景（`cargo bench -p proton-engine --bench simulation`）
 
@@ -140,7 +141,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 2. 定义 `hvk-trace v1` 文本格式（浮点用 `to_bits()` 十六进制，避免文本格式化漂移）；
 3. Rust 侧先做**同场景两次运行逐位一致**（S9）和 trace 稳定性（S10）；
 4. C++ 黄金基准需要：生成/配置原版解决方案 → 构建 Physics + UnitTest → 跑固定场景导出 `hvk-trace v1` → 与 Rust 输出逐行比较。该步骤在 `../original` 当前状态下不可执行，列为外部阻塞项，不做“已逐位对齐”的虚假声明。
-5. 2026-11-24 起，任何数学后端改动还须通过 `src/base_math/tests/simd_parity.rs`（`-0.0`、denormal、NaN/Inf、比较掩码、归约、AABB）和 `tests/determinism.rs::GOLDEN_TRACE_30`；性能验收见 `docs/performance-baseline.md`，只宣称与 Rust 标量路径逐位一致。
+5. 2026-11-24 起，任何数学后端改动还须通过 `tests/glam_parity.rs`（`-0.0`、denormal、NaN/Inf、比较掩码、归约、AABB）和 `tests/determinism.rs::GOLDEN_TRACE_30`；性能验收见 `docs/performance-baseline.md`，只宣称与 Rust 标量路径逐位一致。
 
 ### `hvk-trace v1` 格式
 
@@ -158,7 +159,7 @@ body <BodyId hex u64> p <f32 bits> <f32 bits> <f32 bits> q <f32 bits> <f32 bits>
 
 - `cargo test` 全绿，新增集成测试 ≥ 10 个；
 - `cargo bench --bench simulation -- --quick` 正常退出并打印全部指标；
-- `src/base_math/tests/simd_parity.rs` 与固定 `GOLDEN_TRACE_30` 全绿（数学后端改动必需）；
+- `tests/glam_parity.rs` 与固定 `GOLDEN_TRACE_30` 全绿（数学后端改动必需）；
 - 多线程调度改动还须通过 S25：显式/惰性池路径与单线程 `hvk-trace v1` 逐位相等，且池生命周期不改变结果；
 - 执行器后端改动还须通过 S26：四种调度配置与显式执行器均与单线程 trace 逐位相等；
 - 阶段级并行改动还须通过 S27：接触行与回写阶段开启后仍与单线程 trace、休眠状态和 golden trace 一致；

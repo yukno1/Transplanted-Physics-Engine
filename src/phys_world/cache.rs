@@ -6,8 +6,10 @@
 //! local feature survives the step. Entries are rebuilt every step from the
 //! contacts that were actually solved, which prunes contacts that disappeared.
 //!
-//! Only convex single-point contacts exist today, but the cache stores a list
-//! per pair so multi-point manifolds can reuse the same matching.
+//! A whole step is matched as one session: each cached row can feed at most
+//! one current row, so a multi-point manifold cannot replay the same impulse
+//! into several of its points. Matching stays geometric (local point + normal),
+//! not SDK vertex-id based.
 
 use std::sync::Arc;
 
@@ -59,37 +61,54 @@ pub(crate) struct ContactImpulseCache {
 }
 
 impl ContactImpulseCache {
-    /// Find the cached warm-start state for `key`, or a zeroed state.
+    /// Match a step's contact rows in one deterministic pass.
     ///
-    /// Among all candidates with the same body pair, a similar normal and a
-    /// point within [`MATCH_DISTANCE`], the nearest point wins; ties keep the
-    /// entry inserted first, which makes the result deterministic.
-    pub(crate) fn match_state(&self, key: ContactKey) -> CachedContactState {
-        let mut best: Option<(f32, CachedContact)> = None;
-        for entry in &self.entries {
-            if entry.key.body_a != key.body_a || entry.key.body_b != key.body_b {
-                continue;
-            }
-            if entry.key.normal.dot3(key.normal) < MATCH_NORMAL_DOT {
-                continue;
-            }
-            let distance = (entry.key.local_point_b - key.local_point_b).length3();
-            if distance > MATCH_DISTANCE {
-                continue;
+    /// Rows are resolved in input order (the final solver-row order). For each
+    /// row the nearest still-unused cached entry of the same body pair with a
+    /// similar normal and a point within [`MATCH_DISTANCE`] wins; ties keep the
+    /// entry inserted first. A cached entry is consumed by the row it matched,
+    /// so two nearby points of one manifold cannot both replay the same
+    /// impulse. Unmatched rows get a zeroed state.
+    pub(crate) fn match_session(&self, keys: &[ContactKey]) -> Vec<CachedContactState> {
+        let mut used = vec![false; self.entries.len()];
+        let mut results = Vec::with_capacity(keys.len());
+        for key in keys {
+            let mut best: Option<(f32, usize)> = None;
+            for (index, entry) in self.entries.iter().enumerate() {
+                if used[index] || entry.key.body_a != key.body_a || entry.key.body_b != key.body_b {
+                    continue;
+                }
+                if entry.key.normal.dot3(key.normal) < MATCH_NORMAL_DOT {
+                    continue;
+                }
+                let distance = (entry.key.local_point_b - key.local_point_b).length3();
+                if distance > MATCH_DISTANCE {
+                    continue;
+                }
+                if best.is_none_or(|(best_distance, _)| distance < best_distance) {
+                    best = Some((distance, index));
+                }
             }
             match best {
-                Some((best_distance, _)) if best_distance <= distance => {}
-                _ => best = Some((distance, *entry)),
+                Some((_, index)) => {
+                    used[index] = true;
+                    results.push(CachedContactState {
+                        impulse: self.entries[index].impulse,
+                        friction_fraction: self.entries[index].friction_fraction,
+                    });
+                }
+                None => results.push(CachedContactState::default()),
             }
         }
-        best.map(|(_, entry)| CachedContactState {
-            impulse: entry.impulse,
-            friction_fraction: entry.friction_fraction,
-        })
-        .unwrap_or(CachedContactState {
-            impulse: ContactImpulse::default(),
-            friction_fraction: 0.0,
-        })
+        results
+    }
+
+    /// Find the cached warm-start state for `key`, or a zeroed state.
+    ///
+    /// Single-row form of [`Self::match_session`], kept for isolated lookups.
+    #[cfg(test)]
+    pub(crate) fn match_state(&self, key: ContactKey) -> CachedContactState {
+        self.match_session(&[key])[0]
     }
 
     /// Find the cached impulse for `key`, or a zero impulse.
@@ -367,6 +386,72 @@ mod tests {
             cache.match_state(key(1, 0.0, Vec4::Y)).friction_fraction,
             0.0
         );
+    }
+
+    #[test]
+    fn session_replays_each_cached_row_only_once() {
+        let mut cache = ContactImpulseCache::default();
+        cache.replace(
+            [
+                (key(1, 0.0, Vec4::Y), impulse(1.0), 0.0),
+                (key(1, 0.03, Vec4::Y), impulse(3.0), 1.0),
+            ]
+            .into_iter(),
+        );
+        let states = cache.match_session(&[key(1, 0.0, Vec4::Y), key(1, 0.0, Vec4::Y)]);
+        assert_eq!(states[0].impulse.normal, 1.0);
+        assert_eq!(states[1].impulse.normal, 3.0);
+    }
+
+    #[test]
+    fn session_matches_reordered_multi_point_rows() {
+        let mut cache = ContactImpulseCache::default();
+        cache.replace(
+            [
+                (key(1, 0.0, Vec4::Y), impulse(1.0), 0.25),
+                (key(1, 0.03, Vec4::Y), impulse(3.0), 0.75),
+            ]
+            .into_iter(),
+        );
+        let states = cache.match_session(&[key(1, 0.03, Vec4::Y), key(1, 0.0, Vec4::Y)]);
+        assert_eq!(states[0].impulse.normal, 3.0);
+        assert_eq!(states[0].friction_fraction, 0.75);
+        assert_eq!(states[1].impulse.normal, 1.0);
+        assert_eq!(states[1].friction_fraction, 0.25);
+    }
+
+    #[test]
+    fn session_ties_keep_insertion_order() {
+        let mut cache = ContactImpulseCache::default();
+        cache.replace(
+            [
+                (key(1, 0.0, Vec4::Y), impulse(1.0), 0.0),
+                (key(1, 0.0, Vec4::Y), impulse(2.0), 1.0),
+            ]
+            .into_iter(),
+        );
+        let states = cache.match_session(&[key(1, 0.0, Vec4::Y), key(1, 0.0, Vec4::Y)]);
+        assert_eq!(states[0].impulse.normal, 1.0);
+        assert_eq!(states[1].impulse.normal, 2.0);
+    }
+
+    #[test]
+    fn session_rejects_other_pairs_and_flipped_normals() {
+        let mut cache = ContactImpulseCache::default();
+        cache.replace([(key(1, 0.0, Vec4::Y), impulse(2.0), 1.0)].into_iter());
+        let states = cache.match_session(&[key(1, 0.0, Vec4::X), key(5, 0.0, Vec4::Y)]);
+        assert_eq!(states[0], CachedContactState::default());
+        assert_eq!(states[1], CachedContactState::default());
+    }
+
+    #[test]
+    fn session_leaves_unmatched_rows_at_zero() {
+        let mut cache = ContactImpulseCache::default();
+        cache.replace([(key(1, 0.0, Vec4::Y), impulse(2.0), 1.0)].into_iter());
+        let states =
+            cache.match_session(&[key(1, MATCH_DISTANCE * 2.0, Vec4::Y), key(1, 0.0, Vec4::Y)]);
+        assert_eq!(states[0], CachedContactState::default());
+        assert_eq!(states[1].impulse.normal, 2.0);
     }
 
     #[test]

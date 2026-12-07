@@ -19,7 +19,7 @@ use crate::phys_solver::{
     ContactConstraint, ContactImpulse, JointConstraint, JointImpulse, SolverBody, contact_tangents,
 };
 use crate::phys_types::{BodyId, MaterialId, MotionId};
-use crate::phys_world::cache::{ContactKey, RestitutionVelocities};
+use crate::phys_world::cache::{CachedContactState, ContactKey, RestitutionVelocities};
 use crate::phys_world::contact_modifier::{ContactEditAction, ContactModifier, EditableContact};
 use crate::phys_world::island::build_islands;
 use crate::phys_world::signals::PostSolveEvent;
@@ -217,6 +217,9 @@ impl World {
         solver_bodies: &[SolverBody],
     ) -> Vec<PreparedContactRowGroup> {
         let mut groups = Vec::with_capacity(contacts.len());
+        let mut restitution_checks: Vec<Option<RestitutionCheck>> =
+            Vec::with_capacity(contacts.len());
+        let mut pending: Vec<PendingContactPoint> = Vec::new();
         for contact in contacts {
             let (Some(&solver_a), Some(&solver_b)) = (
                 index_map.get(&contact.body_a),
@@ -307,8 +310,7 @@ impl World {
 
             let mut points = Vec::with_capacity(contact.manifold.points.len());
             let mut dropped = 0usize;
-            let mut restitution_applies: Vec<bool> =
-                Vec::with_capacity(contact.manifold.points.len());
+            let group_index = groups.len();
             for point in &contact.manifold.points {
                 let initial_normal = contact.manifold.normal;
                 let (initial_tangent_1, initial_tangent_2) = contact_tangents(initial_normal);
@@ -337,83 +339,38 @@ impl World {
                     continue;
                 }
 
-                let lookup_key = ContactKey {
-                    body_a: contact.body_a,
-                    body_b: contact.body_b,
-                    local_point_b: inverse_transform_point_glam(&transform_b, editable.position),
-                    normal: editable.normal,
-                };
-                let cached = if self.cinfo.enable_warm_starting {
-                    self.contact_cache.match_state(lookup_key)
-                } else {
-                    Default::default()
-                };
-                editable.normal_impulse = cached.impulse.normal;
-                editable.tangent_impulse_1 = cached.impulse.tangent_1;
-                editable.tangent_impulse_2 = cached.impulse.tangent_2;
-
-                if !hooks.is_empty() {
-                    let mut view = SolverDataView {
+                pending.push(PendingContactPoint {
+                    group: group_index,
+                    point: points.len(),
+                    key: ContactKey {
                         body_a: contact.body_a,
                         body_b: contact.body_b,
-                        normal: &mut editable.normal,
-                        tangent_1: &mut editable.tangent_1,
-                        tangent_2: &mut editable.tangent_2,
-                        penetration: &mut editable.penetration,
-                        friction: &mut editable.friction,
-                        normal_impulse: &mut editable.normal_impulse,
-                        tangent_impulse_1: &mut editable.tangent_impulse_1,
-                        tangent_impulse_2: &mut editable.tangent_impulse_2,
-                    };
-                    for hook in hooks {
-                        hook.modify(&mut view);
-                    }
-                }
-
-                // Restitution velocity offset (`checkContactsForRestitution`
-                // per-point criteria, evaluated on the post-modifier geometry).
-                let (restitution_velocity, applied) = match &restitution_state {
-                    Some(state) => state.check_point(
-                        editable.position,
-                        editable.normal,
-                        point.distance,
-                        delta_time,
-                    ),
-                    None => (0.0, false),
-                };
-                restitution_applies.push(applied);
-
+                        local_point_b: inverse_transform_point_glam(
+                            &transform_b,
+                            editable.position,
+                        ),
+                        normal: editable.normal,
+                    },
+                    distance: point.distance,
+                    tangent_1: editable.tangent_1,
+                    tangent_2: editable.tangent_2,
+                });
                 points.push(PreparedContactPoint {
                     position: editable.position,
                     normal: editable.normal,
                     penetration: editable.penetration,
                     friction: editable.friction,
                     static_friction_extra: extra_friction,
-                    friction_fraction: cached.friction_fraction,
-                    normal_impulse: editable.normal_impulse,
-                    tangent_impulse_1: editable.tangent_impulse_1,
-                    tangent_impulse_2: editable.tangent_impulse_2,
-                    restitution_velocity,
+                    friction_fraction: 0.0,
+                    normal_impulse: 0.0,
+                    tangent_impulse_1: 0.0,
+                    tangent_impulse_2: 0.0,
+                    restitution_velocity: 0.0,
                     friction_scale: 1.0,
                 });
             }
 
-            // `scaleFriction(jac, 0.25, 0.0)` runs manifold-wide when any point
-            // applied restitution.
-            let any_applied = restitution_applies.iter().any(|&applied| applied);
-            let friction_scale = if any_applied {
-                RESTITUTION_FRICTION_EFF_MASS_FACTOR
-            } else {
-                1.0
-            };
-            for point in &mut points {
-                point.friction_scale = friction_scale;
-            }
-            let restitution_data = PreparedRestitution {
-                applied: any_applied,
-                store: restitution_state.map(|state| state.store()),
-            };
-
+            restitution_checks.push(restitution_state);
             groups.push(PreparedContactRowGroup {
                 body_a: contact.body_a,
                 body_b: contact.body_b,
@@ -424,9 +381,79 @@ impl World {
                 delta_time,
                 dropped,
                 points,
-                restitution: restitution_data,
+                restitution: PreparedRestitution::default(),
             });
         }
+
+        // Warm starting is resolved as one session so a multi-point manifold
+        // cannot replay the same cached impulse into two of its rows. The
+        // caller already ran modifiers; hooks still observe the replayed
+        // impulses and run before the restitution check, as before.
+        let keys: Vec<ContactKey> = pending.iter().map(|entry| entry.key).collect();
+        let states = if self.cinfo.enable_warm_starting {
+            self.contact_cache.match_session(&keys)
+        } else {
+            vec![CachedContactState::default(); keys.len()]
+        };
+        let mut restitution_applied = vec![false; groups.len()];
+        for (entry, cached) in pending.iter().zip(states) {
+            let group = &mut groups[entry.group];
+            let (body_a, body_b) = (group.body_a, group.body_b);
+            let point = &mut group.points[entry.point];
+            point.normal_impulse = cached.impulse.normal;
+            point.tangent_impulse_1 = cached.impulse.tangent_1;
+            point.tangent_impulse_2 = cached.impulse.tangent_2;
+            point.friction_fraction = cached.friction_fraction;
+
+            if !hooks.is_empty() {
+                let mut tangent_1 = entry.tangent_1;
+                let mut tangent_2 = entry.tangent_2;
+                let mut view = SolverDataView {
+                    body_a,
+                    body_b,
+                    normal: &mut point.normal,
+                    tangent_1: &mut tangent_1,
+                    tangent_2: &mut tangent_2,
+                    penetration: &mut point.penetration,
+                    friction: &mut point.friction,
+                    normal_impulse: &mut point.normal_impulse,
+                    tangent_impulse_1: &mut point.tangent_impulse_1,
+                    tangent_impulse_2: &mut point.tangent_impulse_2,
+                };
+                for hook in hooks {
+                    hook.modify(&mut view);
+                }
+            }
+
+            let (restitution_velocity, applied) = match &restitution_checks[entry.group] {
+                Some(state) => {
+                    state.check_point(point.position, point.normal, entry.distance, delta_time)
+                }
+                None => (0.0, false),
+            };
+            point.restitution_velocity = restitution_velocity;
+            restitution_applied[entry.group] |= applied;
+        }
+
+        // `scaleFriction(jac, 0.25, 0.0)` runs manifold-wide when any point
+        // applied restitution.
+        for (index, group) in groups.iter_mut().enumerate() {
+            let friction_scale = if restitution_applied[index] {
+                RESTITUTION_FRICTION_EFF_MASS_FACTOR
+            } else {
+                1.0
+            };
+            for point in &mut group.points {
+                point.friction_scale = friction_scale;
+            }
+            group.restitution = PreparedRestitution {
+                applied: restitution_applied[index],
+                store: restitution_checks[index]
+                    .as_ref()
+                    .map(|state| state.store()),
+            };
+        }
+
         groups
     }
 
@@ -1008,6 +1035,19 @@ pub(crate) struct IslandSolveResult {
     /// Continuous `m_frictionRhsMultiplier` feedback, indexed like `contacts`.
     pub(crate) friction_fractions: Vec<(usize, f32)>,
     pub(crate) joints: Vec<(usize, JointImpulse)>,
+}
+
+/// One kept contact point awaiting one-to-one warm-start matching.
+struct PendingContactPoint {
+    group: usize,
+    point: usize,
+    key: ContactKey,
+    /// Original signed distance, needed by the post-hook restitution check.
+    distance: f32,
+    /// Post-modifier tangent basis exposed to solver-data hooks. Rebuilt from
+    /// the final normal downstream, so edits here are hook-local.
+    tangent_1: Vec4,
+    tangent_2: Vec4,
 }
 
 /// Per-manifold restitution check inputs (`hknpRestitutionModifier::
