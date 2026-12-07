@@ -164,7 +164,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 | `base_memory` | 内存系统：分配器接口、系统堆分配器、分配统计 | ✅ 已实现（Phase 3） |
 | `base_container` | hkArray / 块流 / 确定性 HashMap、HashSet | ✅ 已实现（Phase 3） |
 | `base_thread` | 线程池、任务图、自旋锁（**std::thread，零依赖**） | ✅ 已实现（Phase 4） |
-| `base_geometry` | GeometryUtilities：确定性点云凸包（QuickHull 子集 + 低维回退）、顶点/三角形焊接与 remap | ✅ 已实现（后续子集，2026-11-23） |
+| `base_geometry` | GeometryUtilities：确定性点云凸包（QuickHull 子集 + 低维回退）、近共面平面合并/保守顶点缩减简化子集、顶点/三角形焊接与 remap | ✅ 已实现（后续子集，2026-11-23 + 2026-12-07） |
 | `base_serialize` | HFF 结构化流 + `TAG0` 容器 + `TCM0` compendium + 2014 legacy binary tagfile + 类型元数据/对象重建 + 格式嗅探/结构型·函数型·type-change 版本 patching + 2014 packfile 头校验/外部转换适配 + 统一加载入口 | ✅ 已实现（Phase 10/16 + 后续子集） |
 | `phys_types` | hknpTypes：BodyId/BodyIndex、句柄、MotionType/ShapeType、标志位 | ✅ 已实现（Phase 5） |
 | `phys_shape` | 形状体系：统一 Shape trait + 凸体/复合/网格/高度场 + 质量属性（密度/目标质量、COM、完整惯量张量、主轴、复合聚合）+ 可移植 15 位压缩惯量、`MassDistribution`、确定性 Jacobi 对角化与形状质量缓存 | ✅ 已实现（Phase 5 + 后续子集） |
@@ -872,6 +872,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 | GSK 局部 witness 缓存 | `WorldCinfo::enable_gsk_warm_start` 默认关闭；开启后按 `(body pair, shape Arc, body version)` 持久化上一 GJK 单纯形的局部见证点，作为下一步起点，完整 support/GJK/EPA/face-clip 仍每步执行；非有限/重复条目过滤，shape 替换即失效，1/4 线程轨迹逐位一致；不宣称 SDK 顶点 ID 或 C++/真实资产位级等价 |
 | ShapeKey 位布局 | `phys_types::ShapeKeyPath` 直译 SDK 左对齐 key path（未用低位全 1）；`WorldCinfo::with_sdk_shape_keys` opt-in 后，query/trigger 的 mesh/heightfield/compound/hull face leaf key 按 SDK 风格编码，默认 portable 键与 golden trace 逐位不变；不宣称 mesh section/LOD、shape key mask 或真实资产位级等价 |
 | SolverData block-stream 行视图 | `WorldCinfo::with_solver_block_stream` opt-in（默认关闭）；hook 新增默认空实现 `modify_block`，在最终建行前按 16 行一块读取/修改全部接触行，并可追加单帧 immediate contact；默认 `SolverDataView` 路径、golden trace 与 1/4 线程快照逐位不变；不提供 `hkBlockStream` 字节布局、原始 Jacobian 指针或 asset 级等价 |
+| ConvexHull 简化子集 | `base_geometry::{merge_coplanar_planes, simplify_convex_hull}` 显式调用；按面索引顺序合并近共面面并用三平面求交重建，再按“体积损失最小、索引最小”保守缩减顶点；`ConvexHullShape::try_from_points_simplified` 为 opt-in 入口，默认构造器与物理世界路径不变；不宣称 QEM/随机简化、布尔运算或 C++/真实资产逐位等价 |
 
 ---
 
@@ -973,7 +974,8 @@ CI：当前**未配置**（仓库内无 `.github/`），上述检查需在本地
 - [x] 后续子集（GSK 局部 witness 缓存，2026-12-05）：`WorldCinfo::with_gsk_warm_start` opt-in（默认关闭）；按 `(body pair, shape Arc, body version)` 持久化 GJK 局部见证点，命中时作为单纯形起点，仍执行完整 support/GJK/EPA/face-clip；新增默认关闭、稳定接触命中、shape 替换失效、1/4 线程逐位与冷启动几何接近测试，详见 `docs/performance-baseline.md` §28（无 SDK 顶点 ID/dimAb 缓存或 linear cast 续跑，不宣称与 C++/真实资产逐位等价）
 - [x] 后续子集（SDK 风格 ShapeKey 位布局，2026-12-05）：`phys_types::ShapeKeyPath` 直译 SDK 左对齐 key path；`WorldCinfo::with_sdk_shape_keys` opt-in 后 query/trigger 的 mesh/heightfield/compound/hull face leaf key 走 SDK 风格，默认 portable 键、golden trace 与几何结果逐位不变；新增 4 个集成测试与 key path/编码单测，详见 `docs/performance-baseline.md` §29（无 mesh section/LOD、shape key mask 或真实资产位级等价）
 - [x] 后续子集（SolverData block-stream 行视图，2026-12-07）：`WorldCinfo::with_solver_block_stream` opt-in（默认关闭）；`SolverDataHook::modify_block` 默认空实现，hook 在最终建行前按 16 行一块读取/修改全部接触行并可追加单帧 immediate contact；默认 `SolverDataView` 路径、golden trace、1/4 线程快照逐位不变；新增 5 个核心单测与 6 个集成测试，详见 `docs/performance-baseline.md` §30（无 `hkBlockStream` 字节布局、原始 Jacobian 指针或 C++/真实资产逐位等价）
-- [ ] 后续：packfile 正文仍需外部 `hkCompatFormats.dll` 或等效转换器（源码分发内无解析器），真实 `.hkx` 资产与 DLL 转换结果等价性未验证；真实 VDB 流/可视化、`hknpSolverData` 字节布局/Jacobian 原始指针直写（本阶段仅确定性行视图与 immediate contact 子集）、`RayCasting` 独立刚体路线（SDK 无此类）仍未移植；形状质量属性附加信号与完整 `hknpMassDistribution` 仍缺真实资产 golden 校验；SDK 二进制 `hknpShapeKey` 位布局已做 opt-in 子集（无 mesh section/LOD、mask 与真实资产等价），GSK 内部实现与 `hkgpConvexHull` 随机简化/布尔运算未移植；C++ 黄金轨迹仍未验证，本子集不宣称与 C++ 或真实资产逐位等价。SIMD 路线：已评估不采用自研 SIMD 后端，数学层依赖 glam（x86_64 上内部 SSE2），仅个别 Ext 辅助被基准证明为热点且过 `glam_parity` 位级门后再局部优化（见 `docs/performance-baseline.md` §11）
+- [x] 后续子集（ConvexHull 确定性简化子集，2026-12-07）：`HullSimplifyConfig` + `merge_coplanar_planes` / `simplify_convex_hull` 显式调用，近共面面片按支撑平面合并并三平面求交重建，可选保守顶点缩减；`ConvexHullShape::try_from_points_simplified` 为 opt-in 构造入口，默认点云构造器与 golden trace 不变；新增 5 个核心单测与 4 个集成测试，详见 `docs/performance-baseline.md` §31（无 QEM/随机简化、布尔运算或 C++/真实资产逐位等价）
+- [ ] 后续：packfile 正文仍需外部 `hkCompatFormats.dll` 或等效转换器（源码分发内无解析器），真实 `.hkx` 资产与 DLL 转换结果等价性未验证；真实 VDB 流/可视化、`hknpSolverData` 字节布局/Jacobian 原始指针直写（本阶段仅确定性行视图与 immediate contact 子集）、`RayCasting` 独立刚体路线（SDK 无此类）仍未移植；形状质量属性附加信号与完整 `hknpMassDistribution` 仍缺真实资产 golden 校验；SDK 二进制 `hknpShapeKey` 位布局已做 opt-in 子集（无 mesh section/LOD、mask 与真实资产等价），GSK 内部实现与 `hkgpConvexHull` 布尔运算未移植（`hkgpConvexHull` 简化仅做确定性子集）；C++ 黄金轨迹仍未验证，本子集不宣称与 C++ 或真实资产逐位等价。SIMD 路线：已评估不采用自研 SIMD 后端，数学层依赖 glam（x86_64 上内部 SSE2），仅个别 Ext 辅助被基准证明为热点且过 `glam_parity` 位级门后再局部优化（见 `docs/performance-baseline.md` §11）
 
 仓库现状（2026-11-25）：
 

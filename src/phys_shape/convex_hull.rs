@@ -15,7 +15,9 @@ use core::any::Any;
 
 use glam::{Mat3, Quat, Vec4};
 
-use crate::base_geometry::convex_hull::{build_convex_hull, build_convex_hull_with_tolerance};
+use crate::base_geometry::convex_hull::{
+    HullSimplifyConfig, build_convex_hull, build_convex_hull_with_tolerance, simplify_convex_hull,
+};
 use crate::base_math::{Aabb, Vec4Ext};
 use crate::phys_types::{CollisionDispatchType, ShapeFlags, ShapeType};
 
@@ -142,6 +144,25 @@ impl ConvexHullShape {
         Ok(Self::new(
             hull.vertices().to_vec(),
             hull.faces().to_vec(),
+            convex_radius,
+        ))
+    }
+
+    /// Build and simplify a hull from a point cloud with an explicit config.
+    ///
+    /// The default point-cloud constructors do not simplify. Lower-dimensional
+    /// clouds remain unchanged; degenerate simplification returns an error so
+    /// callers can fall back to [`ConvexHullShape::try_from_points`].
+    pub fn try_from_points_simplified(
+        points: Vec<Vec4>,
+        convex_radius: f32,
+        config: HullSimplifyConfig,
+    ) -> Result<Self, ConvexHullBuildError> {
+        let hull = build_convex_hull(&points)?;
+        let simplified = simplify_convex_hull(&hull, config)?;
+        Ok(Self::new(
+            simplified.vertices().to_vec(),
+            simplified.faces().to_vec(),
             convex_radius,
         ))
     }

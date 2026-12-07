@@ -1130,3 +1130,49 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 不重新触发接触 modifier、restitution 检查或 warm-start 匹配；hook 修改的是最终求解行字段。非有限行索引、缺失 body 与非法 immediate 输入均安全忽略。
 - 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；本阶段不提交。
 - 门禁：`cargo test` 全绿（668 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S29、`glam_parity` 与新增 6 个 `solver_block_stream` 测试）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、触及文件 `rustfmt --check`、`git diff --check` 与 `cargo bench --bench simulation -- --quick` 通过。
+
+## 31. ConvexHull 确定性简化子集（显式调用）
+
+### 31.1 落地范围
+
+- 本阶段未改动求解世界；在 `src/base_geometry/convex_hull.rs` 新增 `HullSimplifyConfig`、`merge_coplanar_planes` 与 `simplify_convex_hull`，并新增 `HullError::InvalidConfig`。
+- 近共面合并：按面索引顺序遍历相邻三角面，用共享反向边、法线点积 `>= min_cos_angle` 与平面距离 `<= tolerance` 做并查集合并；每组用组内首个外法线和原 hull 在该法线上的最大支持距离生成支撑平面，因此合并半空间不会切掉原顶点。
+- 重建：对合并后的平面枚举三平面组合，用 Cramer 行列式求交，剔除行列式过小、非有限或落在任一半空间外部的点，再复用 `build_convex_hull_with_tolerance` 生成三角面 hull；超过 128 个候选平面或不足 4 个互不平行的平面返回 `HullError::Degenerate`。
+- 顶点缩减：`max_vertices` 生效时逐个尝试移除顶点并重建 hull，按 `(体积损失, 原顶点索引)` 取最小候选；候选必须保持 3D、正体积，且单次损失不超过 `tolerance * surface_area + f32::EPSILON`。无合法候选时提前停止。
+- `src/phys_shape/convex_hull.rs` 新增 `ConvexHullShape::try_from_points_simplified(points, convex_radius, config)`；默认 `try_from_points` / `from_points` 与所有 `WorldCinfo` 路径不变，不引入新开关。
+
+### 31.2 SDK 映射
+
+| SDK `hkgpConvexHull` | 本子集 | 说明 |
+|---|---|---|
+| `mergePlanes(tolerance)` | `merge_coplanar_planes` | 用支撑平面与三平面求交重建；三角面表示不保留多边形分组 |
+| `collapseEdges(tolerance, maxVertices)` | `max_vertices` 保守缩减 | 顶点子集重建，无 QEM 边折叠或随机顺序 |
+| `SimplifyConfig::m_minArea` / `m_minEdgeLength` | 未移植 | 由体积损失守卫近似限制 |
+| `SimplifyConfig::m_ensureContainment` / `m_forceRebuild` | 未移植 | 顶点缩减不保证包住原输入；合并阶段不切掉原顶点 |
+| `volumeSimplify` / `booleanIntersection` / `booleanSubtraction` | 未移植 | 本阶段不做布尔运算或体积阈值简化 |
+| `buildIndices` / face connectivity / mass properties | 未移植 | 仅保留现有 `ConvexHull3D` 顶点与三角面 |
+
+### 31.3 行为与逐位一致性
+
+- 默认 `ConvexHullShape::from_points(cube)` 仍为 8 顶点、12 三角面、体积 8；`GOLDEN_TRACE_30`、S1–S29、`glam_parity` 与既有凸包/世界测试无漂移。
+- 显式简化构造的 hull 支持 `support`、体积与质量属性查询；重复简化结果逐位一致；简化 hull 放进世界后 120 步 `hash_world` 逐位一致。
+- 低维 hull 简化返回原值；非法 tolerance / `min_cos_angle` / `max_vertices < 4` 返回 `InvalidConfig`；过度合并导致平面不足时返回 `Degenerate`。
+- 新增 5 个核心单测（近共面合并、顶点缩减、重复一致、低维不变、非法配置/退化）与 4 个 `tests/convex_hull_simplification.rs` 集成测试。
+
+### 31.4 基线对比（quick 模式，同机）
+
+| 基准 | 改动前 | 本次 | 说明 |
+|---|---:|---:|---|
+| `narrowphase_box_pairs` (ms/iter) | 0.001 / 0.001 | 0.001 | 未触及路径 |
+| `narrowphase_face_clip_scratch` (ms/iter) | 0.005 / 0.005 | 0.005 | 未触及路径 |
+| `world_fall_n` (ms/step) | 0.020 / 0.017 | 0.022 | 默认路径无新增工作，噪声带内 |
+| `world_stack_10` (ms/step) | 0.005 / 0.005 | 0.005 | 默认路径无新增工作 |
+| `convex_hull_simplify_octagonal_prism` (ms/iter) | — | 1.196 | 新增显式简化基准，16→8 顶点 |
+
+- 默认路径没有新增每步工作；显式简化基准记录 greedy 重建成本，不宣称性能收益。
+
+### 31.5 边界与门禁
+
+- 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；原版 `hkgpConvexHull.cpp` 未在源码分发中提供，本子集只保留可验证的确定性语义。
+- 不移植 QEM/随机边折叠、`ensureContainment`、`volumeSimplify`、布尔运算、face connectivity、运行时质量属性与网格抽取；顶点缩减不保证包住原输入。
+- 门禁：`cargo test` 全绿（673 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S29、`glam_parity` 与新增 4 个 `convex_hull_simplification` 测试）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、触及文件 `rustfmt --check`、`git diff --check` 与 `cargo bench --bench simulation -- --quick` 通过。

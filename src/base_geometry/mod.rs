@@ -4,16 +4,19 @@
 //! deterministic hull algorithms used by the SDK:
 //!
 //! - [`convex_hull`]: point-cloud 3D hull construction with deterministic
-//!   QuickHull-style tie-breaking and lower-dimensional fallbacks.
+//!   QuickHull-style tie-breaking, lower-dimensional fallbacks, and an explicit
+//!   deterministic simplification subset (near-coplanar plane merging and
+//!   conservative vertex subset reduction).
 //! - [`weld`]: vertex welding with remaps, degenerate-triangle removal and
 //!   optional duplicate-triangle removal.
 //!
 //! # Scope and determinism
 //!
 //! This crate implements only the geometry needed to construct shapes from
-//! point clouds. It does not port `hkgpConvexHull` random simplification,
-//! plane merging, Boolean operations or mesh decimation, and it does not
-//! depend on any `phys-*` crate.
+//! point clouds plus an explicit deterministic simplification subset. It does
+//! not port `hkgpConvexHull` random/QEM simplification, `volumeSimplify`,
+//! Boolean operations or mesh decimation, and it does not depend on any
+//! `phys-*` crate.
 //!
 //! All predicates use f32 with fixed evaluation order. Sorting uses explicit
 //! total orders with original indices as the final tie-break; no `RandomState`,
@@ -25,7 +28,8 @@ pub mod convex_hull;
 pub mod weld;
 
 pub use convex_hull::{
-    ConvexHull3D, DEFAULT_HULL_TOLERANCE, HullDimension, HullError, build_convex_hull,
-    build_convex_hull_with_tolerance,
+    ConvexHull3D, DEFAULT_HULL_TOLERANCE, HullDimension, HullError, HullSimplifyConfig,
+    build_convex_hull, build_convex_hull_with_tolerance, merge_coplanar_planes,
+    simplify_convex_hull,
 };
 pub use weld::{WeldError, WeldOptions, WeldResult, weld_vertices};

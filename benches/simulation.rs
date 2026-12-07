@@ -15,10 +15,11 @@ use proton::body::BodyCinfo;
 use proton::collide::{
     BodyAabb, BroadPhase, BroadPhaseConfig, BroadPhaseScratch, closest_points, collide,
 };
+use proton::geometry::HullSimplifyConfig;
 use proton::math::Vec4Ext;
 use proton::math::{Aabb, Mat3, Quat, Transform, Vec4};
 use proton::np_types::{BodyId, MotionType};
-use proton::shape::{BoxShape, CylinderShape, Shape, SphereShape};
+use proton::shape::{BoxShape, ConvexHullShape, CylinderShape, Shape, SphereShape};
 use proton::solver::{ContactConstraint, Solver, SolverBody};
 use proton::thread::ThreadPool;
 use proton::world::{ExecutorKind, SchedulerConfig, World, WorldCinfo};
@@ -101,6 +102,7 @@ fn main() {
     benchmark_world_stack(stack_steps);
     benchmark_gsk_warm_start(stack_steps as u32);
     benchmark_solver_block_stream(stack_steps as u32);
+    benchmark_convex_hull_simplification(narrowphase_iterations);
     benchmark_raycast_world(query_iterations);
     benchmark_shape_cast_world(query_iterations);
     benchmark_joint_chain(joint_bodies, joint_steps);
@@ -541,6 +543,35 @@ fn benchmark_solver_block_stream(steps: u32) {
         steps,
         "ms/step",
         String::from("ground-box"),
+    );
+}
+
+fn benchmark_convex_hull_simplification(iterations: u32) {
+    let mut points = Vec::new();
+    for index in 0..8 {
+        let angle = index as f32 * core::f32::consts::TAU / 8.0;
+        let x = angle.cos();
+        let y = angle.sin();
+        points.push(Vec4::from_xyz(x, y, -1.0));
+        points.push(Vec4::from_xyz(x, y, 1.0));
+    }
+    let config = HullSimplifyConfig {
+        tolerance: 0.1,
+        max_vertices: Some(8),
+        ..HullSimplifyConfig::default()
+    };
+
+    let elapsed = measure(iterations, || {
+        let shape = ConvexHullShape::try_from_points_simplified(points.clone(), 0.0, config)
+            .expect("octagonal prism simplification");
+        black_box(shape.vertices().len())
+    });
+    report(
+        "convex_hull_simplify_octagonal_prism",
+        elapsed,
+        iterations,
+        "ms/iter",
+        String::from("16-to-8"),
     );
 }
 

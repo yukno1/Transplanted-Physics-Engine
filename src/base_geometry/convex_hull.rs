@@ -23,6 +23,35 @@ use crate::base_geometry::weld::{WeldError, WeldOptions, weld_vertices};
 /// Default weld tolerance applied before hull construction.
 pub const DEFAULT_HULL_TOLERANCE: f32 = 1e-6;
 
+/// Maximum number of planes handled by the deterministic plane-merge subset.
+const MAX_SIMPLIFY_PLANES: usize = 128;
+
+const PLANE_DETERMINANT_EPSILON: f32 = 1e-6;
+
+/// Deterministic subset of `hkgpConvexHull` simplification.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HullSimplifyConfig {
+    /// Distance tolerance used for plane merging, rebuilding and decimation.
+    pub tolerance: f32,
+    /// Minimum normal dot product for two neighbouring faces to be merged.
+    pub min_cos_angle: f32,
+    /// Optional maximum vertex count. `None` keeps all vertices.
+    pub max_vertices: Option<usize>,
+    /// Merge near-coplanar faces before optional vertex decimation.
+    pub merge_near_coplanar: bool,
+}
+
+impl Default for HullSimplifyConfig {
+    fn default() -> Self {
+        Self {
+            tolerance: DEFAULT_HULL_TOLERANCE,
+            min_cos_angle: 0.999,
+            max_vertices: None,
+            merge_near_coplanar: true,
+        }
+    }
+}
+
 /// Dimension of the constructed hull.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HullDimension {
@@ -38,6 +67,7 @@ pub enum HullError {
     EmptyInput,
     NonFinitePoint,
     Degenerate,
+    InvalidConfig,
 }
 
 impl From<WeldError> for HullError {
@@ -302,6 +332,325 @@ pub fn build_convex_hull_with_tolerance(
         faces,
         dimension: HullDimension::Volume,
     })
+}
+
+fn validate_simplify_config(config: &HullSimplifyConfig) -> Result<(), HullError> {
+    if !config.tolerance.is_finite()
+        || config.tolerance < 0.0
+        || !config.min_cos_angle.is_finite()
+        || config.min_cos_angle < -1.0
+        || config.min_cos_angle > 1.0
+        || config.max_vertices.is_some_and(|max| max < 4)
+    {
+        return Err(HullError::InvalidConfig);
+    }
+    Ok(())
+}
+
+/// Merge adjacent near-coplanar faces by rebuilding from supporting planes.
+///
+/// The merged plane uses the original hull's maximum support distance along the
+/// group's representative normal, so the resulting half-space intersection
+/// does not cut off any original vertex.
+pub fn merge_coplanar_planes(
+    hull: &ConvexHull3D,
+    tolerance: f32,
+    min_cos_angle: f32,
+) -> Result<ConvexHull3D, HullError> {
+    validate_simplify_config(&HullSimplifyConfig {
+        tolerance,
+        min_cos_angle,
+        max_vertices: None,
+        merge_near_coplanar: true,
+    })?;
+    if hull.dimension() != HullDimension::Volume || hull.faces().len() > MAX_SIMPLIFY_PLANES {
+        return Err(HullError::Degenerate);
+    }
+
+    let planes = planes_from_hull(hull)?;
+    let mut parent: Vec<usize> = (0..planes.len()).collect();
+    for left in 0..planes.len() {
+        for right in (left + 1)..planes.len() {
+            if !faces_share_edge(hull.faces()[left], hull.faces()[right]) {
+                continue;
+            }
+            let cos_angle = planes[left].normal.dot3(planes[right].normal);
+            let distance = (planes[left].offset - planes[right].offset * cos_angle).abs();
+            if cos_angle >= min_cos_angle && distance <= tolerance {
+                union_planes(&mut parent, left, right);
+            }
+        }
+    }
+
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
+    for index in 0..planes.len() {
+        let root = find_plane_root(&mut parent, index);
+        groups[root].push(index);
+    }
+
+    let mut merged = Vec::new();
+    for group in groups.into_iter().filter(|group| !group.is_empty()) {
+        let normal = planes[group[0]].normal;
+        let support = hull
+            .vertices()
+            .iter()
+            .copied()
+            .map(|vertex| normal.dot3(vertex))
+            .fold(f32::NEG_INFINITY, f32::max);
+        if !support.is_finite() {
+            return Err(HullError::Degenerate);
+        }
+        let offset = -support;
+        if merged.iter().any(|plane: &HullPlane| {
+            plane.normal.dot3(normal) >= min_cos_angle && (plane.offset - offset).abs() <= tolerance
+        }) {
+            continue;
+        }
+        merged.push(HullPlane { normal, offset });
+    }
+
+    if merged.len() < 4 || merged.len() > MAX_SIMPLIFY_PLANES {
+        return Err(HullError::Degenerate);
+    }
+    let candidates = intersect_planes(&merged, tolerance)?;
+    build_convex_hull_with_tolerance(&candidates, tolerance)
+}
+
+/// Simplify a hull with the deterministic `base_geometry` subset.
+///
+/// Lower-dimensional hulls are returned unchanged. Degenerate intermediate
+/// results are reported as [`HullError::Degenerate`]; callers may keep the
+/// original hull when that happens.
+pub fn simplify_convex_hull(
+    hull: &ConvexHull3D,
+    config: HullSimplifyConfig,
+) -> Result<ConvexHull3D, HullError> {
+    validate_simplify_config(&config)?;
+    if hull.dimension() != HullDimension::Volume {
+        return Ok(hull.clone());
+    }
+
+    let mut current = hull.clone();
+    if config.merge_near_coplanar && config.tolerance > 0.0 {
+        current = merge_coplanar_planes(&current, config.tolerance, config.min_cos_angle)?;
+    }
+    if let Some(max_vertices) = config.max_vertices {
+        current = decimate_vertices(&current, max_vertices, config.tolerance)?;
+    }
+    Ok(current)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HullPlane {
+    normal: Vec4,
+    offset: f32,
+}
+
+fn planes_from_hull(hull: &ConvexHull3D) -> Result<Vec<HullPlane>, HullError> {
+    let mut planes = Vec::with_capacity(hull.faces().len());
+    for &[a_index, b_index, c_index] in hull.faces() {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            hull.vertices().get(a_index as usize),
+            hull.vertices().get(b_index as usize),
+            hull.vertices().get(c_index as usize),
+        ) else {
+            return Err(HullError::Degenerate);
+        };
+        let cross = (b - a).cross3(c - a);
+        if cross.length_squared3() <= f32::EPSILON {
+            return Err(HullError::Degenerate);
+        }
+        let normal = cross.normalize_or_zero3();
+        if !vec4_is_finite(normal) {
+            return Err(HullError::Degenerate);
+        }
+        let plane = HullPlane {
+            normal: Vec4::new(normal.x, normal.y, normal.z, 0.0),
+            offset: -normal.dot3(a),
+        };
+        if !plane.offset.is_finite() {
+            return Err(HullError::Degenerate);
+        }
+        planes.push(plane);
+    }
+    if planes.is_empty() {
+        Err(HullError::Degenerate)
+    } else {
+        Ok(planes)
+    }
+}
+
+fn faces_share_edge(a: [u32; 3], b: [u32; 3]) -> bool {
+    for index in 0..3 {
+        let (u, v) = (a[index], a[(index + 1) % 3]);
+        for other in 0..3 {
+            if (b[other], b[(other + 1) % 3]) == (v, u) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_plane_root(parent: &mut [usize], index: usize) -> usize {
+    let mut root = index;
+    while parent[root] != root {
+        root = parent[root];
+    }
+    let mut cursor = index;
+    while parent[cursor] != cursor {
+        let next = parent[cursor];
+        parent[cursor] = root;
+        cursor = next;
+    }
+    root
+}
+
+fn union_planes(parent: &mut [usize], a: usize, b: usize) {
+    let root_a = find_plane_root(parent, a);
+    let root_b = find_plane_root(parent, b);
+    if root_a < root_b {
+        parent[root_b] = root_a;
+    } else if root_b < root_a {
+        parent[root_a] = root_b;
+    }
+}
+
+fn intersect_planes(planes: &[HullPlane], tolerance: f32) -> Result<Vec<Vec4>, HullError> {
+    let dedup_epsilon = tolerance.max(1e-6);
+    let dedup_epsilon_sq = dedup_epsilon * dedup_epsilon;
+    let inside_epsilon = tolerance + 1e-5;
+    let mut points: Vec<Vec4> = Vec::new();
+
+    for first in 0..planes.len() {
+        for second in (first + 1)..planes.len() {
+            for third in (second + 1)..planes.len() {
+                let Some(point) = intersect_three(planes[first], planes[second], planes[third])
+                else {
+                    continue;
+                };
+                if !vec4_is_finite(point) {
+                    continue;
+                }
+                if planes
+                    .iter()
+                    .any(|plane| plane.normal.dot3(point) + plane.offset > inside_epsilon)
+                {
+                    continue;
+                }
+                if points
+                    .iter()
+                    .any(|existing| (point - *existing).length_squared3() <= dedup_epsilon_sq)
+                {
+                    continue;
+                }
+                points.push(point);
+            }
+        }
+    }
+
+    if points.len() < 4 {
+        Err(HullError::Degenerate)
+    } else {
+        Ok(points)
+    }
+}
+
+fn intersect_three(a: HullPlane, b: HullPlane, c: HullPlane) -> Option<Vec4> {
+    let cross_bc = b.normal.cross3(c.normal);
+    let determinant = a.normal.dot3(cross_bc);
+    if determinant.abs() <= PLANE_DETERMINANT_EPSILON {
+        return None;
+    }
+    let cross_ca = c.normal.cross3(a.normal);
+    let cross_ab = a.normal.cross3(b.normal);
+    let point = (-a.offset * cross_bc - b.offset * cross_ca - c.offset * cross_ab) / determinant;
+    Some(Vec4::new(point.x, point.y, point.z, 0.0))
+}
+
+fn decimate_vertices(
+    hull: &ConvexHull3D,
+    max_vertices: usize,
+    tolerance: f32,
+) -> Result<ConvexHull3D, HullError> {
+    let mut current = hull.clone();
+    while current.vertices().len() > max_vertices {
+        let volume_before = (signed_volume6(&current) / 6.0).abs();
+        let allowance = tolerance * surface_area(&current) + f32::EPSILON;
+        let mut best: Option<(f32, usize, ConvexHull3D)> = None;
+
+        for removed in 0..current.vertices().len() {
+            let points: Vec<Vec4> = current
+                .vertices()
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != removed)
+                .map(|(_, point)| *point)
+                .collect();
+            if points.len() < 4 {
+                continue;
+            }
+            let Ok(candidate) = build_convex_hull_with_tolerance(&points, tolerance) else {
+                continue;
+            };
+            if candidate.dimension() != HullDimension::Volume {
+                continue;
+            }
+            let volume_after = (signed_volume6(&candidate) / 6.0).abs();
+            if !volume_after.is_finite() || volume_after <= 0.0 {
+                continue;
+            }
+            let loss = volume_before - volume_after;
+            if loss < 0.0 || loss > allowance {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(best_loss, best_index, _)| {
+                (loss, removed) < (*best_loss, *best_index)
+            }) {
+                best = Some((loss, removed, candidate));
+            }
+        }
+
+        let Some((_, _, next)) = best else {
+            break;
+        };
+        current = next;
+    }
+    Ok(current)
+}
+
+fn signed_volume6(hull: &ConvexHull3D) -> f32 {
+    let mut sum = 0.0f32;
+    for &[a, b, c] in hull.faces() {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            hull.vertices().get(a as usize),
+            hull.vertices().get(b as usize),
+            hull.vertices().get(c as usize),
+        ) else {
+            return 0.0;
+        };
+        sum += a.dot3(b.cross3(c));
+    }
+    if sum.is_finite() { sum } else { 0.0 }
+}
+
+fn surface_area(hull: &ConvexHull3D) -> f32 {
+    let mut sum = 0.0f32;
+    for &[a, b, c] in hull.faces() {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            hull.vertices().get(a as usize),
+            hull.vertices().get(b as usize),
+            hull.vertices().get(c as usize),
+        ) else {
+            return 0.0;
+        };
+        sum += (b - a).cross3(c - a).length3() * 0.5;
+    }
+    if sum.is_finite() { sum } else { 0.0 }
+}
+
+fn vec4_is_finite(point: Vec4) -> bool {
+    point.x.is_finite() && point.y.is_finite() && point.z.is_finite() && point.w.is_finite()
 }
 
 #[derive(Clone, Debug)]
@@ -576,5 +925,98 @@ mod tests {
     #[test]
     fn is_deterministic() {
         assert_eq!(build_convex_hull(&cube()), build_convex_hull(&cube()));
+    }
+
+    fn octagonal_prism(radius: f32, half_z: f32) -> Vec<Vec4> {
+        let mut points = Vec::new();
+        for index in 0..8 {
+            let angle = index as f32 * core::f32::consts::TAU / 8.0;
+            let x = radius * angle.cos();
+            let y = radius * angle.sin();
+            points.push(Vec4::from_xyz(x, y, -half_z));
+            points.push(Vec4::from_xyz(x, y, half_z));
+        }
+        points
+    }
+
+    #[test]
+    fn merges_near_coplanar_top_faces() {
+        let mut points = cube();
+        points.push(Vec4::from_xyz(0.0, 0.0, 1.01));
+        let hull = build_convex_hull(&points).unwrap();
+        assert_eq!(hull.vertices().len(), 9);
+
+        let merged = merge_coplanar_planes(&hull, 0.02, 0.999).unwrap();
+        assert_eq!(merged.dimension(), HullDimension::Volume);
+        assert_eq!(merged.vertices().len(), 8);
+        let original_volume = (signed_volume6(&hull) / 6.0).abs();
+        let merged_volume = (signed_volume6(&merged) / 6.0).abs();
+        assert!(merged_volume >= original_volume - 1e-4);
+    }
+
+    #[test]
+    fn decimates_vertex_subset_deterministically() {
+        let hull = build_convex_hull(&octagonal_prism(1.0, 1.0)).unwrap();
+        let original_vertices = hull.vertices().len();
+        let original_volume = (signed_volume6(&hull) / 6.0).abs();
+        let config = HullSimplifyConfig {
+            tolerance: 0.1,
+            max_vertices: Some(8),
+            merge_near_coplanar: false,
+            ..HullSimplifyConfig::default()
+        };
+
+        let first = simplify_convex_hull(&hull, config).unwrap();
+        assert_eq!(first, simplify_convex_hull(&hull, config).unwrap());
+        assert!(first.vertices().len() <= 8);
+        assert!(first.vertices().len() < original_vertices);
+        let simplified_volume = (signed_volume6(&first) / 6.0).abs();
+        assert!(simplified_volume <= original_volume + 1e-4);
+        assert!(simplified_volume > 0.0);
+    }
+
+    #[test]
+    fn simplify_rejects_invalid_config() {
+        let hull = build_convex_hull(&cube()).unwrap();
+        for config in [
+            HullSimplifyConfig {
+                tolerance: -0.1,
+                ..HullSimplifyConfig::default()
+            },
+            HullSimplifyConfig {
+                min_cos_angle: 1.1,
+                ..HullSimplifyConfig::default()
+            },
+            HullSimplifyConfig {
+                max_vertices: Some(3),
+                ..HullSimplifyConfig::default()
+            },
+        ] {
+            assert_eq!(
+                simplify_convex_hull(&hull, config),
+                Err(HullError::InvalidConfig)
+            );
+        }
+    }
+
+    #[test]
+    fn simplify_leaves_lower_dimensions_unchanged() {
+        let line =
+            build_convex_hull(&[Vec4::from_xyz(0.0, 0.0, 0.0), Vec4::from_xyz(2.0, 0.0, 0.0)])
+                .unwrap();
+        let config = HullSimplifyConfig {
+            max_vertices: Some(4),
+            ..HullSimplifyConfig::default()
+        };
+        assert_eq!(simplify_convex_hull(&line, config).unwrap(), line);
+    }
+
+    #[test]
+    fn merging_all_faces_is_reported_as_degenerate() {
+        let hull = build_convex_hull(&cube()).unwrap();
+        assert_eq!(
+            merge_coplanar_planes(&hull, 0.02, -1.0).unwrap_err(),
+            HullError::Degenerate
+        );
     }
 }
