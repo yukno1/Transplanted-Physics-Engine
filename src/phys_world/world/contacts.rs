@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use crate::phys_collide::support::GskFeatures;
 use crate::phys_collide::{
-    BodyAabb, BodyPair, collide_with_tolerance, collide_with_tolerance_seeded,
+    BodyAabb, BodyPair, ShapeFaceCacheSnapshot, collide_with_tolerance,
+    collide_with_tolerance_cached,
 };
 use crate::phys_types::{BodyId, CollisionFlags};
 use crate::phys_world::ContactManifold;
@@ -134,6 +135,18 @@ impl World {
         }
         candidates
     }
+
+    /// Build the per-step face snapshot from the shapes actually present in
+    /// `candidates`, so face enumeration happens at most once per distinct
+    /// shape instead of once per candidate pair.
+    pub(super) fn build_face_snapshot(candidates: &[ContactCandidate]) -> ShapeFaceCacheSnapshot {
+        ShapeFaceCacheSnapshot::from_shapes(candidates.iter().flat_map(|candidate| {
+            [
+                (Arc::clone(&candidate.shape_a), candidate.shape_version_a),
+                (Arc::clone(&candidate.shape_b), candidate.shape_version_b),
+            ]
+        }))
+    }
 }
 
 pub(crate) fn contacts_from_candidates(
@@ -173,6 +186,7 @@ pub(crate) fn collide_candidate_seeded(
     candidate: &ContactCandidate,
     tolerance: f32,
     snapshot: Option<&GskSnapshot>,
+    faces: Option<&ShapeFaceCacheSnapshot>,
 ) -> (
     Option<ContactManifold>,
     Option<(GskCacheKey, GskFeatures)>,
@@ -193,13 +207,16 @@ pub(crate) fn collide_candidate_seeded(
             .map(|(_, features)| features)
     });
     let hit = seed.is_some();
-    let (manifold, features) = collide_with_tolerance_seeded(
+    let (manifold, features) = collide_with_tolerance_cached(
         candidate.shape_a.as_ref(),
         &candidate.transform_a,
         candidate.shape_b.as_ref(),
         &candidate.transform_b,
         tolerance,
         seed,
+        candidate.shape_version_a,
+        candidate.shape_version_b,
+        faces,
     );
     let manifold = manifold.map(|manifold| ContactManifold {
         body_a: candidate.body_a,

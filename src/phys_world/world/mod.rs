@@ -180,6 +180,9 @@ pub struct World {
     /// Cached GSK witnesses consumed during the most recent step (0 when the
     /// warm-start cache is disabled).
     last_gsk_cache_hit_count: usize,
+    /// Distinct shapes whose faces were cached in the most recent step (0
+    /// unless `WorldCinfo::enable_shape_face_cache` is enabled).
+    last_shape_face_cache_entry_count: usize,
     /// Rows exposed to block-stream hooks during the most recent step.
     last_solver_block_row_count: usize,
     /// Immediate-contact rows appended during the most recent step.
@@ -238,6 +241,10 @@ impl fmt::Debug for World {
                 &self.last_welded_manifold_count,
             )
             .field("last_gsk_cache_hit_count", &self.last_gsk_cache_hit_count)
+            .field(
+                "last_shape_face_cache_entry_count",
+                &self.last_shape_face_cache_entry_count,
+            )
             .field(
                 "last_solver_block_row_count",
                 &self.last_solver_block_row_count,
@@ -303,6 +310,7 @@ impl World {
             last_contact_count: 0,
             last_welded_manifold_count: 0,
             last_gsk_cache_hit_count: 0,
+            last_shape_face_cache_entry_count: 0,
             last_solver_block_row_count: 0,
             last_immediate_contact_row_count: 0,
         }

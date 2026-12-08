@@ -67,6 +67,12 @@ impl World {
         self.last_gsk_cache_hit_count
     }
 
+    /// Distinct shapes whose faces were reused during the most recent step
+    /// (always 0 unless `WorldCinfo::enable_shape_face_cache` is enabled).
+    pub fn last_shape_face_cache_entry_count(&self) -> usize {
+        self.last_shape_face_cache_entry_count
+    }
+
     /// Rows exposed to block-stream hooks during the most recent step (always
     /// 0 unless `WorldCinfo::enable_solver_block_stream` is enabled).
     pub fn last_solver_block_row_count(&self) -> usize {
@@ -101,6 +107,7 @@ impl World {
         self.gsk_cache.clear();
         self.restitution_cache.clear();
         self.last_gsk_cache_hit_count = 0;
+        self.last_shape_face_cache_entry_count = 0;
     }
 
     /// Apply the opt-in neighbour-contact welding pass.
@@ -531,20 +538,34 @@ impl World {
         self.last_immediate_contact_row_count = 0;
 
         let candidates = self.contact_candidates_scratch();
-        let mut contacts = if self.cinfo.enable_gsk_warm_start {
-            let snapshot = self.gsk_cache.snapshot();
+        let face_snapshot = self
+            .cinfo
+            .enable_shape_face_cache
+            .then(|| World::build_face_snapshot(&candidates));
+        let gsk_enabled = self.cinfo.enable_gsk_warm_start;
+        let mut contacts = if gsk_enabled || face_snapshot.is_some() {
+            let gsk_snapshot = gsk_enabled.then(|| self.gsk_cache.snapshot());
             let collected = collect_contacts_seeded(
                 &candidates,
                 self.cinfo.collision_tolerance,
-                Some(&snapshot),
+                gsk_snapshot.as_ref(),
+                face_snapshot.as_ref(),
                 dispatch,
             );
-            self.gsk_cache.replace(collected.gsk.into_iter());
-            self.last_gsk_cache_hit_count = collected.hits;
+            if gsk_enabled {
+                self.gsk_cache.replace(collected.gsk.into_iter());
+                self.last_gsk_cache_hit_count = collected.hits;
+            } else {
+                self.gsk_cache.clear();
+                self.last_gsk_cache_hit_count = 0;
+            }
+            self.last_shape_face_cache_entry_count =
+                face_snapshot.as_ref().map_or(0, |snapshot| snapshot.len());
             collected.manifolds
         } else {
             self.gsk_cache.clear();
             self.last_gsk_cache_hit_count = 0;
+            self.last_shape_face_cache_entry_count = 0;
             collect_contacts_with_dispatch(&candidates, self.cinfo.collision_tolerance, dispatch)
         };
         // Opt-in welding runs before modifiers/hooks so every downstream

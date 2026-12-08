@@ -15,7 +15,8 @@ use crate::phys_shape::{CapsuleShape, Shape, SphereShape};
 use crate::phys_types::ShapeType;
 
 use crate::phys_collide::epa;
-use crate::phys_collide::face_clip::face_clip_manifold;
+use crate::phys_collide::face_cache::ShapeFaceCacheSnapshot;
+use crate::phys_collide::face_clip::face_clip_manifold_cached;
 use crate::phys_collide::gjk;
 use crate::phys_collide::manifold::{ContactPoint, Manifold};
 use crate::phys_collide::support::{GskFeatures, transform_point, world_support};
@@ -48,6 +49,34 @@ pub(crate) fn collide_with_tolerance_seeded(
     transform_b: &Transform,
     tolerance: f32,
     seed: Option<&GskFeatures>,
+) -> (Option<Manifold>, Option<GskFeatures>) {
+    collide_with_tolerance_cached(
+        shape_a,
+        transform_a,
+        shape_b,
+        transform_b,
+        tolerance,
+        seed,
+        0,
+        0,
+        None,
+    )
+}
+
+/// Full narrow-phase context: optional GSK seed and optional per-step face
+/// cache. `version_a`/`version_b` must match the keys used to build `cache`;
+/// without a cache they are ignored.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collide_with_tolerance_cached(
+    shape_a: &dyn Shape,
+    transform_a: &Transform,
+    shape_b: &dyn Shape,
+    transform_b: &Transform,
+    tolerance: f32,
+    seed: Option<&GskFeatures>,
+    version_a: u64,
+    version_b: u64,
+    cache: Option<&ShapeFaceCacheSnapshot>,
 ) -> (Option<Manifold>, Option<GskFeatures>) {
     debug_assert!(tolerance >= 0.0 && tolerance.is_finite());
     if !shape_a.is_convex() || !shape_b.is_convex() {
@@ -86,10 +115,14 @@ pub(crate) fn collide_with_tolerance_seeded(
         transform_b,
         &result,
         tolerance,
+        version_a,
+        version_b,
+        cache,
     );
     (manifold, Some(features))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn manifold_from_gjk(
     shape_a: &dyn Shape,
     transform_a: &Transform,
@@ -97,6 +130,9 @@ fn manifold_from_gjk(
     transform_b: &Transform,
     result: &gjk::GjkResult,
     tolerance: f32,
+    version_a: u64,
+    version_b: u64,
+    cache: Option<&ShapeFaceCacheSnapshot>,
 ) -> Option<Manifold> {
     if result.intersects {
         if let Some(penetration) =
@@ -107,13 +143,16 @@ fn manifold_from_gjk(
                 .normal_ba
                 .dot3(penetration.point_a - penetration.point_b);
             if distance <= tolerance {
-                return face_clip_manifold(
+                return face_clip_manifold_cached(
                     shape_a,
                     transform_a,
                     shape_b,
                     transform_b,
                     penetration.normal_ba,
                     tolerance,
+                    version_a,
+                    version_b,
+                    cache,
                 )
                 .or_else(|| {
                     Some(single_point(
@@ -129,13 +168,16 @@ fn manifold_from_gjk(
     }
 
     if result.distance <= tolerance {
-        return face_clip_manifold(
+        return face_clip_manifold_cached(
             shape_a,
             transform_a,
             shape_b,
             transform_b,
             result.normal,
             tolerance,
+            version_a,
+            version_b,
+            cache,
         )
         .or_else(|| Some(single_point(result.normal, result.point_b, result.distance)));
     }

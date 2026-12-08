@@ -40,6 +40,7 @@
 
 pub mod broadphase;
 pub(crate) mod epa;
+pub(crate) mod face_cache;
 pub(crate) mod face_clip;
 pub mod filter;
 pub mod gjk;
@@ -54,10 +55,11 @@ pub(crate) mod support;
 pub use broadphase::{
     BodyAabb, BodyPair, BroadPhase, BroadPhaseConfig, BroadPhaseRunStats, BroadPhaseScratch,
 };
+pub(crate) use face_cache::ShapeFaceCacheSnapshot;
 pub use filter::{CollisionFilter, GroupCollisionFilter, PairCollisionFilter};
 pub use gjk::{GjkResult, closest_points, intersects};
 pub use manifold::{ContactPoint, Manifold};
-pub(crate) use narrowphase::collide_with_tolerance_seeded;
+pub(crate) use narrowphase::collide_with_tolerance_cached;
 pub use narrowphase::{collide, collide_with_tolerance};
 pub use query::{
     RayHit, ShapeKeyLayout, leaf_key_at_local_point, leaf_key_at_local_point_with_layout,

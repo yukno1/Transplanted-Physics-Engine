@@ -36,6 +36,7 @@ use crate::phys_shape::{
     Shape, ShapeFace, convex_radius_of, has_polytope_faces, polytope_faces_into,
 };
 
+use crate::phys_collide::face_cache::ShapeFaceCacheSnapshot;
 use crate::phys_collide::manifold::{ContactPoint, Manifold};
 
 /// A face normal must align with the contact direction at least this closely
@@ -95,6 +96,7 @@ thread_local! {
 /// faces, no face pair aligns closely enough with the contact direction, or
 /// the clip produces no point within `tolerance`; the caller falls back to
 /// its single-point path in those cases.
+#[cfg(test)]
 pub(crate) fn face_clip_manifold(
     shape_a: &dyn Shape,
     transform_a: &Transform,
@@ -102,6 +104,34 @@ pub(crate) fn face_clip_manifold(
     transform_b: &Transform,
     contact_direction: Vec4,
     tolerance: f32,
+) -> Option<Manifold> {
+    face_clip_manifold_cached(
+        shape_a,
+        transform_a,
+        shape_b,
+        transform_b,
+        contact_direction,
+        tolerance,
+        0,
+        0,
+        None,
+    )
+}
+
+/// Cached variant used by the opt-in world path. `version_a`/`version_b` are
+/// the body shape versions used to build [`ShapeFaceCacheSnapshot`]; a miss
+/// falls back to the unchanged per-query face enumeration.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn face_clip_manifold_cached(
+    shape_a: &dyn Shape,
+    transform_a: &Transform,
+    shape_b: &dyn Shape,
+    transform_b: &Transform,
+    contact_direction: Vec4,
+    tolerance: f32,
+    version_a: u64,
+    version_b: u64,
+    cache: Option<&ShapeFaceCacheSnapshot>,
 ) -> Option<Manifold> {
     FACE_CLIP_SCRATCH.with(|cell| {
         face_clip_manifold_with(
@@ -112,6 +142,9 @@ pub(crate) fn face_clip_manifold(
             transform_b,
             contact_direction,
             tolerance,
+            version_a,
+            version_b,
+            cache,
         )
     })
 }
@@ -136,9 +169,13 @@ fn face_clip_manifold_fresh(
         transform_b,
         contact_direction,
         tolerance,
+        0,
+        0,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn face_clip_manifold_with(
     scratch: &mut FaceClipScratch,
     shape_a: &dyn Shape,
@@ -147,6 +184,9 @@ fn face_clip_manifold_with(
     transform_b: &Transform,
     contact_direction: Vec4,
     tolerance: f32,
+    version_a: u64,
+    version_b: u64,
+    cache: Option<&ShapeFaceCacheSnapshot>,
 ) -> Option<Manifold> {
     let FaceClipScratch {
         faces_a,
@@ -158,6 +198,29 @@ fn face_clip_manifold_with(
         keep,
     } = scratch;
 
+    if let Some(cache) = cache {
+        if let (Some(a), Some(b)) = (
+            cache.faces_for(shape_a, version_a),
+            cache.faces_for(shape_b, version_b),
+        ) {
+            return face_clip_manifold_impl(
+                world_a,
+                world_b,
+                clip,
+                points,
+                keep,
+                shape_a,
+                transform_a,
+                shape_b,
+                transform_b,
+                contact_direction,
+                tolerance,
+                a,
+                b,
+            );
+        }
+    }
+
     // Allocation-free decline for face-less shapes (spheres, capsules,
     // face-less hulls) before enumerating either side.
     if !has_polytope_faces(shape_a) || !has_polytope_faces(shape_b) {
@@ -166,6 +229,39 @@ fn face_clip_manifold_with(
     if !polytope_faces_into(shape_a, faces_a) || !polytope_faces_into(shape_b, faces_b) {
         return None;
     }
+    face_clip_manifold_impl(
+        world_a,
+        world_b,
+        clip,
+        points,
+        keep,
+        shape_a,
+        transform_a,
+        shape_b,
+        transform_b,
+        contact_direction,
+        tolerance,
+        faces_a.as_slice(),
+        faces_b.as_slice(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn face_clip_manifold_impl(
+    world_a: &mut Vec<WorldFace>,
+    world_b: &mut Vec<WorldFace>,
+    clip: &mut ClipBuffers,
+    points: &mut Vec<ContactPoint>,
+    keep: &mut Vec<usize>,
+    shape_a: &dyn Shape,
+    transform_a: &Transform,
+    shape_b: &dyn Shape,
+    transform_b: &Transform,
+    contact_direction: Vec4,
+    tolerance: f32,
+    faces_a: &[ShapeFace],
+    faces_b: &[ShapeFace],
+) -> Option<Manifold> {
     if faces_a.is_empty() || faces_b.is_empty() {
         return None;
     }
@@ -452,9 +548,11 @@ fn contact_tangents(normal: Vec4) -> (Vec4, Vec4) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::base_math::{Quat, QuatExt};
-    use crate::phys_shape::{BoxShape, CylinderShape, SphereShape};
+    use crate::phys_shape::{BoxShape, CylinderShape, Shape, SphereShape};
 
     fn translation(x: f32, y: f32, z: f32) -> Transform {
         Transform::from_quat(Quat::IDENTITY, Vec4::from_xyz(x, y, z))
@@ -788,6 +886,109 @@ mod tests {
                 );
                 assert_bitwise_equal(fresh.as_ref(), warm.as_ref());
             }
+        }
+    }
+
+    #[test]
+    fn cached_path_matches_fresh_path_bitwise() {
+        let box_a = Arc::new(box_shape(1.0)) as Arc<dyn Shape>;
+        let box_b = Arc::new(box_shape(1.0)) as Arc<dyn Shape>;
+        let cylinder = Arc::new(CylinderShape::with_params(
+            Vec4::from_xyz(0.0, 0.45, -0.5),
+            Vec4::from_xyz(0.0, 0.45, 0.5),
+            0.5,
+            16,
+            0.0,
+        )) as Arc<dyn Shape>;
+        let sphere = Arc::new(SphereShape::new(Vec4::ZERO, 1.0)) as Arc<dyn Shape>;
+        let snapshot = ShapeFaceCacheSnapshot::from_shapes([
+            (Arc::clone(&box_a), 1),
+            (Arc::clone(&box_b), 1),
+            (Arc::clone(&cylinder), 2),
+            (Arc::clone(&sphere), 3),
+        ]);
+        let tilted = Transform::from_quat(
+            Quat::from_axis_angle_sdk(Vec4::Z, 0.05),
+            Vec4::from_xyz(1.5, 0.3, 0.0),
+        );
+        let cases = [
+            (
+                box_a.as_ref(),
+                box_b.as_ref(),
+                1,
+                1,
+                Transform::IDENTITY,
+                translation(1.5, 0.0, 0.0),
+                Vec4::from_xyz(-1.0, 0.0, 0.0),
+                0.0,
+            ),
+            (
+                box_a.as_ref(),
+                box_b.as_ref(),
+                1,
+                1,
+                Transform::IDENTITY,
+                tilted,
+                Vec4::from_xyz(-1.0, 0.0, 0.0),
+                0.0,
+            ),
+            (
+                box_a.as_ref(),
+                cylinder.as_ref(),
+                1,
+                2,
+                Transform::IDENTITY,
+                Transform::IDENTITY,
+                Vec4::from_xyz(-1.0, 0.0, 0.0),
+                0.0,
+            ),
+            // Faceless shape: the cache has no entry, so this exercises the
+            // fallback path while the other side is cached.
+            (
+                box_a.as_ref(),
+                sphere.as_ref(),
+                1,
+                3,
+                Transform::IDENTITY,
+                translation(1.5, 0.0, 0.0),
+                Vec4::from_xyz(-1.0, 0.0, 0.0),
+                0.0,
+            ),
+            // Version mismatch on B also falls back to enumeration.
+            (
+                box_a.as_ref(),
+                box_b.as_ref(),
+                1,
+                9,
+                Transform::IDENTITY,
+                translation(1.5, 0.0, 0.0),
+                Vec4::from_xyz(-1.0, 0.0, 0.0),
+                0.0,
+            ),
+        ];
+        for (shape_a, shape_b, version_a, version_b, transform_a, transform_b, direction, tol) in
+            cases
+        {
+            let cached = face_clip_manifold_cached(
+                shape_a,
+                &transform_a,
+                shape_b,
+                &transform_b,
+                direction,
+                tol,
+                version_a,
+                version_b,
+                Some(&snapshot),
+            );
+            let fresh = face_clip_manifold_fresh(
+                shape_a,
+                &transform_a,
+                shape_b,
+                &transform_b,
+                direction,
+                tol,
+            );
+            assert_bitwise_equal(fresh.as_ref(), cached.as_ref());
         }
     }
 }

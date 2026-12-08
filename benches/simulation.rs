@@ -53,6 +53,7 @@ fn main() {
     benchmark_gjk(gjk_iterations);
     benchmark_narrowphase(narrowphase_iterations);
     benchmark_face_clip_scratch(narrowphase_iterations);
+    benchmark_world_face_cache(fall_steps);
     benchmark_solver(solver_iterations);
     benchmark_world_fall(fall_bodies, fall_steps, 1, "world_fall_n");
     benchmark_world_fall(fall_bodies, fall_steps, 4, "world_fall_n_parallel");
@@ -608,6 +609,65 @@ fn benchmark_face_clip_scratch(iterations: u32) {
         iterations,
         "ms/iter",
         String::from("cylinder-box"),
+    );
+}
+
+fn benchmark_world_face_cache(steps: usize) {
+    let steps = steps as u32;
+    // Face-heavy world step: eight tessellated cylinders share one shape and
+    // rest on a single box ground, so the opt-in cache enumerates each shape's
+    // faces once per step instead of once per candidate pair.
+    let build_world = |cached: bool| {
+        let mut world = World::new(WorldCinfo::new().with_shape_face_cache(cached));
+        world.create_body(
+            &BodyCinfo::new(Arc::new(BoxShape::with_convex_radius(
+                Vec4::from_xyz(10.0, 0.5, 10.0),
+                0.0,
+            )) as Arc<dyn Shape>)
+            .with_position(Vec4::from_xyz(0.0, -0.5, 0.0)),
+        );
+        let cylinder = Arc::new(CylinderShape::with_params(
+            Vec4::from_xyz(0.0, 0.45, -0.5),
+            Vec4::from_xyz(0.0, 0.45, 0.5),
+            0.5,
+            16,
+            0.0,
+        )) as Arc<dyn Shape>;
+        for index in 0..8 {
+            world.create_body(
+                &BodyCinfo::new(Arc::clone(&cylinder))
+                    .with_motion_type(MotionType::Dynamic)
+                    .with_mass(1.0)
+                    .with_position(Vec4::from_xyz(-4.2 + index as f32 * 1.2, 0.15, 0.0)),
+            );
+        }
+        world
+    };
+
+    let mut plain = build_world(false);
+    let plain_elapsed = measure(steps, || {
+        plain.step(1.0 / 60.0);
+        plain.last_manifold_count()
+    });
+    report(
+        "world_face_cache_off",
+        plain_elapsed,
+        steps,
+        "ms/step",
+        String::from("8 cylinders on ground"),
+    );
+
+    let mut cached = build_world(true);
+    let cached_elapsed = measure(steps, || {
+        cached.step(1.0 / 60.0);
+        cached.last_shape_face_cache_entry_count()
+    });
+    report(
+        "world_face_cache_on",
+        cached_elapsed,
+        steps,
+        "ms/step",
+        String::from("8 cylinders on ground"),
     );
 }
 

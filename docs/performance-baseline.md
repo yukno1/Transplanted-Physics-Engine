@@ -1269,3 +1269,47 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；不移植 SDK 顶点 ID / `dimAb` 缓存、linear cast 续跑与 block-stream Jacobian 原始指针。
 - 本机 `cargo test` 默认并行链接会触发 `LNK1102` 内存不足，验证统一使用 `cargo test -j 1`。
 - 门禁：`cargo fmt --all -- --check`（仅触及文件无 diff，仓库既有未触及文件 fmt diff 未改动）、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`cargo build --release`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。
+
+## 34. 形状级面缓存（opt-in，2026-12-08）
+
+### 34.1 落地范围
+
+- 新增 `src/phys_collide/face_cache.rs`：`ShapeFaceCacheSnapshot::from_shapes` 按 `(Arc::as_ptr(shape), body version)` 去重，对每个有多边形面的形状调用一次 `polytope_faces_into`；快照持有 `Arc<dyn Shape>`，查询时再以 `Arc::as_ptr` 校验身份，避免指针复用误命中。非多面形状（sphere/capsule/退化 hull）直接跳过。
+- `src/phys_collide/face_clip.rs` 新增 `face_clip_manifold_cached`：命中快照时把 cached `&[ShapeFace]` 直接交给 `fill_world_faces`；未命中（含 version 不匹配、只有一侧命中）走原有 scratch 枚举。裁剪、去重、≤4 点缩减、早退与 tie-break 代码零改动；`FaceClipScratch` 仍复用世界面/裁剪/points/keep 缓冲。
+- `src/phys_collide/narrowphase.rs` 新增 `collide_with_tolerance_cached`，同时接收 GSK seed 与 face snapshot；`collide_with_tolerance_seeded` 委托时传 `None`，原公共签名与数值路径不变。
+- `src/phys_world/`：`WorldCinfo::with_shape_face_cache`（默认 false）、`World::last_shape_face_cache_entry_count()`；`World::step_with_dispatch` 在候选对生成后构建快照，串行/并行窄相共用，未开启时走原 `collect_contacts_with_dispatch` 分支。
+
+### 34.2 SDK 映射与边界
+
+| 关注点 | 本子集 | 说明 |
+|---|---|---|
+| 形状面枚举 | 每步按候选对中的独立形状枚举一次 | SDK 的 shape face cache / `hknpShapeKey` 内部不可用，只复用 Rust 侧 `ShapeFace` |
+| 失效 | `(Arc 指针, body version)` | 形状替换或 body 版本变化即不命中；与 `GskCache` 口径一致 |
+| 生命周期 | 仅单步快照，不跨步持久 | 避免步间指针失效/复用，也无需改动 GSK 回传链路；单个持续接触对不跨步复用面数据 |
+| 公共结构 | `Manifold` / `ContactPoint` 不变 | 不做 `Manifold.points` inline 存储（§24.4 的另一未做项） |
+| 等价性 | 不宣称与 C++ 或真实资产逐位等价 | hkx 转换、C++ 黄金轨迹仍为外部阻塞 |
+
+### 34.3 行为与逐位一致性
+
+- 默认关闭时 `GOLDEN_TRACE_30`、S1–S28、`glam_parity`、1/4 线程 trace 与既有材质/流形/warm-start 测试全部通过；统计恒 0。
+- 新增 `tests/shape_face_cache.rs` 5 个集成测试：默认关闭、共享形状单步去重（8 接触场景中统计为 2）、启用/关闭 30 步 trace 逐位相等、1/4 线程逐位相等、形状替换后与关闭路径仍逐位相等。
+- 新增 4 个缓存单测（去重、version 失效、顺序确定、非多面跳过）与 1 个 `face_clip` 逐位对照单测（box-box、倾斜盒、cylinder-box、sphere 回退、version 不匹配回退；法线/点数/每点 position 与 distance 均按 `to_bits()` 比较）。
+- 缓存只跳过局部面枚举：面序、法线、顶点值与世界变换完全相同；裁剪阶段仍使用 `FaceClipScratch`，因此默认路径的分配行为不变。
+
+### 34.4 基线对比（quick 模式，同机两次采样）
+
+| 基准 | 本次采样 1 | 本次采样 2 | 说明 |
+|---|---:|---:|---|
+| `narrowphase_box_pairs` (ms/iter) | 0.002 | 0.002 | 未走世界窄相缓存路径 |
+| `narrowphase_face_clip_scratch` (ms/iter) | 0.006 | 0.006 | 单对隔离基准，缓存不参与 |
+| `world_face_cache_off` (ms/step) | 0.022 | 0.021 | 8 个共享圆柱压同一地面 |
+| `world_face_cache_on` (ms/step) | 0.017 | 0.017 | 每个形状每步只枚举一次面 |
+| `world_stack_10` (ms/step) | 0.007 | 0.006 | 默认关闭路径，噪声带内 |
+
+- 新增隔离基准 `world_face_cache_off/on`；两次采样方向一致（off 0.022/0.021 → on 0.017/0.017 ms/step），说明共享形状场景确实省去重复面枚举。仍只记录本机数值，不承诺跨机器固定百分比；默认路径不开销。
+
+### 34.5 边界与门禁
+
+- 不跨步持久、不移植 SDK 面缓存内部、不处理 `Manifold.points` inline 存储、GSK 顶点 ID/dimAb 或真实资产 byte-level 布局。
+- 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；本阶段只宣称与 Rust 旧实现逐位一致。
+- 门禁：`cargo test -j 1`（695 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略）、`cargo clippy --all-targets -- -D warnings` 零警告、触及文件 `rustfmt --edition 2024 --check` 无 diff（仓库既有未触及文件 fmt diff 未改动）、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`cargo build --release`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。

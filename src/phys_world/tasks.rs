@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::base_math::{Transform, Vec4, Vec4Ext};
 use crate::base_thread::{Priority, TaskExecutor, TaskGraph};
+use crate::phys_collide::ShapeFaceCacheSnapshot;
 use crate::phys_collide::support::GskFeatures;
 use crate::phys_solver::{ContactConstraint, ContactImpulse, Solver, SolverBody, contact_tangents};
 use crate::phys_types::{BodyId, MotionId};
@@ -826,6 +827,7 @@ fn collect_contacts_seeded_chunk(
     candidates: &[ContactCandidate],
     tolerance: f32,
     snapshot: Option<&GskSnapshot>,
+    faces: Option<&ShapeFaceCacheSnapshot>,
     start: usize,
     end: usize,
 ) -> SeededContactChunk {
@@ -836,7 +838,8 @@ fn collect_contacts_seeded_chunk(
         hits: 0,
     };
     for (index, candidate) in candidates.iter().enumerate().take(end).skip(start) {
-        let (manifold, features, hit) = collide_candidate_seeded(candidate, tolerance, snapshot);
+        let (manifold, features, hit) =
+            collide_candidate_seeded(candidate, tolerance, snapshot, faces);
         if let Some(manifold) = manifold {
             chunk.manifolds.push((index, manifold));
         }
@@ -873,16 +876,24 @@ fn merge_seeded_contacts(chunks: &mut [SeededContactChunk]) -> CollectedContacts
     }
 }
 
-/// Deterministic narrow phase with an optional persisted GSK witness cache.
+/// Deterministic narrow phase with optional persisted GSK witnesses and an
+/// optional per-step shape face cache.
 pub(crate) fn collect_contacts_seeded(
     candidates: &[ContactCandidate],
     tolerance: f32,
     snapshot: Option<&GskSnapshot>,
+    faces: Option<&ShapeFaceCacheSnapshot>,
     dispatch: ParallelDispatch<'_>,
 ) -> CollectedContacts {
     if candidates.len() < MIN_PARALLEL_CANDIDATES || dispatch.threads() <= 1 {
-        let chunk =
-            collect_contacts_seeded_chunk(candidates, tolerance, snapshot, 0, candidates.len());
+        let chunk = collect_contacts_seeded_chunk(
+            candidates,
+            tolerance,
+            snapshot,
+            faces,
+            0,
+            candidates.len(),
+        );
         return merge_seeded_contacts(&mut [chunk]);
     }
 
@@ -893,8 +904,9 @@ pub(crate) fn collect_contacts_seeded(
                 candidates.len(),
                 threads,
                 |start, end| {
-                    let local =
-                        collect_contacts_seeded_chunk(candidates, tolerance, snapshot, start, end);
+                    let local = collect_contacts_seeded_chunk(
+                        candidates, tolerance, snapshot, faces, start, end,
+                    );
                     chunks
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -909,6 +921,7 @@ pub(crate) fn collect_contacts_seeded(
         ParallelDispatch::Pooled(executor, threads, respect_priority) => {
             let candidates = Arc::new(candidates.to_vec());
             let snapshot = snapshot.map(|entries| Arc::new(entries.clone()));
+            let faces = faces.map(|entries| Arc::new(entries.clone()));
             let chunks: Arc<Mutex<Vec<SeededContactChunk>>> = Arc::new(Mutex::new(Vec::new()));
             let merged: Arc<Mutex<Option<CollectedContacts>>> = Arc::new(Mutex::new(None));
             let ranges = chunk_ranges(candidates.len(), threads);
@@ -918,6 +931,7 @@ pub(crate) fn collect_contacts_seeded(
             for (start, end) in ranges {
                 let candidates = Arc::clone(&candidates);
                 let snapshot = snapshot.clone();
+                let faces = faces.clone();
                 let chunks = Arc::clone(&chunks);
                 chunk_tasks.push(add_stage_task(
                     &mut graph,
@@ -928,6 +942,7 @@ pub(crate) fn collect_contacts_seeded(
                             &candidates,
                             tolerance,
                             snapshot.as_deref(),
+                            faces.as_deref(),
                             start,
                             end,
                         );
