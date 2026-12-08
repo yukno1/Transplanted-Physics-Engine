@@ -1,6 +1,6 @@
 # Phase 9 测试矩阵与基准场景
 
-> 状态：Rust 侧测试/基准实施计划（2026-11-11）。原版 C++ 黄金基准运行受外部构建条件阻塞，详见 §5。
+> 状态：Rust 侧测试/基准实施计划（2026-12-08）。原版 C++ 黄金基准运行受外部构建条件阻塞，详见 §5。
 
 ## 1. 目标与原则
 
@@ -109,6 +109,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | S27 | 阶段级并行逐位一致 | L6 | 开启 `parallel_contact_rows` / `parallel_writeback` 后，36 球休眠场景的 180 步 trace、休眠体数与单线程一致；30 步 trace 等于 `GOLDEN_TRACE_30`；modifier/hook 回调仍按注册序执行 | `sleeping_and_parallel_solving.rs`、`determinism.rs` |
 | S28 | 多点接触逐点 warm-start | L4/L6 | 4 点流形的回放冲量不重复注入（上界）、传送后陈旧缓存剪枝、run-vs-run 与 1/4 线程 `hvk-trace v1` 逐位一致 | `tests/multipoint_warm_starting.rs`、`src/phys_world/cache.rs` |
 | S29 | 形状级面缓存 opt-in | L4/L6 | 共享形状在单步内只枚举一次；启用/关闭与 1/4 线程的 `hvk-trace v1` 逐位相等；形状替换后轨迹仍与关闭路径一致 | `tests/shape_face_cache.rs`、`src/phys_collide/face_cache.rs`、`src/phys_collide/face_clip.rs` |
+| S30 | 圆形摩擦锥 opt-in（两切向） | L4/L6 | 切向冲量模长 ≤ `friction × normal`；斜向滑移与盒锥行为可区分；默认关闭时 `GOLDEN_TRACE_30` 与 S1–S29 不变；开启后 1/4 线程 `hvk-trace v1` 逐位相等 | `tests/material_library.rs`、`src/phys_solver/solver.rs`、`src/phys_world/tasks.rs` |
 
 ## 4. 基准场景（`cargo bench -p proton-engine --bench simulation`）
 
@@ -130,6 +131,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | `world_fall_n` / `world_fall_n_parallel` / `world_fall_n_persistent_pool` / `world_fall_n_priority_pool` / `world_fall_n_work_stealing` / `world_fall_n_priority_work_stealing` / `world_fall_n_parallel_contact_rows` / `world_fall_n_parallel_writeback` / `world_fall_n_parallel_stages` | 64 动态球，60 步 | ms/step + contacts | 单线程/FIFO/持久池/优先级/工作窃取/阶段级并行 step 管线对比 |
 | `world_stack_10` | 10 个盒子，120 步 | ms/step + contacts | 堆叠稳定性/成本 |
 | `world_face_cache_off` / `world_face_cache_on` | 8 个共享圆柱压地面，10/60 步 | ms/step | 形状级面缓存 opt-in 对照 |
+| `world_friction_cone_off` / `world_friction_cone_on` | 8 个斜向滑块压地面，10/60 步 | ms/step + contacts | 圆形摩擦锥 opt-in 对照 |
 | `raycast_world` / `shape_cast_world` | 2000 次 | ms/iter | 世界查询 |
 | `joint_chain_ragdoll` | 24 个链接，60 步 | ms/step | 关节求解/重建成本 |
 

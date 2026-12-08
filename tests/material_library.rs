@@ -314,3 +314,53 @@ fn static_friction_is_bitwise_identical_across_thread_counts() {
     let _ = slip_distance(&mut parallel, parallel_body, 4, 30);
     assert_eq!(serial.snapshot().to_text(), parallel.snapshot().to_text());
 }
+
+fn oblique_slide_world(circular_cone: bool, threads: usize) -> (World, BodyId) {
+    let cinfo = WorldCinfo::new().with_circular_friction_cone(circular_cone);
+    let mut world = World::new(cinfo);
+    world.set_material_library(static_friction_library(0.05));
+    world.create_body(&ground());
+    let body = world.create_body(&resting_slider());
+    for _ in 0..2 {
+        if threads == 1 {
+            world.step(STEP);
+        } else {
+            world.step_with_threads(STEP, threads);
+        }
+    }
+    let velocity = world.body_linear_velocity(body).unwrap();
+    world.set_body_linear_velocity(body, Vec4::from_xyz(SLIP_SPEED, velocity.y, SLIP_SPEED));
+    (world, body)
+}
+
+fn advance_oblique(world: &mut World, body: BodyId, threads: usize, steps: usize) -> Vec4 {
+    for _ in 0..steps {
+        if threads == 1 {
+            world.step(STEP);
+        } else {
+            world.step_with_threads(STEP, threads);
+        }
+    }
+    world.body_position(body).unwrap()
+}
+
+#[test]
+fn circular_cone_allows_more_diagonal_slide_than_box_cone() {
+    let (mut box_world, box_body) = oblique_slide_world(false, 1);
+    let (mut cone_world, cone_body) = oblique_slide_world(true, 1);
+    let box_position = advance_oblique(&mut box_world, box_body, 1, 30);
+    let cone_position = advance_oblique(&mut cone_world, cone_body, 1, 30);
+    assert!(
+        cone_position.x > box_position.x + 1e-4 && cone_position.z > box_position.z + 1e-4,
+        "box {box_position:?} cone {cone_position:?}"
+    );
+}
+
+#[test]
+fn circular_cone_is_bitwise_identical_across_thread_counts() {
+    let (mut serial, serial_body) = oblique_slide_world(true, 1);
+    let (mut parallel, parallel_body) = oblique_slide_world(true, 4);
+    let _ = advance_oblique(&mut serial, serial_body, 1, 30);
+    let _ = advance_oblique(&mut parallel, parallel_body, 4, 30);
+    assert_eq!(serial.snapshot().to_text(), parallel.snapshot().to_text());
+}

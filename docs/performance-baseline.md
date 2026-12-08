@@ -835,8 +835,8 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 ### 22.4 结论与后续
 
 - **保留**：面接触的多点流形显著提升堆叠/支撑质量（单点流形下堆叠盒靠摩擦偶然稳定，多点流形由集成测试 S11/S12 锁定位置与速度收敛）；窄相微基准成本约 2× 但世界级基准显示接触行数增长才是主要成本来源，与接触数成正比。
-- 已知代价：面枚举每查询即时分配（box 6 面 24 顶点）；如后续 profile 显示热点，可引入 scratch 复用或面缓存，验收以逐位输出不变为准。
-- 未做：GSK 特征缓存跨步复用（SDK 用碰撞缓存存 GSK 特征并随新变换重算接触，本移植沿用"每步重生成 + warm-start 匹配"的既有简化）；welding modifier 与材质库（restitution/摩擦系数）仍为独立后续项。
+- 已知代价：面枚举每查询即时分配（box 6 面 24 顶点）；scratch 复用已由 §24 完成，形状级面缓存已由 §34 opt-in 完成，验收均以逐位输出不变为准。
+- 未做：GSK 的 SDK 顶点 ID/dimAb/linear cast 续跑仍未移植（局部 witness 缓存已由 §28 opt-in 完成）；welding modifier 与材质库已由 §27/§23 完成。
 - 确定性门禁：`cargo test` 33 个二进制 838 通过 / 1 忽略 / 0 失败（含 `GOLDEN_TRACE_30`、S8/S25–S27、`glam_parity` 与新增 face-clip/capsule/面枚举/S11–S12 测试）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --check` 无 diff（仓库既有 fmt diff 未触碰）；release build、严格 `cargo doc` 通过。
 
 ## 23. 材质库 + restitution：hknpMaterial 子集与 RestitutionModifier 判据（2026-12-03）
@@ -909,7 +909,7 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 ### 24.4 结论与后续
 
 - **保留**：结构性收益明确（中间分配稳态归零 + 面较多场景的基准同向改善），数值输出由逐位门禁锁定。仍只宣称"与 Rust 旧实现逐位一致"，不宣称与 C++ 或真实资产逐位等价。
-- 未做：GSK 特征缓存跨步复用、形状级面缓存（§22.4）、输出 `Manifold.points` 的 inline 存储（会改变公共数据结构，需单独评估）。真实 `.hkx` 资产上的标定仍受外部转换器阻塞。
+- 未做：输出 `Manifold.points` 的 inline 存储（会改变公共数据结构，需单独评估）；GSK 局部 witness 缓存与形状级面缓存已分别由 §28/§34 opt-in 完成。真实 `.hkx` 资产上的标定仍受外部转换器阻塞。
 
 ## 25. 静摩擦接入（2026-12-04）
 
@@ -972,7 +972,7 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 ### 26.4 门禁
 
 - `cargo test` 全绿（647 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S27、`glam_parity`）；`cargo clippy --all-targets -- -D warnings` 零警告；触及文件 `rustfmt --edition 2024 --check` 无 diff（`solver.rs` 有仓库既有 fmt diff，因本阶段必须改其代码而一并格式化）；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、两轮 `bench --quick` 与 `git diff --check` 通过。
-- 仍不宣称与 C++ 或真实 `.hkx` 资产逐位等价；SDK 的圆形摩擦锥、角摩擦乘子与速度级静/动切换均未移植。
+- 仍不宣称与 C++ 或真实 `.hkx` 资产逐位等价；SDK 的两切向圆形摩擦锥已由 §35 opt-in 提供，角摩擦乘子与速度级静/动切换仍未移植。
 
 
 ## 27. 接触焊接（neighbor welding 降维子集，opt-in）
@@ -1286,7 +1286,7 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 | 形状面枚举 | 每步按候选对中的独立形状枚举一次 | SDK 的 shape face cache / `hknpShapeKey` 内部不可用，只复用 Rust 侧 `ShapeFace` |
 | 失效 | `(Arc 指针, body version)` | 形状替换或 body 版本变化即不命中；与 `GskCache` 口径一致 |
 | 生命周期 | 仅单步快照，不跨步持久 | 避免步间指针失效/复用，也无需改动 GSK 回传链路；单个持续接触对不跨步复用面数据 |
-| 公共结构 | `Manifold` / `ContactPoint` 不变 | 不做 `Manifold.points` inline 存储（§24.4 的另一未做项） |
+| 公共结构 | `Manifold` / `ContactPoint` 不变 | 不做 `Manifold.points` inline 存储（§24.4 的剩余未做项） |
 | 等价性 | 不宣称与 C++ 或真实资产逐位等价 | hkx 转换、C++ 黄金轨迹仍为外部阻塞 |
 
 ### 34.3 行为与逐位一致性
@@ -1313,3 +1313,36 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 不跨步持久、不移植 SDK 面缓存内部、不处理 `Manifold.points` inline 存储、GSK 顶点 ID/dimAb 或真实资产 byte-level 布局。
 - 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；本阶段只宣称与 Rust 旧实现逐位一致。
 - 门禁：`cargo test -j 1`（695 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略）、`cargo clippy --all-targets -- -D warnings` 零警告、触及文件 `rustfmt --edition 2024 --check` 无 diff（仓库既有未触及文件 fmt diff 未改动）、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`cargo build --release`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。
+
+## 35. 圆形摩擦锥（两切向 opt-in，2026-12-08）
+
+### 35.1 落地范围
+
+- `WorldCinfo::with_circular_friction_cone`（默认 `false`）开启后，行构建与求解都改用两切向耦合钳制；关闭时仍调用原 `solve_contacts_subset_with_fractions` 与原逐轴 clamp，运算顺序不变。
+- `clamp_tangent_pair_circular(limit, t1, t2)` 按 `t1² + t2²` 与 `limit²` 比较，超限时统一缩放两轴，返回连续饱和比例 `min(1, limit / norm)`；非有限输入与非正上限归零。
+- `solve_contacts_subset_with_fractions_and_cone` 是 crate-private 旁路入口；开启分支在施加切向冲量前同时采样两切向速度，对应 SDK `solve3dFriction` 的线性部分，不引入角向 Jacobian。
+- warm-start 行构建用同一助手把缓存切向冲量钳制到圆盘；并行 scoped/pooled 建行与三条 island 求解路径均透传同一开关。
+- `SolverDataView::clamp_impulses`（block-stream hook 的显式盒式钳制）保持不变；若两个 opt-in 同时启用，求解器会在圆锥分支内再次投影。
+
+### 35.2 行为与逐位一致性
+
+- 默认关闭时 `GOLDEN_TRACE_30`、S1–S29、`glam_parity`、1/4 线程快照与既有材质/静摩擦行为测试全部不变。
+- 求解器新增 3 个单测：组合范数钳制、对角切向冲量落在圆盘内、关闭入口与旧盒式路径逐位相等。
+- `tests/material_library.rs` 新增 2 个集成测试：斜向滑移下圆锥比盒锥滑得更远（有意行为变化）、开启后 1/4 线程 `hvk-trace v1` 逐位相等。
+- fraction 保持 `[0, 1]` 与静摩擦反馈语义：未饱和为 1、饱和为裁剪比例、零摩擦/非有限为 0；不复制 SDK 的近似除法与 `m_frictionFraction ×15` half 存储。
+
+### 35.3 同机基准
+
+| 基准 | 采样 1 | 采样 2 | 场景 |
+|---|---:|---:|---|
+| `world_friction_cone_off` (ms/step) | 0.038 | 0.041 | 8 个斜向滑块压同一地面 |
+| `world_friction_cone_on` (ms/step) | 0.034 | 0.028 | 两切向统一范数钳制 |
+| `world_stack_10` (ms/step) | 0.006 | 0.006 | 默认关闭路径，噪声带内 |
+
+- 新增隔离基准 `world_friction_cone_off/on`；两次采样方向一致，但只记录本机数值，不承诺跨机器固定百分比。
+
+### 35.4 边界与门禁
+
+- 不移植角摩擦乘子、速度级静/动切换、`contactRadius` 与线/角重要性分割、`HK_ACC_5_BIT` / `HK_ACC_10_BIT` 近似除法、`sqrtInverse` 与 `m_frictionFraction ×15` half 导出；不修改公共求解器签名或摩擦数据结构。
+- 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；本阶段只宣称与 Rust 旧实现逐位一致，C++ 黄金轨迹与真实资产仍为外部阻塞。
+- 门禁：`cargo test -j 1`（698 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略）、`cargo clippy --all-targets -- -D warnings` 零警告、触及文件 `rustfmt --edition 2024 --check` 无 diff（仓库既有未触及文件 fmt diff 未改动）、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`cargo build --release`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。

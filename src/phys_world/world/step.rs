@@ -677,11 +677,12 @@ impl World {
             self.last_immediate_contact_row_count = stream.immediate_row_count();
             stream.write_back(&mut prepared);
         }
+        let circular_cone = self.cinfo.enable_circular_friction_cone;
         let (constraints, contact_keys, mut contact_impulses, post_collide_events) =
             if parallel_contact_rows {
-                build_contact_rows_stage(&prepared, dispatch)
+                build_contact_rows_stage(&prepared, dispatch, circular_cone)
             } else {
-                build_contact_rows_stage(&prepared, ParallelDispatch::Scoped(1))
+                build_contact_rows_stage(&prepared, ParallelDispatch::Scoped(1), circular_cone)
             };
         self.last_manifold_count = post_collide_events.len();
         self.last_contact_count = constraints.len();
@@ -811,6 +812,7 @@ impl World {
             &islands,
             delta_time,
             dispatch,
+            circular_cone,
         );
         let mut friction_fractions = vec![0.0f32; constraints.len()];
         for result in results {

@@ -20,7 +20,10 @@ use crate::base_math::{Transform, Vec4, Vec4Ext};
 use crate::base_thread::{Priority, TaskExecutor, TaskGraph};
 use crate::phys_collide::ShapeFaceCacheSnapshot;
 use crate::phys_collide::support::GskFeatures;
-use crate::phys_solver::{ContactConstraint, ContactImpulse, Solver, SolverBody, contact_tangents};
+use crate::phys_solver::{
+    ContactConstraint, ContactImpulse, Solver, SolverBody, clamp_tangent_pair_circular,
+    contact_tangents,
+};
 use crate::phys_types::{BodyId, MotionId};
 use crate::phys_world::ContactManifold;
 use crate::phys_world::cache::{ContactKey, GskCacheKey, GskSnapshot, RestitutionVelocities};
@@ -157,6 +160,7 @@ fn finalize_contact_rows_chunk(
     groups: &[PreparedContactRowGroup],
     start: usize,
     end: usize,
+    circular_cone: bool,
 ) -> ContactRowChunk {
     let point_count: usize = groups[start..end]
         .iter()
@@ -185,8 +189,17 @@ fn finalize_contact_rows_chunk(
             let effective_friction =
                 point.friction + point.static_friction_extra * point.friction_fraction;
             let limit = effective_friction.max(0.0) * normal_impulse;
-            let tangent_impulse_1 = point.tangent_impulse_1.clamp(-limit, limit);
-            let tangent_impulse_2 = point.tangent_impulse_2.clamp(-limit, limit);
+            let (tangent_impulse_1, tangent_impulse_2) = if circular_cone {
+                let mut first = point.tangent_impulse_1;
+                let mut second = point.tangent_impulse_2;
+                clamp_tangent_pair_circular(limit, &mut first, &mut second);
+                (first, second)
+            } else {
+                (
+                    point.tangent_impulse_1.clamp(-limit, limit),
+                    point.tangent_impulse_2.clamp(-limit, limit),
+                )
+            };
             let penetration = point.penetration.max(0.0);
             let constraint_point = point.position - normal * (penetration * 0.5);
 
@@ -261,6 +274,7 @@ fn merge_contact_chunks(
 pub(crate) fn build_contact_rows(
     groups: &[PreparedContactRowGroup],
     dispatch: ParallelDispatch<'_>,
+    circular_cone: bool,
 ) -> (
     Vec<ContactConstraint>,
     Vec<ContactKey>,
@@ -268,12 +282,19 @@ pub(crate) fn build_contact_rows(
     Vec<PostCollideEvent>,
 ) {
     if groups.len() < MIN_PARALLEL_CONTACT_ROWS || dispatch.threads() <= 1 {
-        return merge_contact_chunks(vec![finalize_contact_rows_chunk(groups, 0, groups.len())]);
+        return merge_contact_chunks(vec![finalize_contact_rows_chunk(
+            groups,
+            0,
+            groups.len(),
+            circular_cone,
+        )]);
     }
     match dispatch {
-        ParallelDispatch::Scoped(threads) => build_contact_rows_scoped(groups, threads),
+        ParallelDispatch::Scoped(threads) => {
+            build_contact_rows_scoped(groups, threads, circular_cone)
+        }
         ParallelDispatch::Pooled(executor, threads, respect_priority) => {
-            build_contact_rows_pooled(groups, executor, threads, respect_priority)
+            build_contact_rows_pooled(groups, executor, threads, respect_priority, circular_cone)
         }
     }
 }
@@ -281,6 +302,7 @@ pub(crate) fn build_contact_rows(
 fn build_contact_rows_scoped(
     groups: &[PreparedContactRowGroup],
     threads: usize,
+    circular_cone: bool,
 ) -> (
     Vec<ContactConstraint>,
     Vec<ContactKey>,
@@ -289,7 +311,7 @@ fn build_contact_rows_scoped(
 ) {
     let results: Mutex<Vec<ContactRowChunk>> = Mutex::new(Vec::new());
     crate::base_thread::parallel::parallel_for_chunks(groups.len(), threads, |start, end| {
-        let chunk = finalize_contact_rows_chunk(groups, start, end);
+        let chunk = finalize_contact_rows_chunk(groups, start, end, circular_cone);
         results
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -307,6 +329,7 @@ fn build_contact_rows_pooled(
     executor: &dyn TaskExecutor,
     threads: usize,
     respect_priority: bool,
+    circular_cone: bool,
 ) -> (
     Vec<ContactConstraint>,
     Vec<ContactKey>,
@@ -328,7 +351,7 @@ fn build_contact_rows_pooled(
             respect_priority,
             Priority::High,
             move || {
-                let chunk = finalize_contact_rows_chunk(&groups, start, end);
+                let chunk = finalize_contact_rows_chunk(&groups, start, end, circular_cone);
                 results
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -382,6 +405,7 @@ fn solve_island_chunk(
     start: usize,
     end: usize,
     delta_time: f32,
+    circular_cone: bool,
 ) -> Vec<IslandSolveResult> {
     let mut bodies = buffers.solver_bodies.to_vec();
     let mut contacts = buffers.contact_impulses.to_vec();
@@ -391,14 +415,26 @@ fn solve_island_chunk(
 
     for (island_index, island) in islands.iter().enumerate().take(end).skip(start) {
         if !island.contacts.is_empty() {
-            solver.solve_contacts_subset_with_fractions(
-                &mut bodies,
-                buffers.constraints,
-                &island.contacts,
-                &mut contacts,
-                &mut friction_fractions,
-                delta_time,
-            );
+            if circular_cone {
+                solver.solve_contacts_subset_with_fractions_and_cone(
+                    &mut bodies,
+                    buffers.constraints,
+                    &island.contacts,
+                    &mut contacts,
+                    &mut friction_fractions,
+                    delta_time,
+                    true,
+                );
+            } else {
+                solver.solve_contacts_subset_with_fractions(
+                    &mut bodies,
+                    buffers.constraints,
+                    &island.contacts,
+                    &mut contacts,
+                    &mut friction_fractions,
+                    delta_time,
+                );
+            }
         }
         if !island.joints.is_empty() {
             solver.solve_joints_subset_with_impulses(
@@ -986,8 +1022,17 @@ pub(crate) fn solve_islands_serial(
     buffers: &IslandSolveBuffers<'_>,
     islands: &[Island],
     delta_time: f32,
+    circular_cone: bool,
 ) -> Vec<IslandSolveResult> {
-    solve_island_chunk(solver, buffers, islands, 0, islands.len(), delta_time)
+    solve_island_chunk(
+        solver,
+        buffers,
+        islands,
+        0,
+        islands.len(),
+        delta_time,
+        circular_cone,
+    )
 }
 
 /// Solve constraint islands with the requested dispatcher.
@@ -997,13 +1042,14 @@ pub(crate) fn solve_islands(
     islands: &[Island],
     delta_time: f32,
     dispatch: ParallelDispatch<'_>,
+    circular_cone: bool,
 ) -> Vec<IslandSolveResult> {
     if islands.len() < MIN_PARALLEL_ISLANDS || dispatch.threads() <= 1 {
-        return solve_islands_serial(solver, buffers, islands, delta_time);
+        return solve_islands_serial(solver, buffers, islands, delta_time, circular_cone);
     }
     match dispatch {
         ParallelDispatch::Scoped(threads) => {
-            solve_islands_scoped(solver, buffers, islands, delta_time, threads)
+            solve_islands_scoped(solver, buffers, islands, delta_time, threads, circular_cone)
         }
         ParallelDispatch::Pooled(executor, threads, respect_priority) => solve_islands_pooled(
             solver,
@@ -1013,6 +1059,7 @@ pub(crate) fn solve_islands(
             executor,
             threads,
             respect_priority,
+            circular_cone,
         ),
     }
 }
@@ -1023,10 +1070,19 @@ fn solve_islands_scoped(
     islands: &[Island],
     delta_time: f32,
     threads: usize,
+    circular_cone: bool,
 ) -> Vec<IslandSolveResult> {
     let results: Mutex<Vec<IslandSolveResult>> = Mutex::new(Vec::new());
     crate::base_thread::parallel::parallel_for_chunks(islands.len(), threads, |start, end| {
-        let local = solve_island_chunk(solver, buffers, islands, start, end, delta_time);
+        let local = solve_island_chunk(
+            solver,
+            buffers,
+            islands,
+            start,
+            end,
+            delta_time,
+            circular_cone,
+        );
         if !local.is_empty() {
             results
                 .lock()
@@ -1041,6 +1097,7 @@ fn solve_islands_scoped(
     results
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_islands_pooled(
     solver: &Solver,
     buffers: &IslandSolveBuffers<'_>,
@@ -1049,6 +1106,7 @@ fn solve_islands_pooled(
     executor: &dyn TaskExecutor,
     threads: usize,
     respect_priority: bool,
+    circular_cone: bool,
 ) -> Vec<IslandSolveResult> {
     let solver = *solver;
     let solver_bodies = Arc::new(buffers.solver_bodies.to_vec());
@@ -1083,8 +1141,15 @@ fn solve_islands_pooled(
                     solver_joints: solver_joints.as_slice(),
                     joint_impulses: joint_impulses.as_slice(),
                 };
-                let local =
-                    solve_island_chunk(&solver, &snapshot, &islands, start, end, delta_time);
+                let local = solve_island_chunk(
+                    &solver,
+                    &snapshot,
+                    &islands,
+                    start,
+                    end,
+                    delta_time,
+                    circular_cone,
+                );
                 if !local.is_empty() {
                     results
                         .lock()

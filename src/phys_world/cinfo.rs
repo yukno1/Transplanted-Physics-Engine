@@ -65,6 +65,12 @@ pub struct WorldCinfo {
     /// by default so every existing trajectory stays bit-identical; enabling
     /// it only skips repeated face enumeration, never changes face values.
     pub enable_shape_face_cache: bool,
+    /// Whether tangential contact impulses are clipped to a two-dimensional
+    /// friction circle instead of a per-axis box (default false). Disabled by
+    /// default so every existing trajectory stays bit-identical. The SDK's
+    /// angular friction multiplier and velocity-level static/dynamic switch
+    /// remain outside this subset.
+    pub enable_circular_friction_cone: bool,
     /// Leaf shape-key encoding used by world queries and automatic trigger
     /// events (default [`ShapeKeyLayout::Portable`]). SDK-style left-aligned
     /// keys are opt-in and never affect collision/solver numerics.
@@ -172,6 +178,7 @@ impl Default for WorldCinfo {
             enable_contact_welding: false,
             enable_gsk_warm_start: false,
             enable_shape_face_cache: false,
+            enable_circular_friction_cone: false,
             shape_key_layout: ShapeKeyLayout::Portable,
             enable_solver_block_stream: false,
             raise_trigger_updated_events: false,
@@ -286,6 +293,13 @@ impl WorldCinfo {
         self
     }
 
+    /// Enable or disable the two-tangent circular friction cone.
+    #[must_use]
+    pub fn with_circular_friction_cone(mut self, enabled: bool) -> Self {
+        self.enable_circular_friction_cone = enabled;
+        self
+    }
+
     /// Select the leaf shape-key layout emitted by queries and trigger events.
     #[must_use]
     pub fn with_shape_key_layout(mut self, layout: ShapeKeyLayout) -> Self {
@@ -345,6 +359,7 @@ mod tests {
         assert!(!cinfo.enable_contact_welding);
         assert!(!cinfo.enable_gsk_warm_start);
         assert!(!cinfo.enable_shape_face_cache);
+        assert!(!cinfo.enable_circular_friction_cone);
         assert_eq!(cinfo.shape_key_layout, ShapeKeyLayout::Portable);
         assert!(!cinfo.enable_solver_block_stream);
         assert!(!cinfo.raise_trigger_updated_events);
@@ -367,6 +382,7 @@ mod tests {
             .with_contact_welding(true)
             .with_gsk_warm_start(true)
             .with_shape_face_cache(true)
+            .with_circular_friction_cone(true)
             .with_sdk_shape_keys()
             .with_solver_block_stream(true)
             .with_raise_trigger_updated_events(true);
@@ -383,6 +399,7 @@ mod tests {
         assert!(cinfo.enable_contact_welding);
         assert!(cinfo.enable_gsk_warm_start);
         assert!(cinfo.enable_shape_face_cache);
+        assert!(cinfo.enable_circular_friction_cone);
         assert_eq!(cinfo.shape_key_layout, ShapeKeyLayout::SdkBits);
         assert!(cinfo.enable_solver_block_stream);
         assert!(cinfo.raise_trigger_updated_events);

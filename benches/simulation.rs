@@ -54,6 +54,7 @@ fn main() {
     benchmark_narrowphase(narrowphase_iterations);
     benchmark_face_clip_scratch(narrowphase_iterations);
     benchmark_world_face_cache(fall_steps);
+    benchmark_friction_cone(fall_steps);
     benchmark_solver(solver_iterations);
     benchmark_world_fall(fall_bodies, fall_steps, 1, "world_fall_n");
     benchmark_world_fall(fall_bodies, fall_steps, 4, "world_fall_n_parallel");
@@ -668,6 +669,62 @@ fn benchmark_world_face_cache(steps: usize) {
         steps,
         "ms/step",
         String::from("8 cylinders on ground"),
+    );
+}
+
+fn benchmark_friction_cone(steps: usize) {
+    let steps = steps as u32;
+    // Eight diagonal sliders on one ground plate: tangential impulses demand
+    // both tangents, so the opt-in circle changes clipping from per-axis to a
+    // combined-norm projection.
+    let build_world = |circular_cone: bool| {
+        let mut world = World::new(WorldCinfo::new().with_circular_friction_cone(circular_cone));
+        world.create_body(
+            &BodyCinfo::new(Arc::new(BoxShape::with_convex_radius(
+                Vec4::from_xyz(10.0, 0.5, 10.0),
+                0.0,
+            )) as Arc<dyn Shape>)
+            .with_position(Vec4::from_xyz(0.0, -0.5, 0.0)),
+        );
+        for index in 0..8 {
+            world.create_body(
+                &BodyCinfo::new(Arc::new(BoxShape::with_convex_radius(
+                    Vec4::from_xyz(0.25, 0.25, 0.25),
+                    0.0,
+                )) as Arc<dyn Shape>)
+                .with_motion_type(MotionType::Dynamic)
+                .with_mass(1.0)
+                .with_position(Vec4::from_xyz(-4.2 + index as f32 * 1.2, 0.26, 0.0))
+                .with_linear_velocity(Vec4::from_xyz(1.0, 0.0, 1.0)),
+            );
+        }
+        world
+    };
+
+    let mut box_world = build_world(false);
+    let box_elapsed = measure(steps, || {
+        box_world.step(1.0 / 60.0);
+        box_world.last_contact_count()
+    });
+    report(
+        "world_friction_cone_off",
+        box_elapsed,
+        steps,
+        "ms/step",
+        String::from("8 diagonal sliders on ground"),
+    );
+
+    let mut cone_world = build_world(true);
+    let cone_elapsed = measure(steps, || {
+        cone_world.step(1.0 / 60.0);
+        cone_world.last_contact_count()
+    });
+    report(
+        "world_friction_cone_on",
+        cone_elapsed,
+        steps,
+        "ms/step",
+        String::from("8 diagonal sliders on ground"),
     );
 }
 
