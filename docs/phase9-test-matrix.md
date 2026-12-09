@@ -33,7 +33,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | # | 原版测试 | 覆盖点 | Rust 状态 | 说明/阻塞原因 |
 |---|---|---|---|---|
 | 1 | `NpBodyAllocationTest` | body 分配/销毁/索引复用 | Ported | `BodyManager` + serial；显式 desired `BodyIndex` 预留未实现 |
-| 2 | `NpBodyToConstraintsMapTest` | body↔constraint 映射 | Partial（Phase 11） | `World::constraints_of_body` / `constraints_of_body` 槽序遍历已实现；SDK 的 `hknpBodyToConstraintsMap` 增量映射对象未移植 |
+| 2 | `NpBodyToConstraintsMapTest` | body↔constraint 映射 | Ported（结构，2026-12-09） | `World::constraints_of_body` 槽序遍历 + `World::constraints` 全量扫描；`tests/body_to_constraints_map.rs` 移植 `_st` 的 5050→4950 约束分批建/销与逐批校验；`_mt` 并发分配子测试不可表达（`create_*_constraint` 为 `&mut self`），SDK 增量映射对象（`hknpBodyToConstraintsMap`）未移植 |
 | 3 | `NpBoundingSphereTest` | 形状包围球 | Ported（凸体 + scaled 凸体） | sphere/box/capsule/hull 与 `ScaledConvexShape` 的 `bounding_radius`（按缩放顶点最远距离 + 半径）；compound 依赖未移植 |
 | 4 | `NpBoxShapeUnitTest` | box AABB/凸半径 | Ported（基础） | AABB/support/volume；`shrinkByRadius`/makeFromVertices 未实现 |
 | 5 | `NpBreakableCompoundShapeTest` | 可破坏复合体 | Blocked | `hknpBreakableCompoundShape` 未移植 |
@@ -49,8 +49,8 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 15 | `NpDeflectedSphereCastTest` | 偏转球投射 | Blocked | 基础 `shape_cast` 已实现（Phase 11）；`hknpDeflectedLinearCast` 未移植 |
 | 16 | `NpEstimateNumShapeKeysTest` | shape key 数量估计 | Blocked | shape key 迭代器未移植 |
 | 17 | `NpEventsAfterWorldCopyTest` | world 拷贝后事件 | Blocked | world copy/事件未移植 |
-| 18 | `NpHeightFieldShapeUnitTest` | 高度场采样/AABB/单元 | Partial | 网格/scale/AABB 已覆盖；shape key、min/max 查询未移植 |
-| 19 | `NpInnerSphereTest` | 内接球 | Blocked | `calcInnerSphere` 未移植 |
+| 18 | `NpHeightFieldShapeUnitTest` | 高度场采样/AABB/单元 | Partial（2026-12-09） | 网格/scale/AABB + shape key 迭代（`leaf_key::height_field_shape_keys`）、`get_min_max_in_region_inclusive`（扫描版，结果与 tree 对外等价）、`QuadType`/`cell_triangle_indices`/`cell_triangle_vertices` 已覆盖（`original_unit_tests.rs` 三个移植子测试）；min-max quad tree 与 `invMultiplier` 编码（`testHeights`）未移植；默认折叠的 raycast 顶点序保持仓库原序（与 SDK 绕序不同，见 `height_field.rs` 模块文档） |
+| 19 | `NpInnerSphereTest` | 内接球 | Ported（2026-12-09） | `base_geometry::calculate_inner_sphere` 逐式移植 `hkGeometryUtils::calculateInnerSphere`（滚动点/平面收缩，平面集由 `phys_shape::inner_sphere_planes` 从多边形面推导）；`tests/inner_sphere.rs` 移植 basic/random/invalid 三个子测试（1%/2% 容差与原测试一致）；偏差：随机凸体用确定性 QuickHull 子集而非 `makeFromVertices`、RNG 为测试本地 LCG、不宣称与 C++ 逐位一致 |
 | 20 | `NpManyBodiesTest` | 大量 body 创建/销毁 | Ported（结构） | body 数量/生命周期；原测试的 capacity/碰撞统计语义有差异 |
 | 21 | `NpMassPropertiesTreeTest` | 质量属性树 | Partial（2026-11-22） | `MassPropertiesTree`/`CompressedMassProperties` 四子成组压缩聚合已实现；真实资产 golden 未验证 |
 | 22 | `NpMeshShapeCompressionTests` | 压缩网格 | Blocked | `hknpCompressedMeshShape` 未移植 |
@@ -74,7 +74,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 40 | `NpWorldSnapshotTest` | world 快照/拷贝 | Partial | 已新增 `World::snapshot`/`hvk-trace`；完整 world copy 未移植 |
 | 41 | `TimeStampHash` | 时间戳哈希（辅助） | Blocked | 原版 determinism util 未移植 |
 
-**结论**：41 个中当前可落地 7 个 Ported + 10 个 Partial（Phase 11 将 #28/#31 转为 Ported、#2/#35 转为 Partial；缩放凸形状将 #3/#6 转为 Ported；凸包构建/简化、质量属性树与重建精度将 #12/#13/#14/#21/#29 转为 Partial），其余 24 个有明确前置系统。Phase 9 不假装“41 个全部通过”，而是把可测部分测透、把不可测部分记录为依赖阻塞。
+**结论**：41 个中当前可落地 10 个 Ported + 9 个 Partial（2026-12-09：高度场扩展 #18 保持 Partial、约束映射 #2 转为 Ported（结构）、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包构建/简化与质量属性树/重建精度为 #12/#13/#14/#21/#29 Partial），其余 22 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
 
 ## 3. Rust 测试矩阵（新增）
 
@@ -114,6 +114,9 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | S32 | 角摩擦乘子 opt-in | L4/L6 | 从流形锚点求确定性 `contactRadius`；摩擦圆同时约束两切向与法线角轴冲量，`[1/15,1]` 重要性分割后仅超限分支写回 fraction；关闭时 `GOLDEN_TRACE_30` 与 S1–S31 不变；开启后自旋衰减可区分且 1/4 线程 `hvk-trace v1` 逐位相等 | `tests/angular_friction.rs`、`src/phys_solver/solver.rs`、`src/phys_world/tasks.rs` |
 | S33 | 速度级静/动摩擦切换 opt-in | L4/L6 | 上一步切向/角向相对速度按 `delta_time × fraction` 写回接触缓存，下一步从摩擦速度投影中扣减；低速滑移比关闭路径更小；关闭时 `GOLDEN_TRACE_30` 与 S1–S32 不变；开启后 1/4 线程 `hvk-trace v1` 逐位相等；warm-start 关闭时缓存清空 | `tests/material_library.rs`、`src/phys_solver/solver.rs`、`src/phys_world/cache.rs`、`src/phys_world/tasks.rs`、`src/phys_world/world/step.rs` |
 | S34 | 运动速度上限 opt-in | L2/L6 | 建体时按模板同步线/角速度上限；超限速度按 `max × (1−2·eps)` 裁剪且重复赋值逐位幂等；NaN 写入被拒绝；模板更新仅在下一步传播、按 body 指派模板即时回放并校验 ID；求解回写仍受上限约束；关闭时 `GOLDEN_TRACE_30` 与 S1–S33 不变；开启后 1/4 线程 `hvk-trace v1` 逐位相等 | `tests/motion_speed_limit.rs`、`src/phys_body/motion_properties.rs`、`src/phys_body/motion.rs`、`src/phys_world/world/{body,mod,step}.rs` |
+| S35 | 高度场 shape key / 区域 min-max / cell 三角形 | L1/L3 | 分辨率 2..19 的 key 总数 == `(i−1)² × 2` 且逐 key 有效；全部子矩形的区域 min/max 与几何扫描乘 `scale.y` 位相等；`QuadType` 两种折叠的固定索引表与叶子三角形顶点一致（0.01 容差）；默认折叠下查询结果逐位不变 | `tests/original_unit_tests.rs`、`src/phys_shape/height_field.rs`、`src/phys_collide/query.rs` |
+| S36 | body↔约束映射一致性 | L2 | 每个 live body 的 `constraints_of_body` 与全量 `constraints` 扫描交集完全一致；4950 个 ball-socket 约束分批（每批 100、倒序）销毁后逐批校验；端点总数 == 2×约束数 | `tests/body_to_constraints_map.rs`、`src/phys_world/world/constraints.rs` |
+| S37 | 凸体内接球 | L1 | 盒 (5,2.5,3.5) 内接球半径 ≈ 最小半长（1% 容差）；随机点云凸体（8/16/32/64 顶点 × 10）的计算半径在爬山微调半径的 2% 内；初值在体外返回失败；同输入重复调用逐位一致 | `tests/inner_sphere.rs`、`src/base_geometry/inner_sphere.rs`、`src/phys_shape/mod.rs::inner_sphere_planes` |
 
 ## 4. 基准场景（`cargo bench -p proton-engine --bench simulation`）
 

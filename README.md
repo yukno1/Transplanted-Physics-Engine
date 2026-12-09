@@ -164,10 +164,10 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 | `base_memory` | 内存系统：分配器接口、系统堆分配器、分配统计 | ✅ 已实现（Phase 3） |
 | `base_container` | hkArray / 块流 / 确定性 HashMap、HashSet | ✅ 已实现（Phase 3） |
 | `base_thread` | 线程池、任务图、自旋锁（**std::thread，零依赖**） | ✅ 已实现（Phase 4） |
-| `base_geometry` | GeometryUtilities：确定性点云凸包（QuickHull 子集 + 低维回退）、近共面平面合并/保守顶点缩减简化子集、顶点/三角形焊接与 remap | ✅ 已实现（后续子集，2026-11-23 + 2026-12-07） |
+| `base_geometry` | GeometryUtilities：确定性点云凸包（QuickHull 子集 + 低维回退）、近共面平面合并/保守顶点缩减简化子集、凸体内接球（`calculateInnerSphere` 滚动点子集）、顶点/三角形焊接与 remap | ✅ 已实现（后续子集，2026-11-23 + 2026-12-07 + 2026-12-09） |
 | `base_serialize` | HFF 结构化流 + `TAG0` 容器 + `TCM0` compendium + 2014 legacy binary tagfile + 类型元数据/对象重建 + 格式嗅探/结构型·函数型·type-change 版本 patching + 2014 packfile 头校验/外部转换适配 + 统一加载入口 | ✅ 已实现（Phase 10/16 + 后续子集） |
 | `phys_types` | hknpTypes：BodyId/BodyIndex、句柄、MotionType/ShapeType、标志位 | ✅ 已实现（Phase 5） |
-| `phys_shape` | 形状体系：统一 Shape trait + 凸体/复合/网格/高度场 + 质量属性（密度/目标质量、COM、完整惯量张量、主轴、复合聚合）+ 可移植 15 位压缩惯量、`MassDistribution`、确定性 Jacobi 对角化与形状质量缓存 | ✅ 已实现（Phase 5 + 后续子集） |
+| `phys_shape` | 形状体系：统一 Shape trait + 凸体/复合/网格/高度场（含 `QuadType` 折叠、shape key、区域 min/max 与 cell 三角形索引）+ 质量属性（密度/目标质量、COM、完整惯量张量、主轴、复合聚合）+ 可移植 15 位压缩惯量、`MassDistribution`、确定性 Jacobi 对角化与形状质量缓存 + 内接球平面集（`inner_sphere_planes`） | ✅ 已实现（Phase 5 + 后续子集） |
 | `phys_collide` | 宽相/窄相/Manifold + 查询（raycast/shape cast/closest points/AABB，含 mesh/height field/compound 遍历）+ 碰撞过滤（`CollisionFilter` trait、group layer/subsystem/system-group filter、pair 禁用表） | ✅ 已实现（Phase 7/11/14） |
 | `phys_body` | hknpBody/BodyManager/Motion/MotionManager + Body/Motion 完整质量属性与世界逆惯量张量（保留 Vector4 对角兼容视图）+ Body 质量来源标记与缓存版本 + Material/MaterialLibrary（`hknpMaterial` 子集：摩擦/restitution 与组合策略、PRESET 预置）+ Motion 上一步速度（restitution TOI 回退） | ✅ 已实现（Phase 6 + 后续子集） |
 | `phys_solver` | 迭代式接触求解器 + warm starting（`ContactImpulse`/`JointImpulse` 累积冲量）+ 完整世界逆惯量张量矩阵路径（对角快路径保留）+ 关节约束（ball-socket/hinge/fixed/ragdoll/prismatic/spring/point-to-plane/wheel，含 limits 与 velocity/position/spring 电机）+ 岛内子集求解 API | ✅ 已实现（Phase 8/11/12 + 后续子集） |
@@ -979,7 +979,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 | Ragdoll 状态机 + 电机 blender | Keyframed/Dynamic/Powered 按 bone strength（tag mask 子集）切换 body 运动类型，`keyframeRoot` 用单骨硬关键帧锁根；Powered 因 `RagdollJoint` 无位置电机而走 `drive_to_pose` 速度驱动，`maxForce`/`tau`/`damping` 仍按原版 `lerp(lower, upper, sqrt(strength))` 计算并暴露；timed transition 先按 `elapsed/duration` 淡出再累加时间，终态在 `elapsed+dt>=duration` 时切入 |
 | Ragdoll penetration utility | 根用 closest-point 深度阈值（负 tolerance）判定嵌入、回退射线找背面；父→子骨骼段 ray 命中记在父节点并级联 ANCESTOR；只给 RAY 且非 ANCESTOR 的顶层节点施加 `maxResolutionSpeed - 相对点速度·法线` 修正冲量（含重力抵消），分层场景下对被穿透子树置 `DONT_COLLIDE`；状态步前检测，快照无穿透即视为已解决 |
 | Ragdoll 约束松弛 | 状态按 `Enforce` / `LoosenNoRestore` / `LoosenThenRestore` 管理 action（切换时按**目标态**决定是否立即还原）；放宽量 = 当前相对 twist/cone + 0.01，回弹权重 `dt/(duration−elapsed)` 保证任意 dt 序列下线性收敛；`LimitSnapshot` 已覆盖 ragdoll、limited-hinge、6DOF 三族，其中 6DOF 放宽为 Rust 侧保守实现 |
-| 测试/黄金基准 | 41 个原版 UnitTest：8 Ported + 10 Partial + 23 Blocked（依赖未迁移系统；以 `docs/phase9-test-matrix.md` §2 为准）；Phase 9 新增 19 个集成测试，后续子集持续扩充；`World::snapshot` 输出 `hvk-trace v1` 位级文本；C++ 黄金基准因 SDK 无生成构建链暂阻塞，不宣称逐位对齐 |
+| 测试/黄金基准 | 41 个原版 UnitTest：10 Ported + 9 Partial + 22 Blocked（依赖未迁移系统；以 `docs/phase9-test-matrix.md` §2 为准）；Phase 9 新增 19 个集成测试，后续子集持续扩充；`World::snapshot` 输出 `hvk-trace v1` 位级文本；C++ 黄金基准因 SDK 无生成构建链暂阻塞，不宣称逐位对齐 |
 | 多线程/序列化 | 窄相按确定性 chunk 并行，结果按 pair 序回排，接触顺序与单线程一致；HFF/Tagfile 解析容器，Phase 16 重建 generic `Value` 树、Phase 17 由门面 `convert` 按 type name 分发为 shape/body（不做反向依赖）；`TCM0` compendium 用 `TCID` 签名校验 `TCRF` 引用后合并类型表，bundle 本地 `TYPE` 最后覆盖；2014 legacy tagfile 为独立变长 tag 流（符号-幅度整数 + 字符串表 + 元数据 + 对象位图 + 前向引用），不套 HFF 段树；WorldHash 按 snapshot 的 f32 位值做 FNV-1a |
 | hkx 格式/版本 patching | 格式嗅探覆盖 2014 packfile 16 字节头、TAG0/TCM0/TAGF/TCMP、NT6、2014 tagfile 双端序 magic 与 XML；2021.2 的 patch 是编译期 `PatchInfo` 常量而非文件数据，Rust 侧用 `PatchSet` 按 `TypeMeta.name`/`version` 选择并递归改写 `Value` 树（rename/remove/add/default-set），SDKV 字符串保留在 `Bundle.sdk_version`；真 packfile 转换仍需外部 DLL |
 | hkx packfile 适配与扩展 patching | `PackfileHeader` 校验 16 字节头并按可选 `PackfilePolicy` 检查 user tag/version，`PackfileConverter` 只负责把 packfile 转成现有 TAG0/2014 tagfile reader 可消费的字节；`load_hkx` 统一分流 TAG0/TCM0/legacy/packfile 并在加载后应用补丁；`PatchComponent` 增加 data-object/field 函数回调与 type-change 转换，函数指针 + 显式 helper 保证确定性；`apply_chain` 推进类型元数据并报告重复、循环、超长链 |
@@ -1061,7 +1061,7 @@ CI：当前**未配置**（仓库内无 `.github/`），上述检查需在本地
 - [x] Phase 6：`phys-body` + `phys-world` —— Body/BodyCinfo/BodyManager、Motion/MotionManager、WorldCinfo/World 与单线程运动学 step 骨架完成，18 + 10 个单元测试
 - [x] Phase 7：`phys-collide` —— 网格宽相、GJK 最近点/相交、EPA 穿透、单点凸-凸流形与 sphere-sphere 解析特化完成，22 个单元测试
 - [x] Phase 8：`phys-solver` + 完整步进 —— 顺序脉冲接触求解器与 gravity→collide→solve→integrate 管线完成，5 + 13 个单元测试
-- [x] Phase 9：测试与验证（Rust 侧）—— 41 个原版 UnitTest 矩阵（当前 8 Ported / 10 Partial / 23 Blocked）、19 个集成测试、确定性 trace、无依赖基准 harness 完成；C++ 黄金基准待原版 SDK 可构建
+- [x] Phase 9：测试与验证（Rust 侧）—— 41 个原版 UnitTest 矩阵（当前 10 Ported / 9 Partial / 22 Blocked）、19 个集成测试、确定性 trace、无依赖基准 harness 完成；C++ 黄金基准待原版 SDK 可构建
 - [x] Phase 10（可交付子集）：并行窄相 + `step_with_threads`、HFF + Tagfile 容器解析、WorldHash 完成
 - [x] Phase 10（后续子集，2026-11-12）：约束/joint 系统（BallSocket/Hinge/Fixed + 世界接入）、查询系统（world raycast / closest point）与铰链 limits/motors 完成
 - [x] Phase 11（约束/joint + 查询系统，2026-11-16）：Ragdoll cone/twist、Prismatic、StiffSpring、PointToPlane 关节与约束碰撞屏蔽、body↔constraint 映射；shape cast（凸-凸 conservative advancement + mesh/height field/compound 目标）、mesh/height field/compound raycast、`QueryFilter`、`closest_points_to_shape`、AABB 查询完成

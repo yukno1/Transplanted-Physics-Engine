@@ -1471,3 +1471,22 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 不移植 damping、gravity factor、solver stabilization、deactivation/full-cast 设置、`hknpMotionPropertiesLibrary` 的槽重用事件或 16 字节对齐布局；不宣称与 C++ 或真实 `.hkx` 资产逐位等价。
 - 角速度在 Rust 侧存世界空间、SDK 存运动空间；幅值上限等价，但不提供局部角速度上限切换。SDK 的 `sqrtInverse<HK_ACC_FULL>` 用精确 `sqrt` + 倒数替代，断言用 `3·eps` 容差而非逐位相等。
 - 门禁：`cargo fmt --all -- --check`（触及文件另做 `rustfmt --edition 2024 --check --config skip_children=true`）、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。
+
+## 40. SDK 测试矩阵移植：高度场扩展 + 约束映射校验 + 内接球（2026-12-09）
+
+### 40.1 落地范围
+
+- **#18 高度场**（`src/phys_shape/height_field.rs`、`src/phys_collide/query.rs`）：新增 `QuadType`（`FOLD_VERTICES_0_3` 默认 / `FOLD_VERTICES_1_2` opt-in）、`cell_triangle_indices`（SDK 固定索引表 0-2-3/3-1-0 vs 0-2-1/3-1-2）、`cell_triangle_vertices`、`get_min_max_in_region_inclusive`（子矩形扫描，结果与 SDK min-max tree 对外等价）；`leaf_key::height_field_shape_keys` 按升序枚举全部 leaf key（`hknpShapeKeyIterator` 子集）。raycast 与 leaf-key 遍历接入 `quad_type`：默认折叠保持本仓库原顶点序（逐位不变），1-2 折叠走 SDK 角点索引。`testHeights`（min-max tree `invMultiplier` 编码）未移植。
+- **#2 约束映射**（`src/phys_world/world/constraints.rs`、`tests/body_to_constraints_map.rs`）：新增公共 `World::constraints()`（`getConstraints` 全量槽序迭代器）；移植 `_st` 子测试：100 静态 body、4950 个 ball-socket 约束（body i 挂 i 个，目标 `(i+c+1) % n`），分批（每批 100、倒序）销毁后逐批做 `validate_body_to_constraints`（逐 body 断言 per-body 视图 == 全量扫描视图）。`_mt` 并发分配子测试不可表达，如实记录。
+- **#19 内接球**（`src/base_geometry/inner_sphere.rs`、`src/phys_shape/mod.rs`、`tests/inner_sphere.rs`）：逐式移植 `hkGeometryUtils::calculateInnerSphere`（`calculateResultingVelocity` 1/2/3 速度归约、`findNextPlane`/`findNextTouchingPlane` 四速度丢一重试、`shrinkPlanes`、最终半径取原始平面最小距离）；`phys_shape::inner_sphere_planes` 从 `polytope_faces` 推导平面集（`(normal, -dot3(normal, v0))`）；测试本地移植 `PseudoRandomGenerator`（LCG）与 `fineTuneInnerSphere`（12 方向 0.001 步长爬山）。
+
+### 40.2 行为与一致性
+
+- 默认查询/求解路径零变化：高度场默认折叠的 raycast 三角形顶点序与改动前完全相同（角点索引表 `([0,1,3],0),([0,3,2],1)` 等价旧 `[p00,p10,p11],[p00,p11,p01]` 列表）；`World::constraints()`/`inner_sphere_planes`/`calculate_inner_sphere` 均为纯新增。`GOLDEN_TRACE_30`、S1–S34、`glam_parity` 不变。
+- 新增集成测试：`original_unit_tests.rs` 3 个（testShapeKeys/testGetMinMaxInRange/testCellTriangleIndices 移植，含区域 min/max 位相等与 SDK 索引表断言）、`body_to_constraints_map.rs` 1 个、`inner_sphere.rs` 5 个（basic 1% / random 2% 微调界 / invalid 失败 / 逐位确定性 / 无面形状无平面集）。
+- 已知偏差：#18 默认折叠 raycast 顶点序按仓库惯例而非 SDK 绕序（模块文档注明）；#19 随机凸体走确定性 QuickHull 子集，不宣称与 C++ 逐位一致；#2 不移植增量映射对象与 `_mt` 并发路径。
+
+### 40.3 矩阵与门禁
+
+- `docs/phase9-test-matrix.md`：#2 → Ported（结构）、#19 → Ported、#18 保持 Partial（备注扩展），计数 10 Ported / 9 Partial / 22 Blocked；新增场景行 S35–S37。
+- 门禁：`cargo fmt`（触及文件另做 `rustfmt --edition 2024 --check --config skip_children=true`）、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿（本阶段不触及热路径，bench 冒烟仅作回归确认）。
