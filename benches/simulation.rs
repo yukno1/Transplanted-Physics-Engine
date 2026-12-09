@@ -11,8 +11,8 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
-use proton::body::BodyCinfo;
 use proton::body::material::{Material, MaterialLibrary};
+use proton::body::{BodyCinfo, MotionProperties};
 use proton::collide::{
     BodyAabb, BroadPhase, BroadPhaseConfig, BroadPhaseScratch, closest_points, collide,
 };
@@ -59,6 +59,7 @@ fn main() {
     benchmark_angular_friction(fall_steps);
     benchmark_velocity_friction_switch(fall_steps);
     benchmark_impulse_clipping(fall_steps);
+    benchmark_motion_speed_limit(fall_steps);
     benchmark_solver(solver_iterations);
     benchmark_world_fall(fall_bodies, fall_steps, 1, "world_fall_n");
     benchmark_world_fall(fall_bodies, fall_steps, 4, "world_fall_n_parallel");
@@ -910,6 +911,56 @@ fn benchmark_impulse_clipping(steps: usize) {
         steps,
         "ms/step",
         String::from("8 boxes on ground"),
+    );
+}
+
+fn benchmark_motion_speed_limit(steps: usize) {
+    let steps = steps as u32;
+
+    let build_world = |enabled: bool| {
+        let mut world = World::new(WorldCinfo::new().with_motion_speed_limit(enabled));
+        let id = world
+            .add_motion_properties(MotionProperties::new(6.0, 4.0).unwrap())
+            .unwrap();
+        for index in 0..8 {
+            let mut cinfo = BodyCinfo::new(Arc::new(SphereShape::new(
+                Vec4::from_xyz(0.0, 4.0 + index as f32 * 0.5, 0.0),
+                0.25,
+            )) as Arc<dyn Shape>)
+            .with_motion_type(MotionType::Dynamic)
+            .with_mass(1.0)
+            .with_linear_velocity(Vec4::from_xyz(0.0, -12.0, 0.0))
+            .with_angular_velocity(Vec4::from_xyz(0.0, 12.0, 0.0));
+            cinfo.motion_properties_id = id;
+            world.create_body(&cinfo);
+        }
+        world
+    };
+
+    let mut off = build_world(false);
+    let off_elapsed = measure(steps, || {
+        off.step(1.0 / 60.0);
+        black_box(off.last_contact_count())
+    });
+    report(
+        "world_motion_speed_limit_off",
+        off_elapsed,
+        steps,
+        "ms/step",
+        String::from("8 fast spheres with speed-limit template"),
+    );
+
+    let mut on = build_world(true);
+    let on_elapsed = measure(steps, || {
+        on.step(1.0 / 60.0);
+        black_box(on.last_contact_count())
+    });
+    report(
+        "world_motion_speed_limit_on",
+        on_elapsed,
+        steps,
+        "ms/step",
+        String::from("8 fast spheres with speed-limit template"),
     );
 }
 

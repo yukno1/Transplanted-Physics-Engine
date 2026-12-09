@@ -120,6 +120,19 @@ define_handle! {
     MotionPropertiesId, u16, 0xFFFF
 }
 
+impl MotionPropertiesId {
+    /// `hknpMotionPropertiesId::PRESET_STATIC` (no velocity allowed).
+    pub const PRESET_STATIC: Self = Self::new(0);
+    /// `hknpMotionPropertiesId::PRESET_DYNAMIC` (default preset).
+    pub const PRESET_DYNAMIC: Self = Self::new(1);
+    /// `hknpMotionPropertiesId::PRESET_DYNAMIC_NO_GRAVITY`.
+    pub const PRESET_DYNAMIC_NO_GRAVITY: Self = Self::new(2);
+    /// `hknpMotionPropertiesId::PRESET_ANIMATED`.
+    pub const PRESET_ANIMATED: Self = Self::new(3);
+    /// `hknpMotionPropertiesId::PRESET_DEBRIS_DEPRECATED`.
+    pub const PRESET_DEBRIS_DEPRECATED: Self = Self::new(4);
+}
+
 define_handle! {
     /// `hknpBodyQualityId` — body quality preset (`hkUint8`, invalid `0xff`).
     BodyQualityId, u8, 0xFF

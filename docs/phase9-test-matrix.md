@@ -1,6 +1,6 @@
 # Phase 9 测试矩阵与基准场景
 
-> 状态：Rust 侧测试/基准实施计划（2026-12-08）。原版 C++ 黄金基准运行受外部构建条件阻塞，详见 §5。
+> 状态：Rust 侧测试/基准实施计划（2026-12-09）。原版 C++ 黄金基准运行受外部构建条件阻塞，详见 §5。
 
 ## 1. 目标与原则
 
@@ -56,7 +56,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 22 | `NpMeshShapeCompressionTests` | 压缩网格 | Blocked | `hknpCompressedMeshShape` 未移植 |
 | 23 | `NpMeshShapeInteriorPrimitivesTest` | 网格内部图元 | Blocked | 复合窄相/内部三角形未移植 |
 | 24 | `NpMeshShapeUnitTest` | 网格 BVH/三角形 | Partial | 顶点/三角形/BVH 叶子覆盖已覆盖；leaf shape 查询未移植 |
-| 25 | `NpMotionSpeedLimitTest` | 速度上限 | Blocked | motion speed limit 未移植 |
+| 25 | `NpMotionSpeedLimitTest` | 速度上限 | Ported（2026-12-09） | `MotionProperties` 速度模板 + 幂等裁剪 + 下一步同步 + 求解回写限速；仅线/角速度上限，damping/gravity factor 与 C++ 资产精度未移植 |
 | 26 | `NpMutableConvexShapeTest` | 可变凸形状 | Blocked | mutability/signals 未移植 |
 | 27 | `NpMutablePrimitiveConvexShapeTest` | 可变基础凸体 | Blocked | 同上 |
 | 28 | `NpRayCastTest` | 射线查询 | Ported（Phase 11） | 凸体 raycast + mesh/height field/compound 遍历、范围/内部命中、确定性排序；`hkcdRayQueryFlags`/shape tag 解码未移植 |
@@ -113,6 +113,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | S31 | 法向冲量裁剪 opt-in | L4/L6 | 每次迭代法向增量超限时按 `max × fraction` 施加；关闭或默认材质时 `GOLDEN_TRACE_30` 与 S1–S30 不变；开启后行为可区分且 1/4 线程 `hvk-trace v1` 逐位相等；block hook 可编辑行字段 | `tests/impulse_clipping.rs`、`src/phys_solver/solver.rs`、`src/phys_body/material.rs`、`src/phys_world/solver_data.rs` |
 | S32 | 角摩擦乘子 opt-in | L4/L6 | 从流形锚点求确定性 `contactRadius`；摩擦圆同时约束两切向与法线角轴冲量，`[1/15,1]` 重要性分割后仅超限分支写回 fraction；关闭时 `GOLDEN_TRACE_30` 与 S1–S31 不变；开启后自旋衰减可区分且 1/4 线程 `hvk-trace v1` 逐位相等 | `tests/angular_friction.rs`、`src/phys_solver/solver.rs`、`src/phys_world/tasks.rs` |
 | S33 | 速度级静/动摩擦切换 opt-in | L4/L6 | 上一步切向/角向相对速度按 `delta_time × fraction` 写回接触缓存，下一步从摩擦速度投影中扣减；低速滑移比关闭路径更小；关闭时 `GOLDEN_TRACE_30` 与 S1–S32 不变；开启后 1/4 线程 `hvk-trace v1` 逐位相等；warm-start 关闭时缓存清空 | `tests/material_library.rs`、`src/phys_solver/solver.rs`、`src/phys_world/cache.rs`、`src/phys_world/tasks.rs`、`src/phys_world/world/step.rs` |
+| S34 | 运动速度上限 opt-in | L2/L6 | 建体时按模板同步线/角速度上限；超限速度按 `max × (1−2·eps)` 裁剪且重复赋值逐位幂等；NaN 写入被拒绝；模板更新仅在下一步传播、按 body 指派模板即时回放并校验 ID；求解回写仍受上限约束；关闭时 `GOLDEN_TRACE_30` 与 S1–S33 不变；开启后 1/4 线程 `hvk-trace v1` 逐位相等 | `tests/motion_speed_limit.rs`、`src/phys_body/motion_properties.rs`、`src/phys_body/motion.rs`、`src/phys_world/world/{body,mod,step}.rs` |
 
 ## 4. 基准场景（`cargo bench -p proton-engine --bench simulation`）
 
@@ -136,6 +137,9 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | `world_face_cache_off` / `world_face_cache_on` | 8 个共享圆柱压地面，10/60 步 | ms/step | 形状级面缓存 opt-in 对照 |
 | `world_friction_cone_off` / `world_friction_cone_on` | 8 个斜向滑块压地面，10/60 步 | ms/step + contacts | 圆形摩擦锥 opt-in 对照 |
 | `world_impulse_clipping_off` / `world_impulse_clipping_on` | 8 个盒子压地面，10/60 步 | ms/step + contacts | 法向冲量裁剪 opt-in 对照 |
+| `world_angular_friction_off` / `world_angular_friction_on` | 8 个旋转盒压地面，10/60 步 | ms/step | 角摩擦乘子 opt-in 对照 |
+| `world_velocity_friction_switch_off` / `world_velocity_friction_switch_on` | 8 个低速滑块压地面，10/60 步 | ms/step + contacts | 速度级摩擦切换 opt-in 对照 |
+| `world_motion_speed_limit_off` / `world_motion_speed_limit_on` | 8 个高速球，10/60 步 | ms/step + contacts | 运动速度上限 opt-in 对照 |
 | `raycast_world` / `shape_cast_world` | 2000 次 | ms/iter | 世界查询 |
 | `joint_chain_ragdoll` | 24 个链接，60 步 | ms/step | 关节求解/重建成本 |
 

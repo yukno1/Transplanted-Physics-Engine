@@ -85,6 +85,11 @@ pub struct WorldCinfo {
     /// every existing trajectory stays bit-identical; only the semantic
     /// subset is ported, not SDK clip modes or impulse-exceeded events.
     pub enable_impulse_clipping: bool,
+    /// Whether motion-property speed limits are synced and applied on velocity
+    /// writes (default false). Disabled by default so every existing
+    /// trajectory stays bit-identical; only template limits are ported, not
+    /// damping, gravity factors or solver stabilization.
+    pub enable_motion_speed_limit: bool,
     /// Leaf shape-key encoding used by world queries and automatic trigger
     /// events (default [`ShapeKeyLayout::Portable`]). SDK-style left-aligned
     /// keys are opt-in and never affect collision/solver numerics.
@@ -196,6 +201,7 @@ impl Default for WorldCinfo {
             enable_angular_friction: false,
             enable_velocity_friction_switch: false,
             enable_impulse_clipping: false,
+            enable_motion_speed_limit: false,
             shape_key_layout: ShapeKeyLayout::Portable,
             enable_solver_block_stream: false,
             raise_trigger_updated_events: false,
@@ -335,6 +341,13 @@ impl WorldCinfo {
     #[must_use]
     pub fn with_impulse_clipping(mut self, enabled: bool) -> Self {
         self.enable_impulse_clipping = enabled;
+        self
+    }
+
+    /// Enable or disable motion-property speed limits.
+    #[must_use]
+    pub fn with_motion_speed_limit(mut self, enabled: bool) -> Self {
+        self.enable_motion_speed_limit = enabled;
         self
     }
 

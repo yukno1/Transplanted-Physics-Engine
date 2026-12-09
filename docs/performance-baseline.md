@@ -1207,7 +1207,7 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 默认形状与 `WorldCinfo` 路径零改动；`GOLDEN_TRACE_30`、S1–S29、`glam_parity`、既有 trigger/raycast/shape-cast/材质/流形测试全部通过。
 - 新增 12 个核心单测：两种 scale 模式、0.001 钳制、镜像/uniform 标志、球/胶囊均匀缩放、非凸子形状与非有限输入、AABB/support/包围半径/体积、质量属性对照与缩放面。
 - 新增 `tests/scaled_convex_shapes.rs` 5 个集成测试：旋转世界 AABB、落体静止与接触、1/4 线程 `hvk-trace v1` 逐位一致、面枚举参与 face-clip、hkx record 桥接。
-- `tests/original_unit_tests.rs` #3 扩展到 scaled convex（按缩放顶点公式断言包围半径，非 AABB 角点包含——非均匀缩放下 SDK 公式本身不保证角点包含）；新增 #6 `NpCalcAabbWithScaleTest`；测试矩阵 #3/#6 转为 Ported，后续 Phase 11 与凸包/质量精度项继续调整；当前计数以 `docs/phase9-test-matrix.md` 的 7 Ported / 10 Partial / 24 Blocked 为准。
+- `tests/original_unit_tests.rs` #3 扩展到 scaled convex（按缩放顶点公式断言包围半径，非 AABB 角点包含——非均匀缩放下 SDK 公式本身不保证角点包含）；新增 #6 `NpCalcAabbWithScaleTest`；测试矩阵 #3/#6 转为 Ported，后续 Phase 11 与凸包/质量精度项继续调整；当前计数以 `docs/phase9-test-matrix.md` §2 为准（2026-12-09：8 Ported / 10 Partial / 23 Blocked）。
 
 ### 32.4 基线对比（quick 模式，同机）
 
@@ -1439,4 +1439,35 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 - 不移植 `m_extraStaticSolveSpeedThreshold`、`HK_ACC_5_BIT/10_BIT`、`sqrtInverse`、`×15` half 导出、`FEAT_FRICT_ESTIMATE`、`FEAT_FRICT_BLOCK` 或真实资产布局；不宣称与 C++ / 真实 `.hkx` 资产逐位等价。
 - 同一接触行跨步匹配仍基于几何 local point + normal，而非 SDK 顶点 ID；warm-start 关闭时按既有语义清空缓存，RHS 一并归零。
+- 门禁：`cargo fmt --all -- --check`（触及文件另做 `rustfmt --edition 2024 --check --config skip_children=true`）、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。
+
+## 39. 运动速度上限 opt-in（运动属性模板，2026-12-09）
+
+### 39.1 落地范围
+
+- `WorldCinfo::with_motion_speed_limit`（默认 `false`）开启后，`MotionProperties` / `MotionPropertiesLibrary` 只承载 `m_maxLinearSpeed` / `m_maxAngularSpeed`；库预置 SDK 五个预设（STATIC 0/0、DYNAMIC 200/100、NO_GRAVITY 200/100、ANIMATED 200/100、DEBRIS 100/10），并提供 `add_entry` / `update_entry` / `get`。
+- `Motion` 把两个上限存在速度向量的 `w` 语义位置（`f32::MAX` 对应 SDK `HK_REAL_HIGH`），`set_linear_velocity_limited` / `set_angular_velocity_limited` 按 `setLinearVelocity` 直译：ordered `speedSq ≤ max²` 直接赋值，超限用 `max × (1/sqrt(speedSq)) × (1−2·eps)` 裁剪以保证幂等（HNP-4050），NaN 分量按 SDK 的 `hkResult` 失败处理（拒绝写入）。
+- 三处接入：建体时用 `cinfo.motion_properties_id` 做 `syncSpeedLimits`；`World::set_body_motion_properties` 记录 ID（共享体走组的单一 motion）；步入口对所有 live motion 重同步模板（SDK 警告模板改动下一步才传播），积分回写经裁剪 setter（SDK 的 `hknpSolverIntegrator` 同样调用 `setLinearVelocity`）。
+- 关闭时仍走原直接赋值路径，不读模板、不增加每步工作；公共求解器签名、缓存结构与 `SolverDataView` 均不变。
+
+### 39.2 行为与逐位一致性
+
+- 默认关闭时 `GOLDEN_TRACE_30`、S1–S33、`glam_parity`、既有摩擦 opt-in 测试与 1/4 线程轨迹全部不变。
+- 新增 6 个核心单测（轴/斜向裁剪、幂等、NaN 拒绝、模板回放 + 库校验）与 `tests/motion_speed_limit.rs` 9 个集成测试：关闭逐位、轴/斜向裁剪、角速度裁剪、NaN 拒绝、重复赋值逐位幂等、模板更新下一步传播、模板指派与 ID 校验、求解回写限速、1/4 线程逐位。
+- `cargo test -j 1` 全绿：717 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略；`docs/phase9-test-matrix.md` #25 → Ported，新增 S34。
+
+### 39.3 同机基准
+
+| 基准 | 采样 1 | 采样 2 | 场景 |
+|---|---:|---:|---|
+| `world_motion_speed_limit_off` (ms/step) | 0.006 | 0.005 | 8 个高速球带模板但不启用 |
+| `world_motion_speed_limit_on` (ms/step) | 0.007 | 0.009 | 建体同步 + 每步回写裁剪 |
+| `world_fall_n` (ms/step) | 0.090 | 0.065 | 默认关闭路径，噪声带内 |
+
+- 新增隔离基准 off/on；只记录本机数值，不承诺跨机器固定百分比。
+
+### 39.4 边界与门禁
+
+- 不移植 damping、gravity factor、solver stabilization、deactivation/full-cast 设置、`hknpMotionPropertiesLibrary` 的槽重用事件或 16 字节对齐布局；不宣称与 C++ 或真实 `.hkx` 资产逐位等价。
+- 角速度在 Rust 侧存世界空间、SDK 存运动空间；幅值上限等价，但不提供局部角速度上限切换。SDK 的 `sqrtInverse<HK_ACC_FULL>` 用精确 `sqrt` + 倒数替代，断言用 `3·eps` 容差而非逐位相等。
 - 门禁：`cargo fmt --all -- --check`（触及文件另做 `rustfmt --edition 2024 --check --config skip_children=true`）、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。

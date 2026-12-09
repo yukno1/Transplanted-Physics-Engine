@@ -559,6 +559,10 @@ impl World {
         );
         self.last_solver_block_row_count = 0;
         self.last_immediate_contact_row_count = 0;
+        // SDK `syncSpeedLimits`: template updates propagate at step entry; a
+        // no-op on the default path.
+        self.sync_motion_speed_limits();
+        let speed_limits = self.cinfo.enable_motion_speed_limit;
 
         let candidates = self.contact_candidates_scratch();
         let face_snapshot = self
@@ -932,8 +936,11 @@ impl World {
         if parallel_writeback {
             for candidate in velocity_writes {
                 if let Some(motion) = self.motions.get_mut(candidate.motion_id) {
-                    motion.linear_velocity = candidate.linear_velocity;
-                    motion.angular_velocity = candidate.angular_velocity;
+                    // SDK integrator routes solver velocities through the
+                    // clipping setters; with the opt-in off this is the old
+                    // unchecked assignment.
+                    motion.set_linear_velocity_limited(candidate.linear_velocity, speed_limits);
+                    motion.set_angular_velocity_limited(candidate.angular_velocity, speed_limits);
                 }
             }
         } else {
@@ -944,8 +951,8 @@ impl World {
                 let solved = solver_bodies[index];
                 if solved.inverse_mass > 0.0 {
                     if let Some(motion) = self.motions.get_mut(body.motion_id) {
-                        motion.linear_velocity = solved.linear_velocity;
-                        motion.angular_velocity = solved.angular_velocity;
+                        motion.set_linear_velocity_limited(solved.linear_velocity, speed_limits);
+                        motion.set_angular_velocity_limited(solved.angular_velocity, speed_limits);
                     }
                 }
             }

@@ -4,9 +4,41 @@ use crate::base_math::{
     Mat3, Mat3Ext, Quat, QuatExt, Transform, Vec4, Vec4Ext,
     quat::{quat_mul, quat_normalize},
 };
+use crate::phys_body::motion_properties::MotionProperties;
 use crate::phys_shape::MassProperties;
-use crate::phys_types::MotionType;
+use crate::phys_types::{MotionPropertiesId, MotionType};
 use glam::Vec3;
+
+/// SDK `1 - 2*eps` clip margin making speed-limit clipping idempotent
+/// (`HNP-4050` in `hknpMotion::setLinearVelocity`).
+const CLIP_MARGIN: f32 = 1.0 - 2.0 * f32::EPSILON;
+
+/// Clip a velocity to `max_speed`, mirroring `hknpMotion::setLinearVelocity` /
+/// `setAngularVelocityLocal`.
+///
+/// Returns `None` for NaN input (the SDK's ordered speed-square compare fails)
+/// or a non-finite reciprocal. The precise `sqrt` + reciprocal replaces the
+/// SDK's `sqrtInverse<HK_ACC_FULL, HK_SQRT_IGNORE>`.
+pub fn clip_velocity_to_speed_limit(velocity: Vec4, max_speed: f32) -> Option<Vec4> {
+    let speed_sq = velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z;
+    let max_sq = max_speed * max_speed;
+    // Ordered comparison: false for NaNs, as in the SDK.
+    if speed_sq <= max_sq {
+        return Some(velocity);
+    }
+    if !speed_sq.is_finite() || speed_sq == 0.0 {
+        return None;
+    }
+    let inverse_speed = 1.0 / speed_sq.sqrt();
+    if !inverse_speed.is_finite() {
+        return None;
+    }
+    let factor = max_speed * inverse_speed * CLIP_MARGIN;
+    if !factor.is_finite() {
+        return None;
+    }
+    Some(velocity * factor)
+}
 
 /// Whether the off-diagonal terms are small enough to use the legacy fast path.
 #[inline]
@@ -75,6 +107,12 @@ pub struct Motion {
     pub previous_linear_velocity: Vec4,
     /// Angular velocity of the previous integration step (world space).
     pub previous_angular_velocity: Vec4,
+    /// `m_linearVelocityAndSpeedLimit.w` (`f32::MAX` = SDK `HK_REAL_HIGH`).
+    pub max_linear_speed: f32,
+    /// `m_angularVelocityLocalAndSpeedLimit.w` (`f32::MAX` = unlimited).
+    pub max_angular_speed: f32,
+    /// `m_motionPropertiesId` used by the speed-limit sync path.
+    pub motion_properties_id: MotionPropertiesId,
 }
 
 impl Motion {
@@ -91,6 +129,9 @@ impl Motion {
             inverse_inertia_world: Mat3::ZERO,
             previous_linear_velocity: Vec4::ZERO,
             previous_angular_velocity: Vec4::ZERO,
+            max_linear_speed: f32::MAX,
+            max_angular_speed: f32::MAX,
+            motion_properties_id: MotionPropertiesId::PRESET_STATIC,
         }
     }
 
@@ -114,6 +155,9 @@ impl Motion {
             inverse_inertia_world: Mat3::ZERO,
             previous_linear_velocity: Vec4::ZERO,
             previous_angular_velocity: Vec4::ZERO,
+            max_linear_speed: f32::MAX,
+            max_angular_speed: f32::MAX,
+            motion_properties_id: MotionPropertiesId::PRESET_DYNAMIC,
         }
     }
 
@@ -151,6 +195,79 @@ impl Motion {
             matrix.element_sdk(1, 1),
             matrix.element_sdk(2, 2),
         );
+    }
+
+    /// Set linear velocity, optionally applying the SDK speed-limit clip.
+    ///
+    /// With limits disabled this is the historical unchecked assignment, so
+    /// existing worlds stay bit-identical. With limits enabled, NaN components
+    /// reject the write (as the SDK's `hkResult` failure does) and magnitudes
+    /// above the cap are clipped with the `1 - 2*eps` idempotency margin.
+    pub fn set_linear_velocity_limited(&mut self, velocity: Vec4, limits_enabled: bool) -> bool {
+        if !limits_enabled {
+            self.linear_velocity = velocity;
+            return true;
+        }
+        if !velocity.x.is_finite() || !velocity.y.is_finite() || !velocity.z.is_finite() {
+            return false;
+        }
+        match clip_velocity_to_speed_limit(velocity, self.max_linear_speed) {
+            Some(clipped) => {
+                self.linear_velocity = clipped;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Set angular velocity with the same opt-in clipping semantics.
+    ///
+    /// The SDK stores angular velocity in motion space while this port stores
+    /// it in world space; the magnitude limit is rotation-invariant, so the
+    /// clip is equivalent.
+    pub fn set_angular_velocity_limited(&mut self, velocity: Vec4, limits_enabled: bool) -> bool {
+        if !limits_enabled {
+            self.angular_velocity = velocity;
+            return true;
+        }
+        if !velocity.x.is_finite() || !velocity.y.is_finite() || !velocity.z.is_finite() {
+            return false;
+        }
+        match clip_velocity_to_speed_limit(velocity, self.max_angular_speed) {
+            Some(clipped) => {
+                self.angular_velocity = clipped;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Record and optionally apply a motion-property template.
+    ///
+    /// This mirrors `hknpMotion::setMotionProperties`: the ID is always stored,
+    /// but when a limit changes the current velocity is re-submitted through
+    /// the clipping setter. With `limits_enabled == false` only the ID changes,
+    /// keeping default worlds untouched.
+    pub fn apply_motion_properties(
+        &mut self,
+        id: MotionPropertiesId,
+        properties: MotionProperties,
+        limits_enabled: bool,
+    ) {
+        self.motion_properties_id = id;
+        if !limits_enabled {
+            return;
+        }
+        if self.max_linear_speed != properties.max_linear_speed {
+            self.max_linear_speed = properties.max_linear_speed;
+            let velocity = self.linear_velocity;
+            self.set_linear_velocity_limited(velocity, true);
+        }
+        if self.max_angular_speed != properties.max_angular_speed {
+            self.max_angular_speed = properties.max_angular_speed;
+            let velocity = self.angular_velocity;
+            self.set_angular_velocity_limited(velocity, true);
+        }
     }
 
     /// Whether this motion is static.
@@ -334,5 +451,64 @@ mod tests {
         );
         infinite.apply_linear_impulse(Vec4::from_xyz(1.0, 0.0, 0.0));
         assert_eq!(infinite.linear_velocity, Vec4::ZERO);
+    }
+
+    #[test]
+    fn speed_limit_clips_axis_and_diagonal_velocities() {
+        let max = 4.0f32;
+        let axis = clip_velocity_to_speed_limit(Vec4::from_xyz(8.0, 0.0, 0.0), max).unwrap();
+        assert!((axis.length3() - max).abs() <= 3.0 * f32::EPSILON * max);
+        let diagonal = clip_velocity_to_speed_limit(Vec4::from_xyz(max, max, max), max).unwrap();
+        assert!((diagonal.length3() - max).abs() <= 3.0 * f32::EPSILON * max);
+    }
+
+    #[test]
+    fn speed_limit_clip_is_idempotent() {
+        let velocity = Vec4::from_xyz(3.0, -7.0, 2.0);
+        let clipped = clip_velocity_to_speed_limit(velocity, 1.0).unwrap();
+        let again = clip_velocity_to_speed_limit(clipped, 1.0).unwrap();
+        assert_eq!(clipped, again, "HNP-4050: second clip must be a no-op");
+    }
+
+    #[test]
+    fn speed_limit_rejects_nan_and_leaves_velocity_unchanged() {
+        let mut motion = Motion::new(
+            MotionType::Dynamic,
+            Vec4::ZERO,
+            Quat::IDENTITY,
+            Vec4::from_xyz(1.0, 0.0, 0.0),
+            Vec4::ZERO,
+            1.0,
+        );
+        motion.max_linear_speed = 2.0;
+        let nan = Vec4::from_xyz(f32::NAN, 0.0, 0.0);
+        assert!(!motion.set_linear_velocity_limited(nan, true));
+        assert_eq!(motion.linear_velocity, Vec4::from_xyz(1.0, 0.0, 0.0));
+        // Disabled path keeps the historical unchecked assignment.
+        assert!(motion.set_linear_velocity_limited(nan, false));
+        assert!(motion.linear_velocity.x.is_nan());
+    }
+
+    #[test]
+    fn applying_properties_reclips_current_velocity() {
+        let mut motion = Motion::new(
+            MotionType::Dynamic,
+            Vec4::ZERO,
+            Quat::IDENTITY,
+            Vec4::from_xyz(4.0, 0.0, 0.0),
+            Vec4::from_xyz(0.0, 4.0, 0.0),
+            1.0,
+        );
+        motion.apply_motion_properties(
+            MotionPropertiesId::PRESET_DYNAMIC,
+            MotionProperties::new(2.0, 2.0).unwrap(),
+            true,
+        );
+        assert!(motion.linear_velocity.length3() <= 2.0);
+        assert!(motion.angular_velocity.length3() <= 2.0);
+        assert_eq!(
+            motion.motion_properties_id,
+            MotionPropertiesId::PRESET_DYNAMIC
+        );
     }
 }

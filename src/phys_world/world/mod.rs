@@ -8,13 +8,16 @@ use std::sync::Arc;
 
 use crate::base_math::{DVec4, Mat3Ext, Transform, Vec4};
 use crate::base_thread::{TaskExecutor, ThreadPool, WorkStealingPool};
-use crate::phys_body::{Body, BodyManager, MaterialLibrary, Motion, MotionManager};
+use crate::phys_body::{
+    Body, BodyManager, MaterialLibrary, Motion, MotionManager, MotionProperties,
+    MotionPropertiesLibrary,
+};
 use crate::phys_collide::{
     BodyAabb, BroadPhase, BroadPhaseConfig, BroadPhaseScratch, CollisionFilter,
 };
 use crate::phys_shape::{Shape, ShapeMassCache};
 use crate::phys_solver::{Solver, SolverSettings};
-use crate::phys_types::{BodyId, MotionId, ShapeKey};
+use crate::phys_types::{BodyId, MotionId, MotionPropertiesId, ShapeKey};
 
 use crate::phys_world::cache::{ContactImpulseCache, GskCache, RestitutionCache};
 use crate::phys_world::constraint::JointSlot;
@@ -111,6 +114,8 @@ pub struct World {
     world_origin: DVec4,
     bodies: BodyManager,
     motions: MotionManager,
+    /// `hknpMotionPropertiesLibrary` speed-limit templates.
+    motion_properties: MotionPropertiesLibrary,
     broad_phase: BroadPhase,
     /// Reusable broad-phase buffers, so each step does not re-allocate the
     /// grid entries and candidate pair list.
@@ -196,6 +201,7 @@ impl fmt::Debug for World {
             .field("gravity", &self.gravity)
             .field("bodies", &self.bodies)
             .field("motions", &self.motions)
+            .field("motion_properties", &self.motion_properties)
             .field("broad_phase", &self.broad_phase)
             .field("joints", &self.joints)
             .field("joint_count", &self.joint_count)
@@ -269,6 +275,7 @@ impl World {
         Self {
             bodies: BodyManager::with_capacity(cinfo.body_buffer_capacity),
             motions: MotionManager::with_capacity(cinfo.motion_buffer_capacity),
+            motion_properties: MotionPropertiesLibrary::new(),
             broad_phase: BroadPhase::new(
                 BroadPhaseConfig::default().with_envelope_margin_cells(8.0),
             ),
@@ -319,6 +326,111 @@ impl World {
     /// The construction info used to create this world.
     pub fn cinfo(&self) -> &WorldCinfo {
         &self.cinfo
+    }
+
+    /// Resolve the motion driven by a body, following shared-motion groups.
+    fn motion_of_body(&self, body_id: BodyId) -> Option<MotionId> {
+        let body = self.bodies.get(body_id)?;
+        if body.motion_id == MotionId::PRESET_STATIC {
+            return None;
+        }
+        if let Some(index) = self.group_of_body.get(&body_id).copied() {
+            return Some(self.motion_groups[index].motion_id);
+        }
+        Some(body.motion_id)
+    }
+
+    /// The motion-property template library (`hknpMotionPropertiesLibrary` subset).
+    pub fn motion_properties_library(&self) -> &MotionPropertiesLibrary {
+        &self.motion_properties
+    }
+
+    /// Mutable access to the template library.
+    ///
+    /// SDK callers are warned that limit changes propagate at the next step;
+    /// [`World::step`] re-applies changed limits to all live motions then.
+    pub fn motion_properties_library_mut(&mut self) -> &mut MotionPropertiesLibrary {
+        &mut self.motion_properties
+    }
+
+    /// Resolve one template, returning `None` for unknown IDs.
+    pub fn motion_properties(&self, id: MotionPropertiesId) -> Option<MotionProperties> {
+        self.motion_properties
+            .contains(id)
+            .then(|| self.motion_properties.get(id))
+    }
+
+    /// Register a motion-property template and return its ID.
+    pub fn add_motion_properties(
+        &mut self,
+        properties: MotionProperties,
+    ) -> Option<MotionPropertiesId> {
+        self.motion_properties.add_entry(properties)
+    }
+
+    /// Update a template; changed limits take effect on the next step.
+    pub fn update_motion_properties(
+        &mut self,
+        id: MotionPropertiesId,
+        properties: MotionProperties,
+    ) -> bool {
+        self.motion_properties.update_entry(id, properties)
+    }
+
+    /// Apply a template's speed limits to one motion, if the opt-in is on.
+    fn apply_motion_properties_to_motion(
+        &mut self,
+        motion_id: MotionId,
+        id: MotionPropertiesId,
+    ) -> bool {
+        let properties = self.motion_properties.get(id);
+        if let Some(motion) = self.motions.get_mut(motion_id) {
+            motion.apply_motion_properties(id, properties, self.cinfo.enable_motion_speed_limit);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Re-apply templates to every live motion at step entry (`syncSpeedLimits`).
+    ///
+    /// This is a no-op when the opt-in is off or no template changed, so the
+    /// default pipeline remains bit-identical.
+    fn sync_motion_speed_limits(&mut self) {
+        if !self.cinfo.enable_motion_speed_limit {
+            return;
+        }
+        let pending: Vec<(MotionId, MotionPropertiesId)> = self
+            .motions
+            .iter()
+            .map(|(id, motion)| (id, motion.motion_properties_id))
+            .collect();
+        for (motion_id, id) in pending {
+            self.apply_motion_properties_to_motion(motion_id, id);
+        }
+    }
+
+    /// Assign a template to a body's motion (`hknpWorld::setBodyMotionProperties`).
+    ///
+    /// Shared-motion members all use the group's single motion. The ID is
+    /// recorded even when the opt-in is off, so enabling it later syncs on the
+    /// next step.
+    pub fn set_body_motion_properties(&mut self, body_id: BodyId, id: MotionPropertiesId) -> bool {
+        if !self.motion_properties.contains(id) {
+            return false;
+        }
+        let Some(motion_id) = self.motion_of_body(body_id) else {
+            return false;
+        };
+        self.apply_motion_properties_to_motion(motion_id, id)
+    }
+
+    /// The template ID currently assigned to a body's motion.
+    pub fn body_motion_properties_id(&self, body_id: BodyId) -> Option<MotionPropertiesId> {
+        let motion_id = self.motion_of_body(body_id)?;
+        self.motions
+            .get(motion_id)
+            .map(|motion| motion.motion_properties_id)
     }
 
     /// Attach a reusable worker pool for [`World::step_with_threads`].

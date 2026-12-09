@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::base_math::{DVec4, Mat3, PreciseTransform, Quat, QuatExt, Transform, Vec4, Vec4Ext};
 use crate::phys_body::{Body, BodyCinfo, Motion, world_inverse_inertia_from_mass_properties};
-use crate::phys_types::{BodyId, CollisionFlags, MotionId, MotionType};
+use crate::phys_types::{BodyId, CollisionFlags, MotionId, MotionPropertiesId, MotionType};
 
 use super::{MotionGroup, MotionMassUpdateMode, World};
 
@@ -50,6 +50,18 @@ impl World {
                 )
             }
         };
+
+        // The SDK finalizes a motion with `syncSpeedLimits` when a body is
+        // added. Do the same only when the opt-in is on, so default worlds keep
+        // their unlimited (`HK_REAL_HIGH`) velocities bit-for-bit.
+        if self.cinfo.enable_motion_speed_limit && motion_id != MotionId::PRESET_STATIC {
+            let id = if self.motion_properties.contains(cinfo.motion_properties_id) {
+                cinfo.motion_properties_id
+            } else {
+                MotionPropertiesId::PRESET_DYNAMIC
+            };
+            self.apply_motion_properties_to_motion(motion_id, id);
+        }
 
         if let Some(properties) = shape_properties {
             if motion_id != MotionId::PRESET_STATIC && cinfo.motion_type.is_dynamic() {
@@ -524,12 +536,15 @@ impl World {
         if body.is_static() {
             return false;
         }
-        let motion_id = body.motion_id;
+        let Some(motion_id) = self.motion_of_body(body_id) else {
+            return false;
+        };
         self.wake_if_dynamic(body_id);
+        let limits = self.cinfo.enable_motion_speed_limit;
         self.motions
             .get_mut(motion_id)
-            .map(|motion| motion.linear_velocity = velocity)
-            .is_some()
+            .map(|motion| motion.set_linear_velocity_limited(velocity, limits))
+            .unwrap_or(false)
     }
 
     /// Set a body's angular velocity (dynamic/keyframed motions only, world space).
@@ -540,12 +555,15 @@ impl World {
         if body.is_static() {
             return false;
         }
-        let motion_id = body.motion_id;
+        let Some(motion_id) = self.motion_of_body(body_id) else {
+            return false;
+        };
         self.wake_if_dynamic(body_id);
+        let limits = self.cinfo.enable_motion_speed_limit;
         self.motions
             .get_mut(motion_id)
-            .map(|motion| motion.angular_velocity = velocity)
-            .is_some()
+            .map(|motion| motion.set_angular_velocity_limited(velocity, limits))
+            .unwrap_or(false)
     }
 
     /// Switch a non-static body between `Dynamic` and `Keyframed` motion.
