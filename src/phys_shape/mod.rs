@@ -78,7 +78,7 @@ pub use capsule::CapsuleShape;
 pub use compound::{CompoundShape, ShapeInstance};
 pub use convex_hull::{ConvexHullBuildError, ConvexHullShape};
 pub use cylinder::CylinderShape;
-pub use height_field::HeightFieldShape;
+pub use height_field::{HeightFieldShape, QuadType};
 pub use mass::{
     CompressedMassProperties, MassConfig, MassDistribution, MassError, MassProperties,
     MassPropertiesTree, MassQuality, PackedUnitVector4, PackedVector3, ShapeCacheKey,

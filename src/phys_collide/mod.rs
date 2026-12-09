@@ -62,8 +62,8 @@ pub use manifold::{ContactPoint, Manifold};
 pub(crate) use narrowphase::collide_with_tolerance_cached;
 pub use narrowphase::{collide, collide_with_tolerance};
 pub use query::{
-    RayHit, ShapeKeyLayout, leaf_key_at_local_point, leaf_key_at_local_point_with_layout,
-    point_distance, ray_aabb, raycast, raycast_with_layout,
+    RayHit, ShapeKeyLayout, leaf_key::height_field_shape_keys, leaf_key_at_local_point,
+    leaf_key_at_local_point_with_layout, point_distance, ray_aabb, raycast, raycast_with_layout,
 };
 pub use shape_cast::{
     DEFAULT_SHAPE_CAST_TOLERANCE, ShapeCastHit, shape_cast, shape_cast_with_layout,

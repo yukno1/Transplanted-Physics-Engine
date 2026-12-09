@@ -233,7 +233,9 @@ fn collect_leaf_triangles(
 #[test]
 fn np_height_field_shape_unit_test_structural() {
     // Partial port of NpHeightFieldShapeUnitTest: samples/AABB/scale.
-    // Shape-key iteration and min/max range queries are not ported.
+    // The SDK min-max quad tree (m_boundingVolumeData/m_minMaxTree invMultiplier)
+    // is not ported; shape keys, region min/max and cell triangle indices are
+    // covered by the dedicated tests below.
     let heightfield = HeightFieldShape::new(
         3,
         3,
@@ -248,6 +250,199 @@ fn np_height_field_shape_unit_test_structural() {
     let aabb = heightfield.aabb();
     assert!(aabb.min.abs_diff_eq(Vec3A::ZERO, 0.0));
     assert!(aabb.max.abs_diff_eq(Vec3A::new(2.0, 8.0, 2.0), 0.0));
+}
+
+#[test]
+fn np_height_field_shape_test_shape_keys() {
+    // Port of NpHeightFieldShapeUnitTest::testShapeKeys (HNP-1187): resolutions
+    // 2..20 (covering powers of 2) must expose exactly (i-1)^2 * 2 valid keys,
+    // two sub-triangles per quad.
+    for i in 2..20 {
+        let shape =
+            HeightFieldShape::new(i, i, Vec4::ONE, vec![0.0; i * i]).expect("valid resolution");
+        let keys: Vec<_> =
+            proton::collide::query::leaf_key::height_field_shape_keys(&shape).collect();
+        assert_eq!(keys.len(), (i - 1) * (i - 1) * 2, "resolution {i}");
+        assert!(
+            keys.iter().all(|key| key.is_valid()),
+            "resolution {i} produced an invalid key"
+        );
+    }
+}
+
+#[test]
+fn np_height_field_shape_test_get_min_max_in_range() {
+    // Port of NpHeightFieldShapeUnitTest::testGetMinMaxInRange: every sub-
+    // rectangle of (2,2)/(5,2)/(2,5)/(5,5) grids must report the region's
+    // direct min/max scaled by scale.y, bitwise equal. The SDK answers from a
+    // min-max quad tree; the port scans the region and must agree exactly.
+    let deterministic_heights = |size_x: usize, size_z: usize| -> Vec<f32> {
+        // Deterministic stand-in for the original's Perlin noise: an LCG in
+        // [0, 3) with enough variety to exercise every region shape.
+        let mut state = 0x1234_5678u32;
+        (0..size_x * size_z)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 16) % 3000) as f32 / 1000.0
+            })
+            .collect()
+    };
+    let exhaustive = |size_x: usize, size_z: usize| {
+        let shape = HeightFieldShape::new(
+            size_x,
+            size_z,
+            Vec4::new(2.0, 2.0, 2.0, 1.0),
+            deterministic_heights(size_x, size_z),
+        )
+        .expect("valid grid");
+        let scale_y = shape.scale().y;
+        for num_samples_z in 1..=size_z {
+            for z_min in 0..=(size_z - num_samples_z) {
+                let z_max = z_min + num_samples_z - 1;
+                for num_samples_x in 1..=size_x {
+                    for x_min in 0..=(size_x - num_samples_x) {
+                        let x_max = x_min + num_samples_x - 1;
+                        let (shape_min, shape_max) =
+                            shape.get_min_max_in_region_inclusive(x_min, z_min, x_max, z_max);
+                        let mut geom_min = f32::INFINITY;
+                        let mut geom_max = f32::NEG_INFINITY;
+                        for z in z_min..=z_max {
+                            for x in x_min..=x_max {
+                                let height = shape.height(x, z);
+                                geom_min = geom_min.min(height);
+                                geom_max = geom_max.max(height);
+                            }
+                        }
+                        assert_eq!(
+                            shape_min,
+                            geom_min * scale_y,
+                            "({x_min}, {z_min}) -> ({x_max}, {z_max}) min"
+                        );
+                        assert_eq!(
+                            shape_max,
+                            geom_max * scale_y,
+                            "({x_min}, {z_min}) -> ({x_max}, {z_max}) max"
+                        );
+                    }
+                }
+            }
+        }
+    };
+    exhaustive(2, 2);
+    exhaustive(5, 2);
+    exhaustive(2, 5);
+    exhaustive(5, 5);
+}
+
+#[test]
+fn np_height_field_shape_test_cell_triangle_indices() {
+    // Port of NpHeightFieldShapeUnitTest::testCellTriangleIndices: the fixed
+    // index tables and the getLeafShapes vertex agreement (0.01 tolerance).
+    use proton::shape::QuadType;
+    let corners_of = |shape: &HeightFieldShape, indices: [usize; 3]| -> [Vec4; 3] {
+        let corners = [
+            shape.vertex(0, 0),
+            shape.vertex(1, 0),
+            shape.vertex(0, 1),
+            shape.vertex(1, 1),
+        ];
+        [
+            corners[indices[0]],
+            corners[indices[1]],
+            corners[indices[2]],
+        ]
+    };
+    let assert_close = |actual: &[Vec4; 3], expected: &[Vec4; 3], label: &str| {
+        for (a, e) in actual.iter().zip(expected.iter()) {
+            assert!(
+                (a.x - e.x).abs() <= 0.01 && (a.y - e.y).abs() <= 0.01 && (a.z - e.z).abs() <= 0.01,
+                "{label}: expected {e:?}, got {a:?}"
+            );
+        }
+    };
+
+    // FOLD_VERTICES_0_3 index table.
+    assert_eq!(
+        QuadType::FoldVertices03.cell_triangle_indices(0),
+        Some([0, 2, 3])
+    );
+    assert_eq!(
+        QuadType::FoldVertices03.cell_triangle_indices(1),
+        Some([3, 1, 0])
+    );
+    let flat03 =
+        HeightFieldShape::with_quad_type(2, 2, Vec4::ONE, vec![0.0; 4], QuadType::FoldVertices03)
+            .unwrap();
+    assert_close(
+        &flat03.cell_triangle_vertices(0, 0, 0).unwrap(),
+        &[
+            Vec4::from_xyz(0.0, 0.0, 0.0),
+            Vec4::from_xyz(0.0, 0.0, 1.0),
+            Vec4::from_xyz(1.0, 0.0, 1.0),
+        ],
+        "fold 0-3 triangle 0",
+    );
+    assert_close(
+        &flat03.cell_triangle_vertices(0, 0, 1).unwrap(),
+        &[
+            Vec4::from_xyz(1.0, 0.0, 1.0),
+            Vec4::from_xyz(1.0, 0.0, 0.0),
+            Vec4::from_xyz(0.0, 0.0, 0.0),
+        ],
+        "fold 0-3 triangle 1",
+    );
+
+    // FOLD_VERTICES_1_2 index table.
+    assert_eq!(
+        QuadType::FoldVertices12.cell_triangle_indices(0),
+        Some([0, 2, 1])
+    );
+    assert_eq!(
+        QuadType::FoldVertices12.cell_triangle_indices(1),
+        Some([3, 1, 2])
+    );
+    let flat12 =
+        HeightFieldShape::with_quad_type(2, 2, Vec4::ONE, vec![0.0; 4], QuadType::FoldVertices12)
+            .unwrap();
+    assert_close(
+        &flat12.cell_triangle_vertices(0, 0, 0).unwrap(),
+        &[
+            Vec4::from_xyz(0.0, 0.0, 0.0),
+            Vec4::from_xyz(0.0, 0.0, 1.0),
+            Vec4::from_xyz(1.0, 0.0, 0.0),
+        ],
+        "fold 1-2 triangle 0",
+    );
+    assert_close(
+        &flat12.cell_triangle_vertices(0, 0, 1).unwrap(),
+        &[
+            Vec4::from_xyz(1.0, 0.0, 1.0),
+            Vec4::from_xyz(1.0, 0.0, 0.0),
+            Vec4::from_xyz(0.0, 0.0, 1.0),
+        ],
+        "fold 1-2 triangle 1",
+    );
+
+    // The table helper must agree with the shape API for both folds.
+    for (quad_type, keys) in [
+        (QuadType::FoldVertices03, 2usize),
+        (QuadType::FoldVertices12, 2usize),
+    ] {
+        let shape =
+            HeightFieldShape::with_quad_type(2, 2, Vec4::ONE, vec![0.0; 4], quad_type).unwrap();
+        let all_keys: Vec<_> =
+            proton::collide::query::leaf_key::height_field_shape_keys(&shape).collect();
+        assert_eq!(all_keys.len(), keys);
+        for (sub_triangle, key) in all_keys.iter().enumerate() {
+            let table = quad_type.cell_triangle_indices(sub_triangle).unwrap();
+            assert_close(
+                &shape.cell_triangle_vertices(0, 0, sub_triangle).unwrap(),
+                &corners_of(&shape, table),
+                "table vs shape API",
+            );
+            assert!(key.is_valid());
+        }
+    }
 }
 
 #[test]

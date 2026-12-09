@@ -5,6 +5,17 @@
 //! `m_floatToIntScale`/`m_intToFloatScale`) with a bounding-volume structure per
 //! cell; this phase keeps the grid samples, the float scales and the derived
 //! AABB. The per-cell BVH and SDF queries live in `phys-collide` (Phase 7).
+//!
+//! Quad diagonal folding ([`QuadType`]) mirrors
+//! `hknpHeightFieldGeometry::QuadType`: corner 0 of a cell is `(x, z)`, corner 1
+//! is `(x+1, z)`, corner 2 is `(x, z+1)` and corner 3 is `(x+1, z+1)`. The
+//! default fold is `FOLD_VERTICES_0_3`, matching the diagonal this port has
+//! always used. One documented deviation: the raycast/leaf-key traversal keeps
+//! this port's original vertex order `(0,1,3)/(0,3,2)` for the default fold
+//! instead of the SDK's `(0,2,3)/(3,1,0)` winding, so default query results stay
+//! bitwise identical. The SDK min-max quad tree and its `invMultiplier` encoding
+//! are not ported; [`HeightFieldShape::get_min_max_in_region_inclusive`] scans
+//! the region directly (same result, no tree).
 
 use core::any::Any;
 
@@ -50,6 +61,38 @@ impl core::fmt::Display for HeightFieldError {
 
 impl std::error::Error for HeightFieldError {}
 
+/// Quad diagonal fold (`hknpHeightFieldGeometry::QuadType`).
+///
+/// Cell corners are numbered `0 = (x, z)`, `1 = (x+1, z)`, `2 = (x, z+1)`,
+/// `3 = (x+1, z+1)`; the fold selects which diagonal splits the quad into two
+/// triangles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuadType {
+    /// Diagonal connects corners 0 and 3; this port's default and the geometry
+    /// assumed by mass integration.
+    #[default]
+    FoldVertices03,
+    /// Diagonal connects corners 1 and 2 (`FOLD_VERTICES_1_2`).
+    FoldVertices12,
+}
+
+impl QuadType {
+    /// Local triangle corner indices for `sub_triangle` of a quad
+    /// (`hknpHeightFieldShapeUtils::getCellTriangleIndices`).
+    ///
+    /// Returns `None` when `sub_triangle >= 2`.
+    #[inline]
+    pub fn cell_triangle_indices(self, sub_triangle: usize) -> Option<[usize; 3]> {
+        match (self, sub_triangle) {
+            (Self::FoldVertices03, 0) => Some([0, 2, 3]),
+            (Self::FoldVertices03, 1) => Some([3, 1, 0]),
+            (Self::FoldVertices12, 0) => Some([0, 2, 1]),
+            (Self::FoldVertices12, 1) => Some([3, 1, 2]),
+            _ => None,
+        }
+    }
+}
+
 /// Height field grid (`hknpHeightFieldShape`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeightFieldShape {
@@ -58,6 +101,7 @@ pub struct HeightFieldShape {
     scale: Vec4,
     heights: Vec<f32>,
     aabb: Aabb,
+    quad_type: QuadType,
 }
 
 impl HeightFieldShape {
@@ -110,7 +154,22 @@ impl HeightFieldShape {
             scale,
             heights,
             aabb,
+            quad_type: QuadType::default(),
         })
+    }
+
+    /// Build a height field with an explicit quad fold
+    /// (`hknpHeightFieldShape` with a non-default `QuadType`).
+    pub fn with_quad_type(
+        int_size_x: usize,
+        int_size_z: usize,
+        scale: Vec4,
+        heights: Vec<f32>,
+        quad_type: QuadType,
+    ) -> Result<Self, HeightFieldError> {
+        let mut shape = Self::new(int_size_x, int_size_z, scale, heights)?;
+        shape.quad_type = quad_type;
+        Ok(shape)
     }
 
     /// Integer size along X (`m_intSizeX`).
@@ -155,6 +214,76 @@ impl HeightFieldShape {
             self.height(x, z) * self.scale.y,
             z as f32 * self.scale.z,
         )
+    }
+
+    /// Quad diagonal fold of this shape (`hknpHeightFieldShape` quad type).
+    #[inline]
+    pub fn quad_type(&self) -> QuadType {
+        self.quad_type
+    }
+
+    /// Inclusive sample min/max over a sub-rectangle, scaled to world Y
+    /// (`getMinMaxInRegionInclusive`).
+    ///
+    /// The SDK answers from a per-cell min-max quad tree; this port scans the
+    /// region directly, producing the same result without the tree.
+    ///
+    /// # Panics
+    /// Panics when the region is empty or out of range.
+    pub fn get_min_max_in_region_inclusive(
+        &self,
+        x_min: usize,
+        z_min: usize,
+        x_max: usize,
+        z_max: usize,
+    ) -> (f32, f32) {
+        assert!(
+            x_min <= x_max && z_min <= z_max,
+            "height field region corners must not be crossed"
+        );
+        assert!(
+            x_max < self.int_size_x && z_max < self.int_size_z,
+            "height field region out of range"
+        );
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        for z in z_min..=z_max {
+            let row = z * self.int_size_x;
+            for x in x_min..=x_max {
+                let height = self.heights[row + x];
+                min = min.min(height);
+                max = max.max(height);
+            }
+        }
+        (min * self.scale.y, max * self.scale.y)
+    }
+
+    /// World-space vertices of a cell's sub-triangle following
+    /// [`QuadType::cell_triangle_indices`] (`hknpHeightFieldShape::getLeafShapes`
+    /// triangle subset).
+    ///
+    /// Returns `None` when the cell or `sub_triangle` is out of range.
+    pub fn cell_triangle_vertices(
+        &self,
+        cell_x: usize,
+        cell_z: usize,
+        sub_triangle: usize,
+    ) -> Option<[Vec4; 3]> {
+        if cell_x + 1 >= self.int_size_x || cell_z + 1 >= self.int_size_z {
+            return None;
+        }
+        let indices = self.quad_type.cell_triangle_indices(sub_triangle)?;
+        let corners = [
+            self.vertex(cell_x, cell_z),
+            self.vertex(cell_x + 1, cell_z),
+            self.vertex(cell_x, cell_z + 1),
+            self.vertex(cell_x + 1, cell_z + 1),
+        ];
+        Some([
+            corners[indices[0]],
+            corners[indices[1]],
+            corners[indices[2]],
+        ])
     }
 }
 
@@ -289,5 +418,111 @@ mod tests {
                 .contains(ShapeFlags::IS_HEIGHT_FIELD_SHAPE)
         );
         assert_eq!(heightfield.volume(), None);
+    }
+
+    #[test]
+    fn cell_triangle_indices_match_sdk_table() {
+        // hknpHeightFieldShapeUtils::getCellTriangleIndices fixed tables.
+        assert_eq!(
+            QuadType::FoldVertices03.cell_triangle_indices(0),
+            Some([0, 2, 3])
+        );
+        assert_eq!(
+            QuadType::FoldVertices03.cell_triangle_indices(1),
+            Some([3, 1, 0])
+        );
+        assert_eq!(
+            QuadType::FoldVertices12.cell_triangle_indices(0),
+            Some([0, 2, 1])
+        );
+        assert_eq!(
+            QuadType::FoldVertices12.cell_triangle_indices(1),
+            Some([3, 1, 2])
+        );
+        assert_eq!(QuadType::FoldVertices03.cell_triangle_indices(2), None);
+    }
+
+    #[test]
+    fn cell_triangle_vertices_follow_the_fold() {
+        // 2x2 grid of zero heights, unit scale: corners 0..3 are
+        // (0,0),(1,0),(0,1),(1,1) on the XZ plane.
+        let flat = HeightFieldShape::new(2, 2, Vec4::ONE, vec![0.0; 4]).unwrap();
+        assert_eq!(flat.quad_type(), QuadType::FoldVertices03);
+        assert_eq!(
+            flat.cell_triangle_vertices(0, 0, 0).unwrap(),
+            [
+                Vec4::from_xyz(0.0, 0.0, 0.0),
+                Vec4::from_xyz(0.0, 0.0, 1.0),
+                Vec4::from_xyz(1.0, 0.0, 1.0),
+            ]
+        );
+        assert_eq!(
+            flat.cell_triangle_vertices(0, 0, 1).unwrap(),
+            [
+                Vec4::from_xyz(1.0, 0.0, 1.0),
+                Vec4::from_xyz(1.0, 0.0, 0.0),
+                Vec4::from_xyz(0.0, 0.0, 0.0),
+            ]
+        );
+
+        let folded = HeightFieldShape::with_quad_type(
+            2,
+            2,
+            Vec4::ONE,
+            vec![0.0; 4],
+            QuadType::FoldVertices12,
+        )
+        .unwrap();
+        assert_eq!(
+            folded.cell_triangle_vertices(0, 0, 0).unwrap(),
+            [
+                Vec4::from_xyz(0.0, 0.0, 0.0),
+                Vec4::from_xyz(0.0, 0.0, 1.0),
+                Vec4::from_xyz(1.0, 0.0, 0.0),
+            ]
+        );
+        assert_eq!(
+            folded.cell_triangle_vertices(0, 0, 1).unwrap(),
+            [
+                Vec4::from_xyz(1.0, 0.0, 1.0),
+                Vec4::from_xyz(1.0, 0.0, 0.0),
+                Vec4::from_xyz(0.0, 0.0, 1.0),
+            ]
+        );
+        assert!(flat.cell_triangle_vertices(1, 0, 0).is_none());
+        assert!(flat.cell_triangle_vertices(0, 0, 2).is_none());
+    }
+
+    #[test]
+    fn min_max_region_matches_direct_scan_bitwise() {
+        let heightfield = sample_grid().unwrap();
+        for z_min in 0..heightfield.int_size_z() {
+            for z_max in z_min..heightfield.int_size_z() {
+                for x_min in 0..heightfield.int_size_x() {
+                    for x_max in x_min..heightfield.int_size_x() {
+                        let (shape_min, shape_max) =
+                            heightfield.get_min_max_in_region_inclusive(x_min, z_min, x_max, z_max);
+                        let mut geom_min = f32::INFINITY;
+                        let mut geom_max = f32::NEG_INFINITY;
+                        for z in z_min..=z_max {
+                            for x in x_min..=x_max {
+                                let height = heightfield.height(x, z);
+                                geom_min = geom_min.min(height);
+                                geom_max = geom_max.max(height);
+                            }
+                        }
+                        assert_eq!(shape_min, geom_min * heightfield.scale().y);
+                        assert_eq!(shape_max, geom_max * heightfield.scale().y);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "height field region out of range")]
+    fn min_max_region_rejects_out_of_range() {
+        let heightfield = sample_grid().unwrap();
+        let _ = heightfield.get_min_max_in_region_inclusive(0, 0, 3, 0);
     }
 }

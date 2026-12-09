@@ -35,7 +35,7 @@ use glam::{Mat3, Vec3, Vec3A};
 use crate::base_math::{Aabb, Mat3Ext, Transform, Vec4Ext};
 use crate::phys_shape::{
     BoxShape, CapsuleShape, CompoundShape, ConvexHullShape, CylinderShape, HeightFieldShape,
-    MeshShape, Shape, SphereShape,
+    MeshShape, QuadType, Shape, SphereShape,
 };
 use crate::phys_types::{ShapeKey, ShapeKeyPath, ShapeType};
 
@@ -95,6 +95,24 @@ pub mod leaf_key {
             HEIGHT_FIELD,
             ((cell_z as u32) << 18) | ((cell_x as u32) << 1) | (sub_triangle as u32 & 1),
         )
+    }
+
+    /// Iterate every height-field leaf key in ascending local-key order
+    /// (`hknpShapeKeyIterator` subset).
+    ///
+    /// Each quad contributes exactly two sub-triangle keys; a grid of
+    /// `size_x × size_z` samples therefore yields
+    /// `(size_x - 1) * (size_z - 1) * 2` keys.
+    pub fn height_field_shape_keys(
+        shape: &crate::phys_shape::HeightFieldShape,
+    ) -> impl Iterator<Item = ShapeKey> {
+        let size_x = shape.int_size_x();
+        let size_z = shape.int_size_z();
+        (0..size_z.saturating_sub(1)).flat_map(move |cell_z| {
+            (0..size_x.saturating_sub(1)).flat_map(move |cell_x| {
+                (0..2).map(move |sub_triangle| height_field(cell_z, cell_x, sub_triangle))
+            })
+        })
     }
 
     /// Combine a compound child index with its nested leaf key.
@@ -858,8 +876,21 @@ fn height_field_leaf_key_at_local_point(
     let p10 = height_field.vertex(cell_x + 1, cell_z);
     let p01 = height_field.vertex(cell_x, cell_z + 1);
     let p11 = height_field.vertex(cell_x + 1, cell_z + 1);
+    let corners = [p00, p10, p01, p11];
+    // Corner index triplets per sub-triangle. The default fold keeps this
+    // port's original vertex order so existing keys and results stay bitwise
+    // identical; the 1-2 fold follows the SDK index table.
+    let quad_triangles = match height_field.quad_type() {
+        QuadType::FoldVertices03 => [([0usize, 1, 3], 0usize), ([0, 3, 2], 1usize)],
+        QuadType::FoldVertices12 => [([0usize, 2, 1], 0usize), ([3, 1, 2], 1usize)],
+    };
     let mut best: Option<(f32, usize)> = None;
-    for (points, sub_triangle) in [([p00, p10, p11], 0usize), ([p00, p11, p01], 1usize)] {
+    for (corner_indices, sub_triangle) in quad_triangles {
+        let points = [
+            corners[corner_indices[0]],
+            corners[corner_indices[1]],
+            corners[corner_indices[2]],
+        ];
         let closest = closest_point_on_triangle(local_point, points[0], points[1], points[2]);
         let distance_sq = (local_point - closest).length_squared3();
         if best.is_none_or(|(current, _)| distance_sq < current) {
@@ -1020,13 +1051,27 @@ fn raycast_height_field(
     }
 
     let mut best: Option<HeightFieldHit> = None;
+    // Corner index triplets per sub-triangle. The default fold keeps this
+    // port's original vertex order so existing hits stay bitwise identical;
+    // the 1-2 fold follows the SDK index table.
+    let quad_triangles = match heightfield.quad_type() {
+        QuadType::FoldVertices03 => [([0usize, 1, 3], 0usize), ([0, 3, 2], 1usize)],
+        QuadType::FoldVertices12 => [([0usize, 2, 1], 0usize), ([3, 1, 2], 1usize)],
+    };
     for z in cell_min_z..=cell_max_z {
         for x in cell_min_x..=cell_max_x {
-            let p00 = heightfield.vertex(x, z);
-            let p10 = heightfield.vertex(x + 1, z);
-            let p01 = heightfield.vertex(x, z + 1);
-            let p11 = heightfield.vertex(x + 1, z + 1);
-            for (points, sub) in [([p00, p10, p11], 0usize), ([p00, p11, p01], 1usize)] {
+            let corners = [
+                heightfield.vertex(x, z),
+                heightfield.vertex(x + 1, z),
+                heightfield.vertex(x, z + 1),
+                heightfield.vertex(x + 1, z + 1),
+            ];
+            for (corner_indices, sub) in quad_triangles {
+                let points = [
+                    corners[corner_indices[0]],
+                    corners[corner_indices[1]],
+                    corners[corner_indices[2]],
+                ];
                 let Some((t, normal)) = ray_triangle(
                     local_origin,
                     local_direction,
