@@ -7,6 +7,8 @@
 //!   QuickHull-style tie-breaking, lower-dimensional fallbacks, and an explicit
 //!   deterministic simplification subset (near-coplanar plane merging and
 //!   conservative vertex subset reduction).
+//! - [`inner_sphere`]: largest inscribed sphere of a convex polytope plane set
+//!   (`hkGeometryUtils::calculateInnerSphere` rolling-point subset).
 //! - [`weld`]: vertex welding with remaps, degenerate-triangle removal and
 //!   optional duplicate-triangle removal.
 //!
@@ -25,6 +27,7 @@
 //! bit-identical to C++ internal hull coordinates.
 
 pub mod convex_hull;
+pub mod inner_sphere;
 pub mod weld;
 
 pub use convex_hull::{
@@ -32,4 +35,5 @@ pub use convex_hull::{
     build_convex_hull, build_convex_hull_with_tolerance, merge_coplanar_planes,
     simplify_convex_hull,
 };
+pub use inner_sphere::{InnerSphereError, calculate_inner_sphere};
 pub use weld::{WeldError, WeldOptions, WeldResult, weld_vertices};

@@ -166,6 +166,29 @@ pub fn polytope_faces_into(shape: &dyn Shape, out: &mut Vec<ShapeFace>) -> bool 
     }
 }
 
+/// Build the [`crate::base_geometry::calculate_inner_sphere`] plane set of a convex
+/// shape from its polygon faces.
+///
+/// Each face becomes `plane = (outward_normal, -dot3(normal, first_vertex))`,
+/// matching the inward-test convention where a point is inside when
+/// `-(center·plane) >= 0`. Returns `None` for shapes without polygon faces
+/// (same precondition as [`polytope_faces`]).
+pub fn inner_sphere_planes(shape: &dyn Shape) -> Option<Vec<Vec4>> {
+    if !has_polytope_faces(shape) {
+        return None;
+    }
+    let faces = polytope_faces(shape)?;
+    Some(
+        faces
+            .iter()
+            .map(|face| {
+                let offset = face.normal.dot3(face.vertices[0]);
+                Vec4::new(face.normal.x, face.normal.y, face.normal.z, -offset)
+            })
+            .collect(),
+    )
+}
+
 /// Allocation-free check for whether [`polytope_faces`] would return faces.
 ///
 /// Callers that only want to reject face-less shapes cheaply (e.g. the
