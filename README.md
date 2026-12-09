@@ -884,6 +884,24 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 - `world_friction_cone_off/on` 两次同机采样为 0.038/0.041 → 0.034/0.028 ms/step；只记录本机数值，不做跨机器百分比承诺；不宣称与 C++ 或真实 `.hkx` 资产逐位等价。
 - 验证：`cargo test -j 1`（698 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略）、`clippy -D warnings` 零警告、release build、严格 `doc`、`bench --quick` 全绿；详见 `docs/performance-baseline.md` §35 与测试矩阵 S30。
 
+### 后续子集：法向冲量裁剪 opt-in（材质库联动，✅ 已完成，2026-12-08）
+
+交付（材质/求解器/行视图 5 个新增单测、`tests/impulse_clipping.rs` 4 个集成测试）：
+
+| 模块 | 内容 |
+|---|---|
+| `phys_body/material.rs` | 新增 `max_contact_impulse`（默认 `f32::MAX`）与 `fraction_of_clipped_impulse_to_apply`（默认 `1.0`），双边 `min` 组合，fraction 钳 `[0,1]` |
+| `phys_world/cinfo.rs` | `WorldCinfo::with_impulse_clipping` opt-in（默认关闭）；内部 `SolveOptions` 统一承载两个 opt-in 分支，公共求解器签名不变 |
+| `phys_solver/solver.rs` | `clip_normal_delta` 按 SDK select 语义裁剪每次迭代的法向增量：`delta > max` 时施加 `max × fraction` |
+| `phys_world/tasks.rs` / `world/step.rs` / `solver_data.rs` | 组合值贯通 prepared → constraint；`SolverBlockRow` 与 `SolverDataView` 可编辑，hook 修改在最终建行前生效 |
+
+决策与偏差：
+
+- SDK 裁剪的是每次迭代的**增量**冲量，不是累积法向冲量上限；默认材质与关闭开关均不进入裁剪分支，`GOLDEN_TRACE_30`、S1–S30、`glam_parity` 与 1/4 线程轨迹逐位不变。
+- 不移植 `ContactImpulseExceededEvents`、`m_clipMode` / `CLIP_ONE`、sticky `clipBelow`、64 字节 Jacobian 字节布局、原始指针直写、`×15` 量化或 SDK 近似除法；immediate contact 使用默认哨兵值。
+- `world_impulse_clipping_off/on` 两次同机采样为 0.036/0.041 → 0.039/0.045 ms/step；开启后接触状态改变，只记录本机数值，不承诺跨机器百分比；不宣称与 C++ 或真实 `.hkx` 资产逐位等价。
+- 验证：`cargo test -j 1`（703 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略）、`clippy -D warnings` 零警告、release build、严格 `doc`、`bench --quick` 全绿；详见 `docs/performance-baseline.md` §36 与测试矩阵 S31。
+
 ---
 
 ## 5. 关键技术难点与对策
@@ -949,6 +967,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 | 多点接触 warm start | `ContactImpulseCache::match_session` 整步一对一匹配：每个缓存行最多被一个当前行消费，平局按插入序、未命中冷启动；修正器 → 回放 → hook → restitution 时序不变，block-stream immediate contact 不回放；仍是几何特征匹配而非 SDK 顶点 ID，不宣称与 C++/真实资产逐位等价 |
 | 形状级面缓存 | `ShapeFaceCacheSnapshot` 每步按 `(shape Arc, body version)` 去重枚举 `ShapeFace`，face-clip 命中时直接复用；默认关闭，未命中回退 scratch 路径，裁剪/缩减与面值不变；不跨步持久、不移植 SDK 面缓存内部，不宣称与 C++/真实资产逐位等价 |
 | 圆形摩擦锥（两切向） | `WorldCinfo::with_circular_friction_cone` opt-in（默认关闭）；`clamp_tangent_pair_circular` 按组合范数投影两切向冲量，fraction 保持 `[0,1]` 静摩擦反馈；默认盒式路径逐位不变；不移植角摩擦乘子、速度级切换、`contactRadius` 重要性分割或 SDK 近似除法，不宣称与 C++/真实资产逐位等价 |
+| 法向冲量裁剪 | `WorldCinfo::with_impulse_clipping` opt-in（默认关闭）；`Material` 的两个字段按双边 `min` 组合，`clip_normal_delta` 按 SDK select 语义裁剪每次迭代的法向增量；`SolverBlockRow` / `SolverDataView` 可编辑，默认路径逐位不变；不移植事件、clip mode、sticky、字节布局或近似除法，不宣称与 C++/真实资产逐位等价 |
 
 ---
 
@@ -1001,7 +1020,7 @@ CI：当前**未配置**（仓库内无 `.github/`），上述检查需在本地
 - [x] Phase 6：`phys-body` + `phys-world` —— Body/BodyCinfo/BodyManager、Motion/MotionManager、WorldCinfo/World 与单线程运动学 step 骨架完成，18 + 10 个单元测试
 - [x] Phase 7：`phys-collide` —— 网格宽相、GJK 最近点/相交、EPA 穿透、单点凸-凸流形与 sphere-sphere 解析特化完成，22 个单元测试
 - [x] Phase 8：`phys-solver` + 完整步进 —— 顺序脉冲接触求解器与 gravity→collide→solve→integrate 管线完成，5 + 13 个单元测试
-- [x] Phase 9：测试与验证（Rust 侧）—— 41 个原版 UnitTest 矩阵（7 Ported / 5 Partial / 29 Blocked）、19 个集成测试、确定性 trace、无依赖基准 harness 完成；C++ 黄金基准待原版 SDK 可构建
+- [x] Phase 9：测试与验证（Rust 侧）—— 41 个原版 UnitTest 矩阵（7 Ported / 10 Partial / 24 Blocked）、19 个集成测试、确定性 trace、无依赖基准 harness 完成；C++ 黄金基准待原版 SDK 可构建
 - [x] Phase 10（可交付子集）：并行窄相 + `step_with_threads`、HFF + Tagfile 容器解析、WorldHash 完成
 - [x] Phase 10（后续子集，2026-11-12）：约束/joint 系统（BallSocket/Hinge/Fixed + 世界接入）、查询系统（world raycast / closest point）与铰链 limits/motors 完成
 - [x] Phase 11（约束/joint + 查询系统，2026-11-16）：Ragdoll cone/twist、Prismatic、StiffSpring、PointToPlane 关节与约束碰撞屏蔽、body↔constraint 映射；shape cast（凸-凸 conservative advancement + mesh/height field/compound 目标）、mesh/height field/compound raycast、`QueryFilter`、`closest_points_to_shape`、AABB 查询完成
@@ -1055,13 +1074,14 @@ CI：当前**未配置**（仓库内无 `.github/`），上述检查需在本地
 - [x] 后续子集（多点接触逐点 warm-start 匹配，2026-12-07）：`ContactImpulseCache::match_session` 整步一对一回放，修正器 → 回放 → hook → restitution 三趟保持原时序；新增 5 个核心单测与集成测试 `tests/multipoint_warm_starting.rs`（4 点回放上界、堆叠稳定、run-vs-run 与 1/4 线程逐位一致、传送剪枝）；`GOLDEN_TRACE_30` 不变，`cargo test -j 1` 全绿，详见 `docs/performance-baseline.md` §33 与测试矩阵 S28
 - [x] 后续子集（形状级面缓存，2026-12-08）：`WorldCinfo::with_shape_face_cache` opt-in，按 `(shape Arc, body version)` 每步去重枚举 `ShapeFace` 并供 face-clip 复用；未命中回退 scratch 路径，默认路径零改动；新增 4 个缓存单测、1 个面缓存逐位对照单测与集成测试 `tests/shape_face_cache.rs` 5 个（共享形状去重、启用/关闭与 1/4 线程逐位一致、形状替换）；`GOLDEN_TRACE_30` 与 S1–S28 不变，`cargo test -j 1` 全绿，详见 `docs/performance-baseline.md` §34 与测试矩阵 S29
 - [x] 后续子集（圆形摩擦锥两切向 opt-in，2026-12-08）：`WorldCinfo::with_circular_friction_cone` 默认关闭；`clamp_tangent_pair_circular` 按组合范数投影两切向冲量，求解器新增 crate-private 圆锥入口，建行/warm-start/并行路径同步透传；新增 3 个求解器单测与 `tests/material_library.rs` 2 个集成测试（斜向滑移行为差异、1/4 线程逐位一致）；`GOLDEN_TRACE_30` 与 S1–S29 不变，`cargo test -j 1` 全绿，详见 `docs/performance-baseline.md` §35 与测试矩阵 S30
-- [ ] 后续：packfile 正文仍需外部 `hkCompatFormats.dll` 或等效转换器（源码分发内无解析器），真实 `.hkx` 资产与 DLL 转换结果等价性未验证；真实 VDB 流/可视化、`hknpSolverData` 字节布局/Jacobian 原始指针直写（本阶段仅确定性行视图与 immediate contact 子集）、`RayCasting` 独立刚体路线（SDK 无此类）仍未移植；形状质量属性附加信号与完整 `hknpMassDistribution` 仍缺真实资产 golden 校验；SDK 二进制 `hknpShapeKey` 位布局已做 opt-in 子集（无 mesh section/LOD、mask 与真实资产等价），GSK 局部 witness 缓存已 opt-in（§28），顶点 ID/dimAb/linear cast 续跑与 `hkgpConvexHull` 布尔运算未移植（`hkgpConvexHull` 简化仅做确定性子集）；C++ 黄金轨迹仍未验证，本子集不宣称与 C++ 或真实资产逐位等价。SIMD 路线：已评估不采用自研 SIMD 后端，数学层依赖 glam（x86_64 上内部 SSE2），仅个别 Ext 辅助被基准证明为热点且过 `glam_parity` 位级门后再局部优化（见 `docs/performance-baseline.md` §11）
+- [x] 后续子集（法向冲量裁剪 opt-in，2026-12-08）：`WorldCinfo::with_impulse_clipping` 默认关闭；`Material` 新增 `max_contact_impulse` / `fraction_of_clipped_impulse_to_apply`（双边 `min` 组合），内部 `SolveOptions` 统一两个 opt-in 分支，`clip_normal_delta` 按 SDK select 语义裁剪每次迭代的法向增量；新增 5 个单测与 `tests/impulse_clipping.rs` 4 个集成测试（关闭逐位、行为差异、1/4 线程逐位、block hook 编辑）；`GOLDEN_TRACE_30` 与 S1–S30 不变，`cargo test -j 1` 全绿，详见 `docs/performance-baseline.md` §36 与测试矩阵 S31
+- [ ] 后续：packfile 正文仍需外部 `hkCompatFormats.dll` 或等效转换器（源码分发内无解析器），真实 `.hkx` 资产与 DLL 转换结果等价性未验证；真实 VDB 流/可视化、`hknpSolverData` 字节布局/Jacobian 原始指针直写（本阶段仅确定性行视图与 immediate contact 子集；`m_normal.w` 语义裁剪已由 §36 opt-in 提供）、`RayCasting` 独立刚体路线（SDK 无此类）仍未移植；形状质量属性附加信号与完整 `hknpMassDistribution` 仍缺真实资产 golden 校验；SDK 二进制 `hknpShapeKey` 位布局已做 opt-in 子集（无 mesh section/LOD、mask 与真实资产等价），GSK 局部 witness 缓存已 opt-in（§28），顶点 ID/dimAb/linear cast 续跑与 `hkgpConvexHull` 布尔运算未移植（`hkgpConvexHull` 简化仅做确定性子集）；C++ 黄金轨迹仍未验证，本子集不宣称与 C++ 或真实资产逐位等价。SIMD 路线：已评估不采用自研 SIMD 后端，数学层依赖 glam（x86_64 上内部 SSE2），仅个别 Ext 辅助被基准证明为热点且过 `glam_parity` 位级门后再局部优化（见 `docs/performance-baseline.md` §11）
 
 仓库现状（2026-11-25）：
 
 - 工具链：`rustc 1.102.0-nightly`（性能基线采集版本；README 快速开始仍以 MSRV 1.85 为准）；manifest `rust-version = "1.85"`、`edition = "2024"`
 - 命名迁移（2026-11-16 完成）：门面 crate 位于根并改名 `proton-engine`（lib 名 `proton`）；14 个模块目录与代码引用由 `hk-*` / `hknp-*` 改为 `base-*` / `phys-*`（2026-11-24 起不再有子 crate manifest）（`hk_types → base_types` 等），C++ 符号名（`hknpWorld`、`hkVector4f`、`HK_ASSERT` 等）保持不变；clippy 与全量测试通过
-- git：Phase 12/13/14/15 均已提交（`faf2ce5 CharacterControl`）；Phase 16 为 `37497d6`（hkx 对象加载子集）、Phase 17 为 `a8873e2`（generic Value 树桥接物理对象）、compendium 为 `f2ce9d8`、2014 legacy tagfile 为 `504dfff`、Ragdoll 调度层为 `728e672`、Ragdoll 状态机为 `f24ab05`、penetration utility 为 `d70f86d`、约束松弛/at-rest 为 `31eed77`、hkx 嗅探/patching 为 `1357eab`、Climbing/trigger 为 `381d0c2`、CharacterControl listener/phantom 为 `0cc9743`、Ragdoll 扩展余项为 `4914e50`；hkx packfile 适配 + 函数/type-change patching 为 `5478d25`、Ragdoll 细节补齐为 `74b7217`、Ragdoll 深度补齐为 `93fde26`、质量属性后续边界为 `742210e`、CharacterControl 剩余项为 `d114a1a`；CharacterControl 补齐与余项已提交（`ec8d120`、`c501758`）；base-geometry 补齐已提交（`ae4a916`）；查询精度补齐已提交（`0e54310`）；大世界与位级对齐已提交（`84421d0`）；性能与 SIMD 阶段已提交（`eaf28f1`），单 crate 化已提交（`80b874b`）；多线程仿真调度阶段已提交（`f3f823e`）；调度器深化阶段已提交（`0a75687`）；阶段级并行扩展已提交（`b26d45a`）；宽相数据布局/radix sort/增量宽相四步/路径统计见 `docs/performance-baseline.md` §13–§20；world 模块拆分为 `133c9c3`；多点接触流形为 `5fa76ca`/`8dc9426`/`1a1d785`；缩放凸形状为 `95cdf63`；多点接触逐点 warm-start 匹配为 `bed0af2`；形状级面缓存为 `cdde877`；圆形摩擦锥见最近一次提交
+- git：Phase 12/13/14/15 均已提交（`faf2ce5 CharacterControl`）；Phase 16 为 `37497d6`（hkx 对象加载子集）、Phase 17 为 `a8873e2`（generic Value 树桥接物理对象）、compendium 为 `f2ce9d8`、2014 legacy tagfile 为 `504dfff`、Ragdoll 调度层为 `728e672`、Ragdoll 状态机为 `f24ab05`、penetration utility 为 `d70f86d`、约束松弛/at-rest 为 `31eed77`、hkx 嗅探/patching 为 `1357eab`、Climbing/trigger 为 `381d0c2`、CharacterControl listener/phantom 为 `0cc9743`、Ragdoll 扩展余项为 `4914e50`；hkx packfile 适配 + 函数/type-change patching 为 `5478d25`、Ragdoll 细节补齐为 `74b7217`、Ragdoll 深度补齐为 `93fde26`、质量属性后续边界为 `742210e`、CharacterControl 剩余项为 `d114a1a`；CharacterControl 补齐与余项已提交（`ec8d120`、`c501758`）；base-geometry 补齐已提交（`ae4a916`）；查询精度补齐已提交（`0e54310`）；大世界与位级对齐已提交（`84421d0`）；性能与 SIMD 阶段已提交（`eaf28f1`），单 crate 化已提交（`80b874b`）；多线程仿真调度阶段已提交（`f3f823e`）；调度器深化阶段已提交（`0a75687`）；阶段级并行扩展已提交（`b26d45a`）；宽相数据布局/radix sort/增量宽相四步/路径统计见 `docs/performance-baseline.md` §13–§20；world 模块拆分为 `133c9c3`；多点接触流形为 `5fa76ca`/`8dc9426`/`1a1d785`；缩放凸形状为 `95cdf63`；多点接触逐点 warm-start 匹配为 `bed0af2`；形状级面缓存为 `cdde877`；圆形摩擦锥为 `9ea14fa`；法向冲量裁剪见最近一次提交
 - 外部依赖：0
 
 ## 9. 文档

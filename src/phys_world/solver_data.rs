@@ -176,6 +176,10 @@ pub struct SolverBlockRow {
     pub tangent_impulse_2: f32,
     pub restitution_velocity: f32,
     pub friction_scale: f32,
+    /// Per-iteration normal impulse increment cap; `f32::MAX` disables it.
+    pub max_contact_impulse: f32,
+    /// Applied fraction of the cap once an increment is clipped.
+    pub fraction_of_clipped_impulse_to_apply: f32,
     pub flags: SolverRowFlags,
     pub group: usize,
     pub point: usize,
@@ -256,6 +260,9 @@ impl SolverBlockStream {
                         tangent_impulse_2: point.tangent_impulse_2,
                         restitution_velocity: point.restitution_velocity,
                         friction_scale: point.friction_scale,
+                        max_contact_impulse: point.max_contact_impulse,
+                        fraction_of_clipped_impulse_to_apply: point
+                            .fraction_of_clipped_impulse_to_apply,
                         flags: SolverRowFlags::default(),
                         group: group_index,
                         point: point_index,
@@ -397,6 +404,8 @@ impl SolverBlockStream {
                     tangent_impulse_2: desc.tangent_impulse_2,
                     restitution_velocity: desc.restitution_velocity,
                     friction_scale: desc.friction_scale,
+                    max_contact_impulse: f32::MAX,
+                    fraction_of_clipped_impulse_to_apply: 1.0,
                     flags: SolverRowFlags::IMMEDIATE,
                     group,
                     point: point_index,
@@ -415,6 +424,8 @@ impl SolverBlockStream {
                 tangent_impulse_2: desc.tangent_impulse_2,
                 restitution_velocity: desc.restitution_velocity,
                 friction_scale: desc.friction_scale,
+                max_contact_impulse: f32::MAX,
+                fraction_of_clipped_impulse_to_apply: 1.0,
             });
         }
         self.group_offsets.push(self.len);
@@ -457,6 +468,9 @@ impl SolverBlockStream {
                 target.tangent_impulse_2 = row.tangent_impulse_2;
                 target.restitution_velocity = row.restitution_velocity;
                 target.friction_scale = row.friction_scale;
+                target.max_contact_impulse = row.max_contact_impulse;
+                target.fraction_of_clipped_impulse_to_apply =
+                    row.fraction_of_clipped_impulse_to_apply;
             }
         }
         for group in &self.immediate_groups {
@@ -491,6 +505,10 @@ pub struct SolverDataView<'a> {
     pub tangent_impulse_1: &'a mut f32,
     /// Cached second tangent impulse.
     pub tangent_impulse_2: &'a mut f32,
+    /// Per-iteration normal impulse increment cap (solver-side only).
+    pub max_contact_impulse: &'a mut f32,
+    /// Applied fraction of the cap once an increment is clipped.
+    pub fraction_of_clipped_impulse_to_apply: &'a mut f32,
 }
 
 impl SolverDataView<'_> {
@@ -602,6 +620,14 @@ mod tests {
         }
     }
 
+    struct SetImpulseClip(f32, f32);
+    impl SolverDataHook for SetImpulseClip {
+        fn modify(&self, view: &mut SolverDataView<'_>) {
+            *view.max_contact_impulse = self.0;
+            *view.fraction_of_clipped_impulse_to_apply = self.1;
+        }
+    }
+
     #[test]
     fn registry_applies_in_order_and_clamps() {
         let registry = SolverDataHookRegistry::default();
@@ -615,6 +641,8 @@ mod tests {
         let mut normal_impulse = 2.0f32;
         let mut tangent_impulse_1 = 4.0f32;
         let mut tangent_impulse_2 = -4.0f32;
+        let mut max_contact_impulse = f32::MAX;
+        let mut fraction_of_clipped_impulse_to_apply = 1.0f32;
         let mut view = SolverDataView {
             body_a: BodyId::new(1),
             body_b: BodyId::new(2),
@@ -626,6 +654,8 @@ mod tests {
             normal_impulse: &mut normal_impulse,
             tangent_impulse_1: &mut tangent_impulse_1,
             tangent_impulse_2: &mut tangent_impulse_2,
+            max_contact_impulse: &mut max_contact_impulse,
+            fraction_of_clipped_impulse_to_apply: &mut fraction_of_clipped_impulse_to_apply,
         };
         hooks[0].modify(&mut view);
         assert_eq!(normal_impulse, 4.0);
@@ -633,6 +663,40 @@ mod tests {
         assert_eq!(tangent_impulse_2, -2.0);
         assert!(registry.unregister(id));
         assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn solver_view_exposes_impulse_clipping_fields() {
+        let registry = SolverDataHookRegistry::default();
+        registry.register(Arc::new(SetImpulseClip(0.5, 0.25)));
+        let hooks = registry.snapshot();
+        let mut normal = Vec4::Y;
+        let mut tangent_1 = Vec4::X;
+        let mut tangent_2 = Vec4::Z;
+        let mut penetration = 0.1;
+        let mut friction = 0.5;
+        let mut normal_impulse = 1.0f32;
+        let mut tangent_impulse_1 = 0.0f32;
+        let mut tangent_impulse_2 = 0.0f32;
+        let mut max_contact_impulse = f32::MAX;
+        let mut fraction_of_clipped_impulse_to_apply = 1.0f32;
+        let mut view = SolverDataView {
+            body_a: BodyId::new(1),
+            body_b: BodyId::new(2),
+            normal: &mut normal,
+            tangent_1: &mut tangent_1,
+            tangent_2: &mut tangent_2,
+            penetration: &mut penetration,
+            friction: &mut friction,
+            normal_impulse: &mut normal_impulse,
+            tangent_impulse_1: &mut tangent_impulse_1,
+            tangent_impulse_2: &mut tangent_impulse_2,
+            max_contact_impulse: &mut max_contact_impulse,
+            fraction_of_clipped_impulse_to_apply: &mut fraction_of_clipped_impulse_to_apply,
+        };
+        hooks[0].modify(&mut view);
+        assert_eq!(max_contact_impulse, 0.5);
+        assert_eq!(fraction_of_clipped_impulse_to_apply, 0.25);
     }
 
     fn prepared_group(body_id: u64, points: usize) -> PreparedContactRowGroup {
@@ -649,6 +713,8 @@ mod tests {
                 tangent_impulse_2: 0.0,
                 restitution_velocity: 0.0,
                 friction_scale: 1.0,
+                max_contact_impulse: f32::MAX,
+                fraction_of_clipped_impulse_to_apply: 1.0,
             })
             .collect();
         PreparedContactRowGroup {
@@ -699,13 +765,21 @@ mod tests {
             row.friction = 0.9;
             row.normal_impulse = 3.0;
             row.tangent_impulse_1 = 1.5;
+            row.max_contact_impulse = 0.25;
+            row.fraction_of_clipped_impulse_to_apply = 0.5;
         }
 
         stream.write_back(&mut prepared);
         assert_eq!(prepared[0].points[1].friction, 0.9);
         assert_eq!(prepared[0].points[1].normal_impulse, 3.0);
         assert_eq!(prepared[0].points[1].tangent_impulse_1, 1.5);
+        assert_eq!(prepared[0].points[1].max_contact_impulse, 0.25);
+        assert_eq!(
+            prepared[0].points[1].fraction_of_clipped_impulse_to_apply,
+            0.5
+        );
         assert_eq!(prepared[0].points[0].friction, 0.5);
+        assert_eq!(prepared[0].points[0].max_contact_impulse, f32::MAX);
     }
 
     #[test]

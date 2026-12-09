@@ -71,6 +71,11 @@ pub struct WorldCinfo {
     /// angular friction multiplier and velocity-level static/dynamic switch
     /// remain outside this subset.
     pub enable_circular_friction_cone: bool,
+    /// Whether each solver iteration's normal impulse increment is clipped to
+    /// the combined material cap (default false). Disabled by default so
+    /// every existing trajectory stays bit-identical; only the semantic
+    /// subset is ported, not SDK clip modes or impulse-exceeded events.
+    pub enable_impulse_clipping: bool,
     /// Leaf shape-key encoding used by world queries and automatic trigger
     /// events (default [`ShapeKeyLayout::Portable`]). SDK-style left-aligned
     /// keys are opt-in and never affect collision/solver numerics.
@@ -179,6 +184,7 @@ impl Default for WorldCinfo {
             enable_gsk_warm_start: false,
             enable_shape_face_cache: false,
             enable_circular_friction_cone: false,
+            enable_impulse_clipping: false,
             shape_key_layout: ShapeKeyLayout::Portable,
             enable_solver_block_stream: false,
             raise_trigger_updated_events: false,
@@ -300,6 +306,13 @@ impl WorldCinfo {
         self
     }
 
+    /// Enable or disable per-iteration normal impulse clipping.
+    #[must_use]
+    pub fn with_impulse_clipping(mut self, enabled: bool) -> Self {
+        self.enable_impulse_clipping = enabled;
+        self
+    }
+
     /// Select the leaf shape-key layout emitted by queries and trigger events.
     #[must_use]
     pub fn with_shape_key_layout(mut self, layout: ShapeKeyLayout) -> Self {
@@ -360,6 +373,7 @@ mod tests {
         assert!(!cinfo.enable_gsk_warm_start);
         assert!(!cinfo.enable_shape_face_cache);
         assert!(!cinfo.enable_circular_friction_cone);
+        assert!(!cinfo.enable_impulse_clipping);
         assert_eq!(cinfo.shape_key_layout, ShapeKeyLayout::Portable);
         assert!(!cinfo.enable_solver_block_stream);
         assert!(!cinfo.raise_trigger_updated_events);
@@ -383,6 +397,7 @@ mod tests {
             .with_gsk_warm_start(true)
             .with_shape_face_cache(true)
             .with_circular_friction_cone(true)
+            .with_impulse_clipping(true)
             .with_sdk_shape_keys()
             .with_solver_block_stream(true)
             .with_raise_trigger_updated_events(true);
@@ -400,6 +415,7 @@ mod tests {
         assert!(cinfo.enable_gsk_warm_start);
         assert!(cinfo.enable_shape_face_cache);
         assert!(cinfo.enable_circular_friction_cone);
+        assert!(cinfo.enable_impulse_clipping);
         assert_eq!(cinfo.shape_key_layout, ShapeKeyLayout::SdkBits);
         assert!(cinfo.enable_solver_block_stream);
         assert!(cinfo.raise_trigger_updated_events);

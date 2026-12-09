@@ -7,8 +7,8 @@ use crate::base_math::{Mat3, Vec4, Vec4Ext};
 use crate::phys_body::Material;
 use crate::phys_body::Motion;
 use crate::phys_body::material::{
-    combined_dynamic_friction, combined_restitution, combined_welding_tolerance,
-    static_friction_extra,
+    combined_clipped_impulse_fraction, combined_dynamic_friction, combined_max_contact_impulse,
+    combined_restitution, combined_welding_tolerance, static_friction_extra,
 };
 use crate::phys_collide::BroadPhaseRunStats;
 use crate::phys_collide::welding::{
@@ -16,7 +16,8 @@ use crate::phys_collide::welding::{
 };
 use crate::phys_shape::convex_radius_of;
 use crate::phys_solver::{
-    ContactConstraint, ContactImpulse, JointConstraint, JointImpulse, SolverBody, contact_tangents,
+    ContactConstraint, ContactImpulse, JointConstraint, JointImpulse, SolveOptions, SolverBody,
+    contact_tangents,
 };
 use crate::phys_types::{BodyId, MaterialId, MotionId};
 use crate::phys_world::cache::{CachedContactState, ContactKey, RestitutionVelocities};
@@ -263,6 +264,17 @@ impl World {
                 &self.material_library.get(material_a),
                 &self.material_library.get(material_b),
             );
+            let (max_contact_impulse, fraction_of_clipped_impulse_to_apply) =
+                if self.cinfo.enable_impulse_clipping {
+                    let material_a = self.material_library.get(material_a);
+                    let material_b = self.material_library.get(material_b);
+                    (
+                        combined_max_contact_impulse(&material_a, &material_b),
+                        combined_clipped_impulse_fraction(&material_a, &material_b),
+                    )
+                } else {
+                    (f32::MAX, 1.0)
+                };
 
             // Restitution check state (`checkContactsForRestitution`). A pair
             // with zero combined restitution skips everything, including the
@@ -374,6 +386,8 @@ impl World {
                     tangent_impulse_2: 0.0,
                     restitution_velocity: 0.0,
                     friction_scale: 1.0,
+                    max_contact_impulse,
+                    fraction_of_clipped_impulse_to_apply,
                 });
             }
 
@@ -426,6 +440,9 @@ impl World {
                     normal_impulse: &mut point.normal_impulse,
                     tangent_impulse_1: &mut point.tangent_impulse_1,
                     tangent_impulse_2: &mut point.tangent_impulse_2,
+                    max_contact_impulse: &mut point.max_contact_impulse,
+                    fraction_of_clipped_impulse_to_apply: &mut point
+                        .fraction_of_clipped_impulse_to_apply,
                 };
                 for hook in hooks {
                     hook.modify(&mut view);
@@ -678,6 +695,10 @@ impl World {
             stream.write_back(&mut prepared);
         }
         let circular_cone = self.cinfo.enable_circular_friction_cone;
+        let solve_options = SolveOptions {
+            circular_cone,
+            impulse_clipping: self.cinfo.enable_impulse_clipping,
+        };
         let (constraints, contact_keys, mut contact_impulses, post_collide_events) =
             if parallel_contact_rows {
                 build_contact_rows_stage(&prepared, dispatch, circular_cone)
@@ -812,7 +833,7 @@ impl World {
             &islands,
             delta_time,
             dispatch,
-            circular_cone,
+            solve_options,
         );
         let mut friction_fractions = vec![0.0f32; constraints.len()];
         for result in results {

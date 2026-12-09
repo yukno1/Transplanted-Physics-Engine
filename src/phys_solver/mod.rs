@@ -41,8 +41,8 @@ pub use constraint::{
     PrismaticMotor, RagdollJoint, SixDofJoint, SpringJoint, WheelDrive, WheelJoint,
     WheelSuspension,
 };
-pub(crate) use solver::clamp_tangent_pair_circular;
 pub use solver::{
     ContactConstraint, ContactImpulse, Solver, SolverBody, SolverSettings, SolverStats,
     contact_tangents,
 };
+pub(crate) use solver::{SolveOptions, clamp_tangent_pair_circular};

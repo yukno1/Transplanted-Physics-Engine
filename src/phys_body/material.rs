@@ -13,10 +13,15 @@
 //!
 //! # Deviations from the SDK
 //!
-//! - Surface velocity, trigger types, mass changer, soft contacts and impulse
-//!   clipping are not ported (their modifiers/engine paths do not exist here).
-//!   The four `PRESET_*` materials therefore share the default values, but all
-//!   four ids remain valid so existing body cinfo ids keep resolving.
+//! - Surface velocity, trigger types, mass changer and soft contacts are not
+//!   ported (their modifiers/engine paths do not exist here). The four
+//!   `PRESET_*` materials therefore share the default values, but all four ids
+//!   remain valid so existing body cinfo ids keep resolving.
+//! - Impulse clipping is available as a world-level opt-in semantic subset
+//!   (`max_contact_impulse` and `fraction_of_clipped_impulse_to_apply`). It
+//!   caps each solver iteration's normal impulse increment; the SDK's
+//!   `ContactImpulseExceededEvents`, clip modes and byte-level Jacobian fields
+//!   are not ported.
 //! - [`Material::welding_tolerance`] is the SDK `m_weldingTolerance` value
 //!   (default `0.05`, combined with `MAX`). It is only consumed when contact
 //!   welding is explicitly enabled on the world; the opt-in neighbor-welding
@@ -91,6 +96,14 @@ pub struct Material {
     /// Welding tolerance (`m_weldingTolerance`, default `0.05`). Combined
     /// with `MAX`; consumed only when contact welding is opted in.
     pub welding_tolerance: f32,
+    /// Normal impulse increment cap (`m_maxContactImpulse`, default
+    /// `f32::MAX`). Combined with `MIN`; consumed only when impulse clipping
+    /// is opted in on the world.
+    pub max_contact_impulse: f32,
+    /// Fraction of the cap to apply once an increment is clipped
+    /// (`m_fractionOfClippedImpulseToApply`, default `1.0`). Combined with
+    /// `MIN` and clamped to `[0, 1]`.
+    pub fraction_of_clipped_impulse_to_apply: f32,
     /// User data, not used by the engine (`m_userData`).
     pub user_data: u64,
 }
@@ -104,6 +117,8 @@ impl Default for Material {
             friction_combine_policy: CombinePolicy::Min,
             restitution_combine_policy: CombinePolicy::Max,
             welding_tolerance: 0.05,
+            max_contact_impulse: f32::MAX,
+            fraction_of_clipped_impulse_to_apply: 1.0,
             user_data: 0,
         }
     }
@@ -118,6 +133,8 @@ impl Material {
         friction_combine_policy: CombinePolicy::Min,
         restitution_combine_policy: CombinePolicy::Max,
         welding_tolerance: 0.05,
+        max_contact_impulse: f32::MAX,
+        fraction_of_clipped_impulse_to_apply: 1.0,
         user_data: 0,
     };
 
@@ -160,6 +177,25 @@ impl Material {
     #[must_use]
     pub fn with_welding_tolerance(mut self, tolerance: f32) -> Self {
         self.welding_tolerance = tolerance;
+        self
+    }
+
+    /// Set the normal impulse increment cap (`m_maxContactImpulse`).
+    #[must_use]
+    pub fn with_max_contact_impulse(mut self, max_impulse: f32) -> Self {
+        self.max_contact_impulse = max_impulse;
+        self
+    }
+
+    /// Set the applied fraction once an increment is clipped
+    /// (`m_fractionOfClippedImpulseToApply`). Non-finite values become `0.0`.
+    #[must_use]
+    pub fn with_fraction_of_clipped_impulse_to_apply(mut self, fraction: f32) -> Self {
+        self.fraction_of_clipped_impulse_to_apply = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self
     }
 }
@@ -236,6 +272,27 @@ pub fn combined_welding_tolerance(material_a: &Material, material_b: &Material) 
     material_a
         .welding_tolerance
         .max(material_b.welding_tolerance)
+}
+
+/// Combined impulse clipping cap (`hknpMaterial` cacheless path): the smaller
+/// of the two materials' caps wins.
+pub fn combined_max_contact_impulse(material_a: &Material, material_b: &Material) -> f32 {
+    material_a
+        .max_contact_impulse
+        .min(material_b.max_contact_impulse)
+}
+
+/// Combined fraction of a clipped increment to apply: the smaller of the two
+/// materials' fractions wins, then clamps to `[0, 1]` (non-finite -> `0`).
+pub fn combined_clipped_impulse_fraction(material_a: &Material, material_b: &Material) -> f32 {
+    let fraction = material_a
+        .fraction_of_clipped_impulse_to_apply
+        .min(material_b.fraction_of_clipped_impulse_to_apply);
+    if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Id-indexed material storage (`hknpMaterialLibrary` subset).
@@ -449,5 +506,33 @@ mod tests {
             .with_static_friction(0.2)
             .with_friction_combine_policy(CombinePolicy::Max);
         assert_eq!(static_friction_extra(&mostly_dynamic, &default), 0.0);
+    }
+
+    #[test]
+    fn impulse_clipping_defaults_and_combines_with_min() {
+        let default = Material::DEFAULT;
+        assert_eq!(default.max_contact_impulse, f32::MAX);
+        assert_eq!(default.fraction_of_clipped_impulse_to_apply, 1.0);
+        assert_eq!(Material::default(), default);
+        assert_eq!(combined_max_contact_impulse(&default, &default), f32::MAX);
+        assert_eq!(combined_clipped_impulse_fraction(&default, &default), 1.0);
+
+        let low = default
+            .with_max_contact_impulse(2.0)
+            .with_fraction_of_clipped_impulse_to_apply(0.25);
+        let high = default
+            .with_max_contact_impulse(8.0)
+            .with_fraction_of_clipped_impulse_to_apply(0.75);
+        assert_eq!(combined_max_contact_impulse(&low, &high), 2.0);
+        assert_eq!(combined_max_contact_impulse(&high, &low), 2.0);
+        assert_eq!(combined_clipped_impulse_fraction(&low, &high), 0.25);
+        assert_eq!(combined_clipped_impulse_fraction(&high, &low), 0.25);
+
+        let invalid = default
+            .with_max_contact_impulse(-1.0)
+            .with_fraction_of_clipped_impulse_to_apply(f32::NAN);
+        assert_eq!(invalid.max_contact_impulse, -1.0);
+        assert_eq!(invalid.fraction_of_clipped_impulse_to_apply, 0.0);
+        assert_eq!(combined_clipped_impulse_fraction(&invalid, &default), 0.0);
     }
 }

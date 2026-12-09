@@ -21,8 +21,8 @@ use crate::base_thread::{Priority, TaskExecutor, TaskGraph};
 use crate::phys_collide::ShapeFaceCacheSnapshot;
 use crate::phys_collide::support::GskFeatures;
 use crate::phys_solver::{
-    ContactConstraint, ContactImpulse, Solver, SolverBody, clamp_tangent_pair_circular,
-    contact_tangents,
+    ContactConstraint, ContactImpulse, SolveOptions, Solver, SolverBody,
+    clamp_tangent_pair_circular, contact_tangents,
 };
 use crate::phys_types::{BodyId, MotionId};
 use crate::phys_world::ContactManifold;
@@ -118,6 +118,10 @@ pub(crate) struct PreparedContactPoint {
     pub(crate) restitution_velocity: f32,
     /// Friction effective-mass multiplier (`1.0` unless restitution applied).
     pub(crate) friction_scale: f32,
+    /// Per-iteration normal impulse increment cap; `f32::MAX` disables it.
+    pub(crate) max_contact_impulse: f32,
+    /// Applied fraction of the cap once an increment is clipped.
+    pub(crate) fraction_of_clipped_impulse_to_apply: f32,
 }
 
 /// Restitution bookkeeping of one manifold
@@ -213,6 +217,9 @@ fn finalize_contact_rows_chunk(
             );
             constraint.restitution_velocity = point.restitution_velocity;
             constraint.friction_scale = point.friction_scale;
+            constraint.max_contact_impulse = point.max_contact_impulse;
+            constraint.fraction_of_clipped_impulse_to_apply =
+                point.fraction_of_clipped_impulse_to_apply;
             chunk.constraints.push(constraint);
             chunk.contact_keys.push(ContactKey {
                 body_a: group.body_a,
@@ -405,7 +412,7 @@ fn solve_island_chunk(
     start: usize,
     end: usize,
     delta_time: f32,
-    circular_cone: bool,
+    options: SolveOptions,
 ) -> Vec<IslandSolveResult> {
     let mut bodies = buffers.solver_bodies.to_vec();
     let mut contacts = buffers.contact_impulses.to_vec();
@@ -415,26 +422,15 @@ fn solve_island_chunk(
 
     for (island_index, island) in islands.iter().enumerate().take(end).skip(start) {
         if !island.contacts.is_empty() {
-            if circular_cone {
-                solver.solve_contacts_subset_with_fractions_and_cone(
-                    &mut bodies,
-                    buffers.constraints,
-                    &island.contacts,
-                    &mut contacts,
-                    &mut friction_fractions,
-                    delta_time,
-                    true,
-                );
-            } else {
-                solver.solve_contacts_subset_with_fractions(
-                    &mut bodies,
-                    buffers.constraints,
-                    &island.contacts,
-                    &mut contacts,
-                    &mut friction_fractions,
-                    delta_time,
-                );
-            }
+            solver.solve_contacts_subset_with_options(
+                &mut bodies,
+                buffers.constraints,
+                &island.contacts,
+                &mut contacts,
+                &mut friction_fractions,
+                delta_time,
+                options,
+            );
         }
         if !island.joints.is_empty() {
             solver.solve_joints_subset_with_impulses(
@@ -1022,7 +1018,7 @@ pub(crate) fn solve_islands_serial(
     buffers: &IslandSolveBuffers<'_>,
     islands: &[Island],
     delta_time: f32,
-    circular_cone: bool,
+    options: SolveOptions,
 ) -> Vec<IslandSolveResult> {
     solve_island_chunk(
         solver,
@@ -1031,7 +1027,7 @@ pub(crate) fn solve_islands_serial(
         0,
         islands.len(),
         delta_time,
-        circular_cone,
+        options,
     )
 }
 
@@ -1042,14 +1038,14 @@ pub(crate) fn solve_islands(
     islands: &[Island],
     delta_time: f32,
     dispatch: ParallelDispatch<'_>,
-    circular_cone: bool,
+    options: SolveOptions,
 ) -> Vec<IslandSolveResult> {
     if islands.len() < MIN_PARALLEL_ISLANDS || dispatch.threads() <= 1 {
-        return solve_islands_serial(solver, buffers, islands, delta_time, circular_cone);
+        return solve_islands_serial(solver, buffers, islands, delta_time, options);
     }
     match dispatch {
         ParallelDispatch::Scoped(threads) => {
-            solve_islands_scoped(solver, buffers, islands, delta_time, threads, circular_cone)
+            solve_islands_scoped(solver, buffers, islands, delta_time, threads, options)
         }
         ParallelDispatch::Pooled(executor, threads, respect_priority) => solve_islands_pooled(
             solver,
@@ -1059,7 +1055,7 @@ pub(crate) fn solve_islands(
             executor,
             threads,
             respect_priority,
-            circular_cone,
+            options,
         ),
     }
 }
@@ -1070,19 +1066,11 @@ fn solve_islands_scoped(
     islands: &[Island],
     delta_time: f32,
     threads: usize,
-    circular_cone: bool,
+    options: SolveOptions,
 ) -> Vec<IslandSolveResult> {
     let results: Mutex<Vec<IslandSolveResult>> = Mutex::new(Vec::new());
     crate::base_thread::parallel::parallel_for_chunks(islands.len(), threads, |start, end| {
-        let local = solve_island_chunk(
-            solver,
-            buffers,
-            islands,
-            start,
-            end,
-            delta_time,
-            circular_cone,
-        );
+        let local = solve_island_chunk(solver, buffers, islands, start, end, delta_time, options);
         if !local.is_empty() {
             results
                 .lock()
@@ -1106,7 +1094,7 @@ fn solve_islands_pooled(
     executor: &dyn TaskExecutor,
     threads: usize,
     respect_priority: bool,
-    circular_cone: bool,
+    options: SolveOptions,
 ) -> Vec<IslandSolveResult> {
     let solver = *solver;
     let solver_bodies = Arc::new(buffers.solver_bodies.to_vec());
@@ -1142,13 +1130,7 @@ fn solve_islands_pooled(
                     joint_impulses: joint_impulses.as_slice(),
                 };
                 let local = solve_island_chunk(
-                    &solver,
-                    &snapshot,
-                    &islands,
-                    start,
-                    end,
-                    delta_time,
-                    circular_cone,
+                    &solver, &snapshot, &islands, start, end, delta_time, options,
                 );
                 if !local.is_empty() {
                     results

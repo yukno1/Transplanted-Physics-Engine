@@ -761,7 +761,7 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 - **保留**，但如实限定收益：`world_fall_n` 的全量路径从 60 次降到 1 次，full 场景耗时从 0.092 / 0.093 降到 0.076–0.086 ms/step（约 7–17%，采样噪声较大，不承诺固定百分比）；隔离的宽相基准从 0.353–0.442 降到 0.068–0.075 ms/iter，结构性收益明确。
 - 否决 1 cell 裕度：初次接入用 `1.0` cell（2 世界单位），包络不随 body 滑动，累积漂移导致 60 步中 6 次冲出包络，`world_fall_n` 反而涨到 0.169 / 0.201 ms/step；已回退为 8 cell（覆盖当前基准约 9 世界单位的 60 步漂移）。更长仿真或更大速度场景需要重新调裕度，命中率用 `BroadPhaseRunStats` 观测。
-- 未做：包络随 body 滑动但保持 cell 集合不变的增量维护（可进一步降低全量重建频率）；真实 `.hkx` 资产上的裕度标定。
+- 包络随 body 滑动但保持 cell 集合不变的增量维护已在 §21 完成；当前未做项仅为真实 `.hkx` 资产上的裕度标定（外部资产阻塞）。
 - 确定性门禁：`cargo test` 全绿（含 `GOLDEN_TRACE_30`、S8 宽相确定性、S25–S27、`tests/glam_parity.rs`）；`cargo clippy --all-targets -- -D warnings` 零警告；改动文件 fmt diff 为零（仓库中其他文件存在改动前既有 fmt diff，未触碰）。
 
 ### 20.6 world 模块拆分回归确认（2026-12-02）
@@ -1095,7 +1095,7 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 | `m_bodyA` / `m_bodyB` | `body_a` / `body_b` | 使用 `BodyId`，不是原始 `hknpBodyIndex` |
 | solver velocity id | `solver_a` / `solver_b` | 来自当前步 `index_map` |
 | `m_normal.xyz` | `normal` | 世界空间 B → A；最终建行仍做防御性归一化 |
-| `m_normal.w`（clip max impulse） | 未移植 | 当前求解器无对应裁剪项 |
+| `m_normal.w`（clip max impulse） | `max_contact_impulse` / `fraction_of_clipped_impulse_to_apply` | §36 opt-in：求解器裁剪每次迭代的法向增量；行视图与 hook 可编辑 |
 | manifold point | `position` / `penetration` | 复用 prepared point 的世界位置与穿透 |
 | `m_friction` / static friction | `friction` / `static_friction_extra` / `friction_fraction` | 保留现有材质与连续摩擦反馈，hook 可改三者 |
 | warm-start impulses | `normal_impulse` / `tangent_impulse_1` / `tangent_impulse_2` | 写回后由既有盒式摩擦锥钳制 |
@@ -1126,7 +1126,7 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 ### 30.5 边界与门禁
 
-- 不移植 `hkBlockStream` 分配器、`hkInPlaceArray`/指针语义、`hkBlockStreamWriter`、64 字节 Jacobian 布局、`m_normal.w` 裁剪冲量、live welding、clip mode、circular symmetry、solver temp 或 `addImmediateConstraint`。immediate contact 只生成单帧接触行，不生成持久约束。
+- 不移植 `hkBlockStream` 分配器、`hkInPlaceArray`/指针语义、`hkBlockStreamWriter`、64 字节 Jacobian 布局、live welding、clip mode、circular symmetry、solver temp 或 `addImmediateConstraint`。`m_normal.w` 的语义子集由 §36 opt-in 提供。immediate contact 只生成单帧接触行，不生成持久约束。
 - 不重新触发接触 modifier、restitution 检查或 warm-start 匹配；hook 修改的是最终求解行字段。非有限行索引、缺失 body 与非法 immediate 输入均安全忽略。
 - 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；本阶段不提交。
 - 门禁：`cargo test` 全绿（668 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略，含 `GOLDEN_TRACE_30`、S1–S29、`glam_parity` 与新增 6 个 `solver_block_stream` 测试）；`cargo clippy --all-targets -- -D warnings` 零警告；`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、触及文件 `rustfmt --check`、`git diff --check` 与 `cargo bench --bench simulation -- --quick` 通过。
@@ -1207,7 +1207,7 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 默认形状与 `WorldCinfo` 路径零改动；`GOLDEN_TRACE_30`、S1–S29、`glam_parity`、既有 trigger/raycast/shape-cast/材质/流形测试全部通过。
 - 新增 12 个核心单测：两种 scale 模式、0.001 钳制、镜像/uniform 标志、球/胶囊均匀缩放、非凸子形状与非有限输入、AABB/support/包围半径/体积、质量属性对照与缩放面。
 - 新增 `tests/scaled_convex_shapes.rs` 5 个集成测试：旋转世界 AABB、落体静止与接触、1/4 线程 `hvk-trace v1` 逐位一致、面枚举参与 face-clip、hkx record 桥接。
-- `tests/original_unit_tests.rs` #3 扩展到 scaled convex（按缩放顶点公式断言包围半径，非 AABB 角点包含——非均匀缩放下 SDK 公式本身不保证角点包含）；新增 #6 `NpCalcAabbWithScaleTest`；测试矩阵 #3/#6 转为 Ported，计数更新为 7 Ported / 5 Partial / 29 Blocked。
+- `tests/original_unit_tests.rs` #3 扩展到 scaled convex（按缩放顶点公式断言包围半径，非 AABB 角点包含——非均匀缩放下 SDK 公式本身不保证角点包含）；新增 #6 `NpCalcAabbWithScaleTest`；测试矩阵 #3/#6 转为 Ported，后续 Phase 11 与凸包/质量精度项继续调整；当前计数以 `docs/phase9-test-matrix.md` 的 7 Ported / 10 Partial / 24 Blocked 为准。
 
 ### 32.4 基线对比（quick 模式，同机）
 
@@ -1346,3 +1346,34 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 不移植角摩擦乘子、速度级静/动切换、`contactRadius` 与线/角重要性分割、`HK_ACC_5_BIT` / `HK_ACC_10_BIT` 近似除法、`sqrtInverse` 与 `m_frictionFraction ×15` half 导出；不修改公共求解器签名或摩擦数据结构。
 - 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；本阶段只宣称与 Rust 旧实现逐位一致，C++ 黄金轨迹与真实资产仍为外部阻塞。
 - 门禁：`cargo test -j 1`（698 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略）、`cargo clippy --all-targets -- -D warnings` 零警告、触及文件 `rustfmt --edition 2024 --check` 无 diff（仓库既有未触及文件 fmt diff 未改动）、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`cargo build --release`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。
+
+## 36. 法向冲量裁剪 opt-in（材质库联动，2026-12-08）
+
+### 36.1 落地范围
+
+- `src/phys_body/material.rs`：`Material` 增加 `max_contact_impulse`（默认 `f32::MAX`）与 `fraction_of_clipped_impulse_to_apply`（默认 `1.0`），组合规则均为双边 `min`；fraction 额外钳到 `[0, 1]`，非有限值归零。
+- `src/phys_world/cinfo.rs`：`WorldCinfo::with_impulse_clipping` opt-in，默认关闭。关闭时 prepared 行写哨兵值 `f32::MAX / 1.0`，求解器完全走旧表达式。
+- `src/phys_world/world/step.rs` / `tasks.rs` / `solver_data.rs`：组合值经 `PreparedContactPoint` → `ContactConstraint` 贯通；`SolverBlockRow` 与 `SolverDataView` 暴露同名字段，hook 可在最终建行前编辑。
+- `src/phys_solver/solver.rs`：内部 `SolveOptions { circular_cone, impulse_clipping }` 统一承载 opt-in 分支，公共求解器签名不变；`clip_normal_delta` 复刻 SDK `ImpulseClipper::clipAbove` 的 select 语义。
+
+### 36.2 行为与逐位一致性
+
+- SDK 裁剪的是**每次迭代的增量冲量**：`lambda > max` 时把增量替换为 `max * fraction`，不是把累积法向冲量夹到 `max`。默认材质 `f32::MAX / 1.0` 不触发分支。
+- 默认关闭时 `GOLDEN_TRACE_30`、S1–S30、`glam_parity`、材质库与 block-stream 既有测试、1/4 线程轨迹逐位不变；自定义材质设置有限 cap 但开关关闭时仍逐位不变。
+- 开启后行为可区分：落地盒在低 cap 下支撑不足、y 位置低于未裁剪路径；1/4 线程 `hvk-trace v1` 逐位相等；block hook 修改行字段后行为随修改值变化。
+- 新增 3 个求解器单测、1 个材质组合单测、1 个 block hook 行字段单测，以及 `tests/impulse_clipping.rs` 4 个集成测试。
+
+### 36.3 基线对比（quick 模式，同机，改动前后各两次采样）
+
+| 基准 | 改动前 quick | 本次 quick | 说明 |
+|---|---:|---:|---|
+| `world_fall_n` (ms/step) | 0.021 / 0.021 | 0.020 / 0.022 | 默认关闭，噪声带内 |
+| `world_stack_10` (ms/step) | 0.006 / 0.006 | 0.006 / 0.008 | 默认关闭，噪声带内 |
+| `world_impulse_clipping_off` (ms/step) | — | 0.036 / 0.041 | 8 盒压地面关闭对照 |
+| `world_impulse_clipping_on` (ms/step) | — | 0.039 / 0.045 | 开启后接触状态改变，数值不做跨机器百分比承诺 |
+
+### 36.4 边界与门禁
+
+- 不移植 `hknpContactImpulseExceededEvents`、`m_clipMode` / `CLIP_ONE`、sticky `clipBelow`、64 字节 Jacobian 字节布局、原始指针直写、`×15` 量化或 SDK 近似除法；immediate contact 使用默认哨兵值。
+- 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；本阶段只宣称与 Rust 旧实现逐位一致，C++ 黄金轨迹与真实资产仍为外部阻塞。
+- 门禁：`cargo test -j 1`、触及文件 `rustfmt --edition 2024 --check --config skip_children=true`、`cargo clippy --all-targets -- -D warnings`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`cargo build --release`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。具体测试计数以最终门禁输出为准。

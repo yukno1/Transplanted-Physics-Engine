@@ -188,6 +188,13 @@ pub struct ContactConstraint {
     /// subset): `0.25` for manifolds where restitution was applied, otherwise
     /// `1.0`.
     pub friction_scale: f32,
+    /// Per-iteration normal impulse increment cap
+    /// (`hknpStreamContactJacobian::getClipMaxImpulse`). `f32::MAX` disables
+    /// clipping and matches the SDK default material.
+    pub max_contact_impulse: f32,
+    /// Fraction of the cap applied once an increment is clipped
+    /// (`JacHeader::m_clipImpulseFraction`), in `[0, 1]`.
+    pub fraction_of_clipped_impulse_to_apply: f32,
 }
 
 impl ContactConstraint {
@@ -215,6 +222,8 @@ impl ContactConstraint {
             friction: friction.max(0.0),
             restitution_velocity: 0.0,
             friction_scale: 1.0,
+            max_contact_impulse: f32::MAX,
+            fraction_of_clipped_impulse_to_apply: 1.0,
         }
     }
 }
@@ -292,6 +301,40 @@ pub(crate) fn clamp_tangent_pair_circular(
     *tangent_1 *= scale;
     *tangent_2 *= scale;
     scale
+}
+
+/// Opt-in solver branches shared by serial and parallel world paths.
+///
+/// Public solver entry points always use [`SolveOptions::default`], so adding
+/// a new opt-in branch cannot perturb the historical trajectory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SolveOptions {
+    /// Clip two tangential impulses by their combined norm.
+    pub(crate) circular_cone: bool,
+    /// Clip each normal impulse increment to the material-derived cap.
+    pub(crate) impulse_clipping: bool,
+}
+
+/// Clip one normal impulse increment like
+/// `hknpStreamContactSolver::ImpulseClipper::clipAbove`.
+///
+/// The SDK compares the increment (not the accumulated impulse) against the
+/// cap and replaces an exceeding increment with `cap * fraction`. A sentinel
+/// `f32::MAX` or a non-positive cap disables clipping, which keeps the default
+/// material bit-identical to the historical path.
+pub(crate) fn clip_normal_delta(max_impulse: f32, fraction: f32, delta: f32) -> f32 {
+    if !max_impulse.is_finite() || max_impulse <= 0.0 || max_impulse >= f32::MAX {
+        return delta;
+    }
+    if delta <= max_impulse {
+        return delta;
+    }
+    let applied = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    max_impulse * applied
 }
 
 /// Solver configuration (`hknpSolverInfo` subset).
@@ -394,7 +437,13 @@ impl Solver {
         delta_time: f32,
     ) -> SolverStats {
         self.solve_contacts_subset_inner(
-            bodies, contacts, subset, impulses, None, delta_time, false,
+            bodies,
+            contacts,
+            subset,
+            impulses,
+            None,
+            delta_time,
+            SolveOptions::default(),
         )
     }
 
@@ -403,6 +452,7 @@ impl Solver {
     /// subset). `fractions` is indexed like `contacts`; the value is `0` for a
     /// row with no effective friction and otherwise `min(1, limit / raw)`
     /// against the pre-clamp box-cone impulse.
+    #[cfg(test)]
     pub(crate) fn solve_contacts_subset_with_fractions(
         &self,
         bodies: &mut [SolverBody],
@@ -423,6 +473,7 @@ impl Solver {
     /// [`Self::solve_contacts_subset_with_fractions`]. `true` clips both
     /// tangential impulses by their combined norm, matching the linear part of
     /// `hknpStreamContactSolver::solve3dFriction` without its angular Jacobian.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn solve_contacts_subset_with_fractions_and_cone(
         &self,
@@ -434,6 +485,32 @@ impl Solver {
         delta_time: f32,
         circular_cone: bool,
     ) -> SolverStats {
+        self.solve_contacts_subset_with_options(
+            bodies,
+            contacts,
+            subset,
+            impulses,
+            fractions,
+            delta_time,
+            SolveOptions {
+                circular_cone,
+                impulse_clipping: false,
+            },
+        )
+    }
+
+    /// Friction-feedback entry with explicit opt-in solver branches.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_contacts_subset_with_options(
+        &self,
+        bodies: &mut [SolverBody],
+        contacts: &[ContactConstraint],
+        subset: &[usize],
+        impulses: &mut [ContactImpulse],
+        fractions: &mut [f32],
+        delta_time: f32,
+        options: SolveOptions,
+    ) -> SolverStats {
         debug_assert!(fractions.len() >= contacts.len());
         self.solve_contacts_subset_inner(
             bodies,
@@ -442,7 +519,7 @@ impl Solver {
             impulses,
             Some(fractions),
             delta_time,
-            circular_cone,
+            options,
         )
     }
 
@@ -455,7 +532,7 @@ impl Solver {
         impulses: &mut [ContactImpulse],
         mut fractions: Option<&mut [f32]>,
         delta_time: f32,
-        circular_cone: bool,
+        options: SolveOptions,
     ) -> SolverStats {
         debug_assert!(delta_time >= 0.0 && delta_time.is_finite());
         debug_assert!(impulses.len() >= contacts.len());
@@ -528,6 +605,15 @@ impl Solver {
                 }
 
                 let lambda = (bias - normal_velocity) / normal_mass;
+                let lambda = if options.impulse_clipping {
+                    clip_normal_delta(
+                        contact.max_contact_impulse,
+                        contact.fraction_of_clipped_impulse_to_apply,
+                        lambda,
+                    )
+                } else {
+                    lambda
+                };
                 let next = (accumulated.normal + lambda).max(0.0);
                 let delta = next - accumulated.normal;
                 accumulated.normal = next;
@@ -543,7 +629,7 @@ impl Solver {
                 if contact.friction > 0.0 && next > 0.0 {
                     let (tangent_1, tangent_2) = contact_tangents(normal);
                     let max_friction = contact.friction * next;
-                    if circular_cone {
+                    if options.circular_cone {
                         // SDK `solve3dFriction` samples both tangential
                         // velocities before applying either impulse. The
                         // angular Jacobian and its importance split are not
@@ -1101,5 +1187,96 @@ mod tests {
         assert_eq!(box_impulses, cone_impulses);
         assert_eq!(box_fractions, cone_fractions);
         assert_eq!(box_bodies, cone_bodies);
+    }
+
+    #[test]
+    fn clip_normal_delta_helper_matches_sdk_select_semantics() {
+        assert_eq!(clip_normal_delta(f32::MAX, 1.0, 2.5), 2.5);
+        assert_eq!(clip_normal_delta(1.0, 1.0, 0.5), 0.5);
+        assert_eq!(clip_normal_delta(1.0, 1.0, 2.5), 1.0);
+        assert_eq!(clip_normal_delta(1.0, 0.0, 2.5), 0.0);
+        assert_eq!(clip_normal_delta(1.0, 0.25, 2.5), 0.25);
+        assert_eq!(clip_normal_delta(f32::NAN, 1.0, 2.5), 2.5);
+        assert_eq!(clip_normal_delta(0.0, 1.0, 2.5), 2.5);
+        assert_eq!(clip_normal_delta(-1.0, 1.0, 2.5), 2.5);
+        assert_eq!(clip_normal_delta(1.0, f32::NAN, 2.5), 0.0);
+    }
+
+    #[test]
+    fn impulse_clipping_caps_each_normal_increment() {
+        let solver = Solver::default();
+        let (mut bodies, mut contact) = ground_and_falling();
+        contact.max_contact_impulse = 0.01;
+        contact.fraction_of_clipped_impulse_to_apply = 1.0;
+        let mut impulses = vec![ContactImpulse::default(); 1];
+        let mut fractions = vec![-1.0; 1];
+        solver.solve_contacts_subset_with_options(
+            &mut bodies,
+            &[contact],
+            &[0],
+            &mut impulses,
+            &mut fractions,
+            1.0 / 60.0,
+            SolveOptions {
+                impulse_clipping: true,
+                ..SolveOptions::default()
+            },
+        );
+        assert!(impulses[0].normal <= 0.04 + 1e-6, "{}", impulses[0].normal);
+        assert!(bodies[0].linear_velocity.y < -0.5);
+    }
+
+    #[test]
+    fn impulse_clipping_disabled_matches_legacy_bitwise() {
+        let solver = Solver::default();
+        let (mut legacy_bodies, legacy_contact) = ground_and_falling();
+        let mut legacy_impulses = vec![ContactImpulse::default(); 1];
+        let mut legacy_fractions = vec![-1.0; 1];
+        solver.solve_contacts_subset_with_options(
+            &mut legacy_bodies,
+            &[legacy_contact],
+            &[0],
+            &mut legacy_impulses,
+            &mut legacy_fractions,
+            1.0 / 60.0,
+            SolveOptions::default(),
+        );
+
+        let (mut capped_bodies, mut capped_contact) = ground_and_falling();
+        capped_contact.max_contact_impulse = 0.01;
+        capped_contact.fraction_of_clipped_impulse_to_apply = 0.0;
+        let mut capped_impulses = vec![ContactImpulse::default(); 1];
+        let mut capped_fractions = vec![-1.0; 1];
+        solver.solve_contacts_subset_with_options(
+            &mut capped_bodies,
+            &[capped_contact],
+            &[0],
+            &mut capped_impulses,
+            &mut capped_fractions,
+            1.0 / 60.0,
+            SolveOptions::default(),
+        );
+        assert_eq!(legacy_impulses, capped_impulses);
+        assert_eq!(legacy_fractions, capped_fractions);
+        assert_eq!(legacy_bodies, capped_bodies);
+
+        let (mut sentinel_bodies, sentinel_contact) = ground_and_falling();
+        let mut sentinel_impulses = vec![ContactImpulse::default(); 1];
+        let mut sentinel_fractions = vec![-1.0; 1];
+        solver.solve_contacts_subset_with_options(
+            &mut sentinel_bodies,
+            &[sentinel_contact],
+            &[0],
+            &mut sentinel_impulses,
+            &mut sentinel_fractions,
+            1.0 / 60.0,
+            SolveOptions {
+                impulse_clipping: true,
+                ..SolveOptions::default()
+            },
+        );
+        assert_eq!(legacy_impulses, sentinel_impulses);
+        assert_eq!(legacy_fractions, sentinel_fractions);
+        assert_eq!(legacy_bodies, sentinel_bodies);
     }
 }
