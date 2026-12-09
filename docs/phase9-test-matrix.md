@@ -111,6 +111,8 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | S29 | 形状级面缓存 opt-in | L4/L6 | 共享形状在单步内只枚举一次；启用/关闭与 1/4 线程的 `hvk-trace v1` 逐位相等；形状替换后轨迹仍与关闭路径一致 | `tests/shape_face_cache.rs`、`src/phys_collide/face_cache.rs`、`src/phys_collide/face_clip.rs` |
 | S30 | 圆形摩擦锥 opt-in（两切向） | L4/L6 | 切向冲量模长 ≤ `friction × normal`；斜向滑移与盒锥行为可区分；默认关闭时 `GOLDEN_TRACE_30` 与 S1–S29 不变；开启后 1/4 线程 `hvk-trace v1` 逐位相等 | `tests/material_library.rs`、`src/phys_solver/solver.rs`、`src/phys_world/tasks.rs` |
 | S31 | 法向冲量裁剪 opt-in | L4/L6 | 每次迭代法向增量超限时按 `max × fraction` 施加；关闭或默认材质时 `GOLDEN_TRACE_30` 与 S1–S30 不变；开启后行为可区分且 1/4 线程 `hvk-trace v1` 逐位相等；block hook 可编辑行字段 | `tests/impulse_clipping.rs`、`src/phys_solver/solver.rs`、`src/phys_body/material.rs`、`src/phys_world/solver_data.rs` |
+| S32 | 角摩擦乘子 opt-in | L4/L6 | 从流形锚点求确定性 `contactRadius`；摩擦圆同时约束两切向与法线角轴冲量，`[1/15,1]` 重要性分割后仅超限分支写回 fraction；关闭时 `GOLDEN_TRACE_30` 与 S1–S31 不变；开启后自旋衰减可区分且 1/4 线程 `hvk-trace v1` 逐位相等 | `tests/angular_friction.rs`、`src/phys_solver/solver.rs`、`src/phys_world/tasks.rs` |
+| S33 | 速度级静/动摩擦切换 opt-in | L4/L6 | 上一步切向/角向相对速度按 `delta_time × fraction` 写回接触缓存，下一步从摩擦速度投影中扣减；低速滑移比关闭路径更小；关闭时 `GOLDEN_TRACE_30` 与 S1–S32 不变；开启后 1/4 线程 `hvk-trace v1` 逐位相等；warm-start 关闭时缓存清空 | `tests/material_library.rs`、`src/phys_solver/solver.rs`、`src/phys_world/cache.rs`、`src/phys_world/tasks.rs`、`src/phys_world/world/step.rs` |
 
 ## 4. 基准场景（`cargo bench -p proton-engine --bench simulation`）
 

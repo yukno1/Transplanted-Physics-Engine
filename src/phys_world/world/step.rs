@@ -16,8 +16,8 @@ use crate::phys_collide::welding::{
 };
 use crate::phys_shape::convex_radius_of;
 use crate::phys_solver::{
-    ContactConstraint, ContactImpulse, JointConstraint, JointImpulse, SolveOptions, SolverBody,
-    contact_tangents,
+    ContactConstraint, ContactImpulse, FrictionFeedback, JointConstraint, JointImpulse,
+    SolveOptions, SolverBody, contact_tangents,
 };
 use crate::phys_types::{BodyId, MaterialId, MotionId};
 use crate::phys_world::cache::{CachedContactState, ContactKey, RestitutionVelocities};
@@ -388,6 +388,7 @@ impl World {
                     friction_scale: 1.0,
                     max_contact_impulse,
                     fraction_of_clipped_impulse_to_apply,
+                    friction_rhs: FrictionFeedback::default(),
                 });
             }
 
@@ -425,6 +426,11 @@ impl World {
             point.tangent_impulse_1 = cached.impulse.tangent_1;
             point.tangent_impulse_2 = cached.impulse.tangent_2;
             point.friction_fraction = cached.friction_fraction;
+            point.friction_rhs = if self.cinfo.enable_velocity_friction_switch {
+                cached.friction_rhs
+            } else {
+                FrictionFeedback::default()
+            };
 
             if !hooks.is_empty() {
                 let mut tangent_1 = entry.tangent_1;
@@ -697,6 +703,8 @@ impl World {
         let circular_cone = self.cinfo.enable_circular_friction_cone;
         let solve_options = SolveOptions {
             circular_cone,
+            angular_friction: self.cinfo.enable_angular_friction,
+            velocity_friction_switch: self.cinfo.enable_velocity_friction_switch,
             impulse_clipping: self.cinfo.enable_impulse_clipping,
         };
         let (constraints, contact_keys, mut contact_impulses, post_collide_events) =
@@ -836,6 +844,7 @@ impl World {
             solve_options,
         );
         let mut friction_fractions = vec![0.0f32; constraints.len()];
+        let mut friction_feedbacks = vec![FrictionFeedback::default(); constraints.len()];
         for result in results {
             for (index, body) in result.bodies {
                 solver_bodies[index] = body;
@@ -845,6 +854,9 @@ impl World {
             }
             for (index, fraction) in result.friction_fractions {
                 friction_fractions[index] = fraction;
+            }
+            for (index, feedback) in result.friction_feedbacks {
+                friction_feedbacks[index] = feedback;
             }
             for (index, impulse) in result.joints {
                 joint_impulses[index] = impulse;
@@ -869,13 +881,16 @@ impl World {
         // subset exported by the solver: 1 for an unsaturated row, 0 for a row
         // with no effective friction, and the clipping ratio in between.
         if self.cinfo.enable_warm_starting {
-            self.contact_cache.replace(
+            self.contact_cache.replace_with_rhs(
                 contact_keys
                     .iter()
                     .copied()
                     .zip(contact_impulses.iter().copied())
                     .zip(friction_fractions)
-                    .map(|((key, impulse), fraction)| (key, impulse, fraction)),
+                    .zip(friction_feedbacks)
+                    .map(|(((key, impulse), fraction), feedback)| {
+                        (key, impulse, fraction, feedback)
+                    }),
             );
         } else {
             self.contact_cache.clear();
@@ -1078,6 +1093,8 @@ pub(crate) struct IslandSolveResult {
     pub(crate) contacts: Vec<(usize, ContactImpulse)>,
     /// Continuous `m_frictionRhsMultiplier` feedback, indexed like `contacts`.
     pub(crate) friction_fractions: Vec<(usize, f32)>,
+    /// Next-step velocity RHS feedback, indexed like `contacts`.
+    pub(crate) friction_feedbacks: Vec<(usize, FrictionFeedback)>,
     pub(crate) joints: Vec<(usize, JointImpulse)>,
 }
 

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use crate::base_math::{Vec4, Vec4Ext};
 use crate::phys_collide::support::GskFeatures;
-use crate::phys_solver::ContactImpulse;
+use crate::phys_solver::{ContactImpulse, FrictionFeedback};
 use crate::phys_types::BodyId;
 
 /// Maximum distance (in metres) between the current contact point and a cached
@@ -45,6 +45,8 @@ struct CachedContact {
     /// Last step's continuous `m_frictionRhsMultiplier` subset in `[0, 1]`
     /// (0 = no effective friction, 1 = unsaturated).
     friction_fraction: f32,
+    /// Velocity RHS of the friction Jacobian for the next step.
+    friction_rhs: FrictionFeedback,
 }
 
 /// Warm-start state returned for one matched contact row.
@@ -52,6 +54,7 @@ struct CachedContact {
 pub(crate) struct CachedContactState {
     pub(crate) impulse: ContactImpulse,
     pub(crate) friction_fraction: f32,
+    pub(crate) friction_rhs: FrictionFeedback,
 }
 
 /// Per-world contact impulse cache (`hknpContactCache` subset).
@@ -95,6 +98,7 @@ impl ContactImpulseCache {
                     results.push(CachedContactState {
                         impulse: self.entries[index].impulse,
                         friction_fraction: self.entries[index].friction_fraction,
+                        friction_rhs: self.entries[index].friction_rhs,
                     });
                 }
                 None => results.push(CachedContactState::default()),
@@ -118,17 +122,33 @@ impl ContactImpulseCache {
     }
 
     /// Replace the cache with this step's solved rows.
+    #[cfg(test)]
     pub(crate) fn replace(
         &mut self,
         entries: impl Iterator<Item = (ContactKey, ContactImpulse, f32)>,
     ) {
+        self.replace_with_rhs(
+            entries.map(|(key, impulse, fraction)| {
+                (key, impulse, fraction, FrictionFeedback::default())
+            }),
+        );
+    }
+
+    /// Replace the cache with solved rows including velocity RHS feedback.
+    pub(crate) fn replace_with_rhs(
+        &mut self,
+        entries: impl Iterator<Item = (ContactKey, ContactImpulse, f32, FrictionFeedback)>,
+    ) {
         self.entries.clear();
         self.entries.extend(
-            entries.map(|(key, impulse, friction_fraction)| CachedContact {
-                key,
-                impulse,
-                friction_fraction,
-            }),
+            entries.map(
+                |(key, impulse, friction_fraction, friction_rhs)| CachedContact {
+                    key,
+                    impulse,
+                    friction_fraction,
+                    friction_rhs,
+                },
+            ),
         );
     }
 
@@ -462,6 +482,7 @@ mod tests {
             CachedContactState {
                 impulse: ContactImpulse::default(),
                 friction_fraction: 0.0,
+                friction_rhs: FrictionFeedback::default(),
             }
         );
     }
@@ -504,5 +525,23 @@ mod tests {
         // A pair that skips the restitution check loses its property.
         cache.replace(std::iter::empty());
         assert_eq!(cache.get(other), RestitutionVelocities::default());
+    }
+
+    #[test]
+    fn friction_rhs_is_carried_by_match_and_replace() {
+        let mut cache = ContactImpulseCache::default();
+        let key = key(1, 0.0, Vec4::Y);
+        let feedback = FrictionFeedback {
+            tangent_1: 0.25,
+            tangent_2: -0.5,
+            angular: 0.125,
+        };
+        cache.replace_with_rhs([(key, impulse(2.0), 1.0, feedback)].into_iter());
+        assert_eq!(cache.match_state(key).friction_rhs, feedback);
+        cache.replace([(key, impulse(2.0), 1.0)].into_iter());
+        assert_eq!(
+            cache.match_state(key).friction_rhs,
+            FrictionFeedback::default()
+        );
     }
 }

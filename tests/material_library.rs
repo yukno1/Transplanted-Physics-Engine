@@ -364,3 +364,41 @@ fn circular_cone_is_bitwise_identical_across_thread_counts() {
     let _ = advance_oblique(&mut parallel, parallel_body, 4, 30);
     assert_eq!(serial.snapshot().to_text(), parallel.snapshot().to_text());
 }
+
+fn velocity_switch_world(enabled: bool, threads: usize) -> (World, BodyId) {
+    let cinfo = WorldCinfo::new().with_velocity_friction_switch(enabled);
+    let mut world = World::new(cinfo);
+    world.set_material_library(static_friction_library(0.2));
+    world.create_body(&ground());
+    let body = world.create_body(&resting_slider());
+    for _ in 0..2 {
+        if threads == 1 {
+            world.step(STEP);
+        } else {
+            world.step_with_threads(STEP, threads);
+        }
+    }
+    inject_slip(&mut world, body);
+    (world, body)
+}
+
+#[test]
+fn velocity_friction_switch_reduces_small_slip() {
+    let (mut plain, plain_body) = velocity_switch_world(false, 1);
+    let (mut switched, switched_body) = velocity_switch_world(true, 1);
+    let plain_x = slip_distance(&mut plain, plain_body, 1, 30);
+    let switched_x = slip_distance(&mut switched, switched_body, 1, 30);
+    assert!(
+        switched_x < plain_x,
+        "velocity RHS should resist slip: plain {plain_x}, switched {switched_x}"
+    );
+}
+
+#[test]
+fn velocity_friction_switch_is_bitwise_identical_across_thread_counts() {
+    let (mut serial, serial_body) = velocity_switch_world(true, 1);
+    let (mut parallel, parallel_body) = velocity_switch_world(true, 4);
+    let _ = slip_distance(&mut serial, serial_body, 1, 30);
+    let _ = slip_distance(&mut parallel, parallel_body, 4, 30);
+    assert_eq!(serial.snapshot().to_text(), parallel.snapshot().to_text());
+}

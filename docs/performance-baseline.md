@@ -1377,3 +1377,66 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - 不移植 `hknpContactImpulseExceededEvents`、`m_clipMode` / `CLIP_ONE`、sticky `clipBelow`、64 字节 Jacobian 字节布局、原始指针直写、`×15` 量化或 SDK 近似除法；immediate contact 使用默认哨兵值。
 - 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；本阶段只宣称与 Rust 旧实现逐位一致，C++ 黄金轨迹与真实资产仍为外部阻塞。
 - 门禁：`cargo test -j 1`、触及文件 `rustfmt --edition 2024 --check --config skip_children=true`、`cargo clippy --all-targets -- -D warnings`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`cargo build --release`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。具体测试计数以最终门禁输出为准。
+
+## 37. 角摩擦乘子 opt-in（3D 摩擦圆，2026-12-09）
+
+### 37.1 落地范围
+
+- `WorldCinfo::with_angular_friction`（默认 `false`）开启后，行构建从流形锚点（首个接触点）到当前接触点求确定性 `contactRadius`（平方距离加 `1e-12` 后精确 `sqrt`）；默认仍写 `ContactConstraint::contact_radius = 0`，求解器不进入角分支。
+- `src/phys_solver/solver.rs` 按 SDK `calcAngularJac` 计算法线角轴有效质量（`damping = 1`，`effMassFactor / Σ(n·I⁻¹n)`），按 `solve3dFriction` 的线/角重要性分割（`[1/15, 1]`，精确除法）共享一个摩擦圆；只有超限分支写回 `fraction = min(linMultiplier, angMultiplier)`，未裁剪保持 `1`。
+- `SolveOptions` 增加 `angular_friction` 字段；公共 `Solver` 入口签名不变，串行/并行/island 求解路径复用同一 `SolveOptions`。`SolverDataView` 首版不暴露 `contact_radius`。
+- `finalize_contact_rows_chunk` 对同一 manifold 的所有点共用确定性锚点；单点流形回退到 epsilon 半径。block-stream immediate contact 保持 `contact_radius = 0`。
+
+### 37.2 行为与逐位一致性
+
+- 默认关闭时 `GOLDEN_TRACE_30`、S1–S31、`glam_parity`、圆形摩擦锥/冲量裁剪既有测试与 1/4 线程轨迹全部不变；自定义 `contactRadius` 但开关关闭时同样逐位不变。
+- 新增 4 个求解器单测：超限重要性分割、未超限 fraction 为 1、关闭路径与旧实现逐位相等、开启后自旋与切向滑移被抑制。
+- `tests/angular_friction.rs` 3 个集成测试：关闭与默认世界逐位相等、旋转盒在开启后角速度更低、开启后 1/4 线程 `hvk-trace v1` 逐位相等。
+- `cargo test -j 1` 全绿：707 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略。
+
+### 37.3 同机基准
+
+| 基准 | 采样 1 | 采样 2 | 场景 |
+|---|---:|---:|---|
+| `world_angular_friction_off` (ms/step) | 0.041 | 0.041 | 8 个旋转盒压同一地面 |
+| `world_angular_friction_on` (ms/step) | 0.047 | 0.051 | 角分支增加角轴质量与裁剪计算 |
+| `world_fall_n` (ms/step) | 0.014 | 0.017 | 默认关闭路径，噪声带内 |
+
+- 新增隔离基准 off/on；只记录本机数值，不承诺跨机器固定百分比。
+
+### 37.4 边界与门禁
+
+- 不移植 `FEAT_FRICT_BLOCK` 2×2 耦合、`FEAT_FRICT_ESTIMATE`、`HK_ACC_5_BIT/10_BIT` 近似除法、`sqrtInverse`、`m_frictionFraction ×15` half 导出、`m_extraStaticSolveSpeedThreshold`，也不暴露角摩擦字段给 block-stream hook。
+- 不宣称与 C++ 或真实 `.hkx` 资产逐位等价；本阶段只宣称与 Rust 旧实现逐位一致，C++ 黄金轨迹与真实资产仍为外部阻塞。
+- 门禁：`cargo fmt --all -- --check`（触及文件另做 `rustfmt --edition 2024 --check --config skip_children=true`）、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。
+
+## 38. 速度级静/动摩擦切换 opt-in（跨步 RHS，2026-12-09）
+
+### 38.1 落地范围
+
+- `WorldCinfo::with_velocity_friction_switch`（默认 `false`）开启后，`ContactImpulseCache` 为每个匹配行持久化上一步的切向/角向速度 RHS；关闭时缓存写零，公共求解器签名不变。
+- 求解器新增 crate-private `FrictionFeedback` 与 `solve_contacts_subset_with_feedback`；`SolveOptions::velocity_friction_switch` 控制两件事：从摩擦速度投影中扣减缓存 RHS，以及把最后一步速度按 `delta_time × friction_fraction` 导出为下一步 RHS。导出值取负以对应 SDK 的负 `m_frictionRhsFactor`，精确运算替代 `HK_ACC_*` 与 `×15` half 量化。
+- `PreparedContactPoint` / `ContactConstraint` / `IslandSolveResult` 透传反馈，串行/scoped/pooled/island 四条路径按稳定索引归并；`SolverDataView` 不暴露 RHS，不扩大 hook 可编辑面。
+- 该语义不是 `m_extraStaticSolveSpeedThreshold`（法向 extra static solve 的速度判据）；后者仍不明确排除。
+
+### 38.2 行为与逐位一致性
+
+- 默认关闭时 `GOLDEN_TRACE_30`、S1–S32、`glam_parity`、角摩擦/圆形锥/冲量裁剪既有测试与 1/4 线程轨迹全部不变；即使材质或缓存带有非零 RHS 字段，关闭开关仍逐位不变。
+- 新增 3 个求解器单测（RHS 导出、开启后行为改变、关闭时字段无效）、1 个缓存单测（跨步携带与 `replace` 清零）、`tests/material_library.rs` 2 个集成测试（低速滑移减小、1/4 线程逐位相等）。
+- `cargo test -j 1` 全绿：711 lib 测试 + 全部集成测试，28 doctest 通过 / 1 忽略。
+
+### 38.3 同机基准
+
+| 基准 | 采样 1 | 采样 2 | 场景 |
+|---|---:|---:|---|
+| `world_velocity_friction_switch_off` (ms/step) | 0.054 | 0.044 | 8 个低速滑块压同一地面 |
+| `world_velocity_friction_switch_on` (ms/step) | 0.054 | 0.045 | 跨步 RHS 读写，噪声带内 |
+| `world_fall_n` (ms/step) | 0.023 | 0.019 | 默认关闭路径，噪声带内 |
+
+- 新增隔离基准 off/on；只记录本机数值，不承诺跨机器固定百分比。
+
+### 38.4 边界与门禁
+
+- 不移植 `m_extraStaticSolveSpeedThreshold`、`HK_ACC_5_BIT/10_BIT`、`sqrtInverse`、`×15` half 导出、`FEAT_FRICT_ESTIMATE`、`FEAT_FRICT_BLOCK` 或真实资产布局；不宣称与 C++ / 真实 `.hkx` 资产逐位等价。
+- 同一接触行跨步匹配仍基于几何 local point + normal，而非 SDK 顶点 ID；warm-start 关闭时按既有语义清空缓存，RHS 一并归零。
+- 门禁：`cargo fmt --all -- --check`（触及文件另做 `rustfmt --edition 2024 --check --config skip_children=true`）、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。

@@ -195,6 +195,16 @@ pub struct ContactConstraint {
     /// Fraction of the cap applied once an increment is clipped
     /// (`JacHeader::m_clipImpulseFraction`), in `[0, 1]`.
     pub fraction_of_clipped_impulse_to_apply: f32,
+    /// Distance from the manifold anchor used by the angular friction
+    /// Jacobian (`hknpStreamContactSolver::calcFrictContactRad`). `0` disables
+    /// the angular branch even when the solver opt-in is set.
+    pub contact_radius: f32,
+    /// Previous step's velocity RHS along the first tangent.
+    pub friction_rhs_1: f32,
+    /// Previous step's velocity RHS along the second tangent.
+    pub friction_rhs_2: f32,
+    /// Previous step's velocity RHS on the normal angular axis.
+    pub friction_rhs_angular: f32,
 }
 
 impl ContactConstraint {
@@ -224,6 +234,10 @@ impl ContactConstraint {
             friction_scale: 1.0,
             max_contact_impulse: f32::MAX,
             fraction_of_clipped_impulse_to_apply: 1.0,
+            contact_radius: 0.0,
+            friction_rhs_1: 0.0,
+            friction_rhs_2: 0.0,
+            friction_rhs_angular: 0.0,
         }
     }
 }
@@ -255,6 +269,20 @@ impl ContactImpulse {
         let (tangent_1, tangent_2) = contact_tangents(normal);
         normal * self.normal + tangent_1 * self.tangent_1 + tangent_2 * self.tangent_2
     }
+}
+
+/// Cross-step velocity RHS of one contact row
+/// (`hknpStreamContactSolver::Jac3dFriction::m_*Rhs` subset).
+///
+/// Values are the previous step's contact-point relative velocities projected
+/// on the two tangents and the normal angular axis, scaled by `delta_time`
+/// and the continuous friction fraction. Zero keeps the historical RHS-free
+/// solver path bit-identical.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FrictionFeedback {
+    pub(crate) tangent_1: f32,
+    pub(crate) tangent_2: f32,
+    pub(crate) angular: f32,
 }
 
 /// Deterministic orthonormal tangent basis of a (unit) contact normal.
@@ -311,8 +339,163 @@ pub(crate) fn clamp_tangent_pair_circular(
 pub(crate) struct SolveOptions {
     /// Clip two tangential impulses by their combined norm.
     pub(crate) circular_cone: bool,
+    /// Include the angular Jacobian about the contact normal with SDK-style
+    /// linear/angular importance splitting.
+    pub(crate) angular_friction: bool,
+    /// Subtract the cached velocity RHS from friction projections and export
+    /// the next step's RHS from the solved velocities.
+    pub(crate) velocity_friction_switch: bool,
     /// Clip each normal impulse increment to the material-derived cap.
     pub(crate) impulse_clipping: bool,
+}
+
+/// Lower bound of the SDK's linear/angular friction importance split
+/// (`HK_QUADREAL_INV_15`). Exact arithmetic replaces the SDK's approximate
+/// division here; no `hknpHalf` quantization is performed.
+pub(crate) const ANGULAR_FRICTION_IMPORTANCE_MIN: f32 = 1.0 / 15.0;
+
+/// Inverse effective mass of the angular friction Jacobian about `normal`.
+///
+/// Mirrors `calcAngularJac` with the SDK default damping of `1.0`:
+/// `effMassFactor = damping / contactRadius` and the stored Jacobian effective
+/// mass is `effMassFactor / (n·IA⁻¹n + n·IB⁻¹n)`.
+pub(crate) fn angular_friction_inv_mass(
+    bodies: &[SolverBody],
+    body_a: usize,
+    body_b: usize,
+    normal: Vec4,
+    contact_radius: f32,
+) -> f32 {
+    if !contact_radius.is_finite() || contact_radius <= 0.0 {
+        return 0.0;
+    }
+    let sum = inertia_scalar(&bodies[body_a], normal) + inertia_scalar(&bodies[body_b], normal);
+    if !sum.is_finite() || sum <= 1e-12 {
+        return 0.0;
+    }
+    1.0 / (contact_radius * sum)
+}
+
+/// Relative angular velocity projected on the contact normal.
+pub(crate) fn angular_relative_velocity(
+    bodies: &[SolverBody],
+    body_a: usize,
+    body_b: usize,
+    normal: Vec4,
+) -> f32 {
+    (bodies[body_a].angular_velocity - bodies[body_b].angular_velocity).dot3(normal)
+}
+
+/// Multipliers produced by the SDK's friction-circle importance split.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AngularFrictionMultipliers {
+    /// Scale applied to both linear tangent impulses.
+    pub(crate) linear: f32,
+    /// Scale applied to the angular impulse.
+    pub(crate) angular: f32,
+    /// Continuous feedback fraction for the next step.
+    pub(crate) fraction: f32,
+}
+
+/// Inputs of the 3D friction-circle importance split.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AngularFrictionInput {
+    pub(crate) limit: f32,
+    pub(crate) linear_velocity_1: f32,
+    pub(crate) linear_velocity_2: f32,
+    pub(crate) angular_velocity: f32,
+    pub(crate) impulse_1: f32,
+    pub(crate) impulse_2: f32,
+    pub(crate) angular_impulse: f32,
+    pub(crate) contact_radius: f32,
+}
+
+/// Split an over-limit 3D friction impulse into linear and angular budgets.
+///
+/// The SDK clamps both relative importances to `[1/15, 1]` and clips each
+/// multiplier at `1`. Zero denominators keep the corresponding multiplier at
+/// `1` so a pure linear or pure angular contact degenerates predictably.
+pub(crate) fn angular_friction_multipliers(
+    input: AngularFrictionInput,
+) -> AngularFrictionMultipliers {
+    let AngularFrictionInput {
+        limit,
+        linear_velocity_1,
+        linear_velocity_2,
+        angular_velocity,
+        impulse_1,
+        impulse_2,
+        angular_impulse,
+        contact_radius,
+    } = input;
+    if !limit.is_finite() || limit <= 0.0 {
+        return AngularFrictionMultipliers {
+            linear: 1.0,
+            angular: 1.0,
+            fraction: 0.0,
+        };
+    }
+    let impulse_squared =
+        impulse_1 * impulse_1 + impulse_2 * impulse_2 + angular_impulse * angular_impulse;
+    if !impulse_squared.is_finite() || impulse_squared <= limit * limit {
+        return AngularFrictionMultipliers {
+            linear: 1.0,
+            angular: 1.0,
+            fraction: 1.0,
+        };
+    }
+
+    let linear_velocity_squared =
+        (linear_velocity_1 * linear_velocity_1 + linear_velocity_2 * linear_velocity_2) * 0.5;
+    let angular_velocity_scaled = angular_velocity * contact_radius;
+    let angular_velocity_squared = angular_velocity_scaled * angular_velocity_scaled;
+    let relative_linear = if angular_velocity_squared > 1e-12 {
+        linear_velocity_squared / angular_velocity_squared
+    } else if linear_velocity_squared > 0.0 {
+        f32::INFINITY
+    } else {
+        1.0
+    }
+    .clamp(ANGULAR_FRICTION_IMPORTANCE_MIN, 1.0);
+    let relative_angular = (1.0 - relative_linear).max(ANGULAR_FRICTION_IMPORTANCE_MIN);
+
+    let max_linear = limit * relative_linear;
+    let max_angular = limit * relative_angular;
+    let linear_norm = (impulse_1 * impulse_1 + impulse_2 * impulse_2).sqrt();
+    let linear = if linear_norm > 0.0 && linear_norm.is_finite() {
+        (max_linear / linear_norm).min(1.0)
+    } else {
+        1.0
+    };
+    let angular = if angular_impulse.abs() > 0.0 && angular_impulse.is_finite() {
+        (max_angular / angular_impulse.abs()).min(1.0)
+    } else {
+        1.0
+    };
+    AngularFrictionMultipliers {
+        linear,
+        angular,
+        fraction: linear.min(angular),
+    }
+}
+
+/// Apply a scaled angular friction impulse around the contact normal.
+pub(crate) fn apply_angular_friction_impulse(
+    bodies: &mut [SolverBody],
+    body_a: usize,
+    body_b: usize,
+    normal: Vec4,
+    contact_radius: f32,
+    impulse: f32,
+) {
+    if impulse == 0.0 || contact_radius <= 0.0 {
+        return;
+    }
+    let torque = normal * (impulse * contact_radius);
+    let delta_a = angular_impulse_vector(&bodies[body_a], torque);
+    let delta_b = angular_impulse_vector(&bodies[body_b], torque);
+    bodies[body_a].angular_velocity += delta_a;
+    bodies[body_b].angular_velocity -= delta_b;
 }
 
 /// Clip one normal impulse increment like
@@ -442,6 +625,7 @@ impl Solver {
             subset,
             impulses,
             None,
+            None,
             delta_time,
             SolveOptions::default(),
         )
@@ -494,12 +678,13 @@ impl Solver {
             delta_time,
             SolveOptions {
                 circular_cone,
-                impulse_clipping: false,
+                ..SolveOptions::default()
             },
         )
     }
 
     /// Friction-feedback entry with explicit opt-in solver branches.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn solve_contacts_subset_with_options(
         &self,
@@ -518,6 +703,34 @@ impl Solver {
             subset,
             impulses,
             Some(fractions),
+            None,
+            delta_time,
+            options,
+        )
+    }
+
+    /// Solve contacts and additionally export next-step velocity RHS feedback.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_contacts_subset_with_feedback(
+        &self,
+        bodies: &mut [SolverBody],
+        contacts: &[ContactConstraint],
+        subset: &[usize],
+        impulses: &mut [ContactImpulse],
+        fractions: &mut [f32],
+        feedbacks: &mut [FrictionFeedback],
+        delta_time: f32,
+        options: SolveOptions,
+    ) -> SolverStats {
+        debug_assert!(fractions.len() >= contacts.len());
+        debug_assert!(feedbacks.len() >= contacts.len());
+        self.solve_contacts_subset_inner(
+            bodies,
+            contacts,
+            subset,
+            impulses,
+            Some(fractions),
+            Some(feedbacks),
             delta_time,
             options,
         )
@@ -531,6 +744,7 @@ impl Solver {
         subset: &[usize],
         impulses: &mut [ContactImpulse],
         mut fractions: Option<&mut [f32]>,
+        mut feedbacks: Option<&mut [FrictionFeedback]>,
         delta_time: f32,
         options: SolveOptions,
     ) -> SolverStats {
@@ -538,6 +752,9 @@ impl Solver {
         debug_assert!(impulses.len() >= contacts.len());
         if let Some(fractions) = &mut fractions {
             fractions.fill(0.0);
+        }
+        if let Some(feedbacks) = &mut feedbacks {
+            feedbacks.fill(FrictionFeedback::default());
         }
 
         let bias_scale = if delta_time > 0.0 {
@@ -626,16 +843,99 @@ impl Solver {
                 // axis independently; the opt-in circular cone clips their
                 // combined norm.
                 let mut friction_fraction = 0.0;
+                let mut last_velocity_1 = 0.0f32;
+                let mut last_velocity_2 = 0.0f32;
+                let mut last_angular_velocity = 0.0f32;
                 if contact.friction > 0.0 && next > 0.0 {
                     let (tangent_1, tangent_2) = contact_tangents(normal);
                     let max_friction = contact.friction * next;
-                    if options.circular_cone {
+                    let mut angular_branch_applied = false;
+                    if options.angular_friction && contact.contact_radius > 0.0 {
+                        let mass_1 = effective_mass(bodies, body_a, body_b, tangent_1, point)
+                            * contact.friction_scale;
+                        let mass_2 = effective_mass(bodies, body_a, body_b, tangent_2, point)
+                            * contact.friction_scale;
+                        let angular_inv_mass = angular_friction_inv_mass(
+                            bodies,
+                            body_a,
+                            body_b,
+                            normal,
+                            contact.contact_radius,
+                        );
+                        if mass_1 > 1e-12
+                            && mass_2 > 1e-12
+                            && angular_inv_mass > 1e-12
+                            && max_friction > 0.0
+                        {
+                            let relative = velocity_at(bodies, body_a, point)
+                                - velocity_at(bodies, body_b, point);
+                            let (rhs_1, rhs_2, rhs_angular) = if options.velocity_friction_switch {
+                                (
+                                    contact.friction_rhs_1,
+                                    contact.friction_rhs_2,
+                                    contact.friction_rhs_angular,
+                                )
+                            } else {
+                                (0.0, 0.0, 0.0)
+                            };
+                            let velocity_1 = relative.dot3(tangent_1) - rhs_1;
+                            let velocity_2 = relative.dot3(tangent_2) - rhs_2;
+                            let angular_velocity =
+                                angular_relative_velocity(bodies, body_a, body_b, normal)
+                                    - rhs_angular;
+                            last_velocity_1 = velocity_1;
+                            last_velocity_2 = velocity_2;
+                            last_angular_velocity = angular_velocity;
+                            let impulse_1 = velocity_1 * mass_1;
+                            let impulse_2 = velocity_2 * mass_2;
+                            let angular_impulse = angular_velocity * angular_inv_mass;
+                            let multipliers = angular_friction_multipliers(AngularFrictionInput {
+                                limit: max_friction,
+                                linear_velocity_1: velocity_1,
+                                linear_velocity_2: velocity_2,
+                                angular_velocity,
+                                impulse_1,
+                                impulse_2,
+                                angular_impulse,
+                                contact_radius: contact.contact_radius,
+                            });
+                            let previous_1 = accumulated.tangent_1;
+                            let previous_2 = accumulated.tangent_2;
+                            let clipped_1 = previous_1 - impulse_1 * multipliers.linear;
+                            let clipped_2 = previous_2 - impulse_2 * multipliers.linear;
+                            accumulated.tangent_1 = clipped_1;
+                            accumulated.tangent_2 = clipped_2;
+                            let delta_1 = clipped_1 - previous_1;
+                            if delta_1 != 0.0 {
+                                apply_impulses(bodies, body_a, body_b, point, tangent_1 * delta_1);
+                            }
+                            let delta_2 = clipped_2 - previous_2;
+                            if delta_2 != 0.0 {
+                                apply_impulses(bodies, body_a, body_b, point, tangent_2 * delta_2);
+                            }
+                            apply_angular_friction_impulse(
+                                bodies,
+                                body_a,
+                                body_b,
+                                normal,
+                                contact.contact_radius,
+                                -angular_impulse * multipliers.angular,
+                            );
+                            friction_fraction = multipliers.fraction;
+                            angular_branch_applied = true;
+                        }
+                    }
+                    if !angular_branch_applied && options.circular_cone {
                         // SDK `solve3dFriction` samples both tangential
-                        // velocities before applying either impulse. The
-                        // angular Jacobian and its importance split are not
-                        // part of this subset.
+                        // velocities before applying either impulse. Without
+                        // the angular opt-in the Jacobian remains linear-only.
                         let relative =
                             velocity_at(bodies, body_a, point) - velocity_at(bodies, body_b, point);
+                        let rhs = if options.velocity_friction_switch {
+                            [contact.friction_rhs_1, contact.friction_rhs_2]
+                        } else {
+                            [0.0, 0.0]
+                        };
                         let previous = [accumulated.tangent_1, accumulated.tangent_2];
                         let mut raw = previous;
                         for (index, (slot, tangent)) in
@@ -647,8 +947,14 @@ impl Solver {
                             let tangent_mass =
                                 effective_mass(bodies, body_a, body_b, tangent, point)
                                     * contact.friction_scale;
+                            let velocity = relative.dot3(tangent) - rhs[index];
+                            if index == 0 {
+                                last_velocity_1 = velocity;
+                            } else {
+                                last_velocity_2 = velocity;
+                            }
                             if tangent_mass > 1e-12 {
-                                *slot = previous[index] - relative.dot3(tangent) / tangent_mass;
+                                *slot = previous[index] - velocity / tangent_mass;
                             }
                         }
                         let mut clipped = raw;
@@ -668,13 +974,16 @@ impl Solver {
                         if delta_2 != 0.0 {
                             apply_impulses(bodies, body_a, body_b, point, tangent_2 * delta_2);
                         }
-                    } else {
+                    } else if !angular_branch_applied {
                         let mut raw_max = 0.0f32;
                         let mut raw_finite = true;
-                        for (slot, tangent) in [
+                        for (axis, (slot, tangent)) in [
                             (&mut accumulated.tangent_1, tangent_1),
                             (&mut accumulated.tangent_2, tangent_2),
-                        ] {
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
                             // `scaleFriction(jac, 0.25, 0.0)`: the friction
                             // effective mass is scaled when restitution was
                             // applied (the rhs factor is already zero in this
@@ -682,13 +991,28 @@ impl Solver {
                             let tangent_mass =
                                 effective_mass(bodies, body_a, body_b, tangent, point)
                                     * contact.friction_scale;
+                            let relative = velocity_at(bodies, body_a, point)
+                                - velocity_at(bodies, body_b, point);
+                            let rhs = if options.velocity_friction_switch {
+                                if axis == 0 {
+                                    contact.friction_rhs_1
+                                } else {
+                                    contact.friction_rhs_2
+                                }
+                            } else {
+                                0.0
+                            };
+                            let velocity = relative.dot3(tangent) - rhs;
+                            if axis == 0 {
+                                last_velocity_1 = velocity;
+                            } else {
+                                last_velocity_2 = velocity;
+                            }
                             if tangent_mass <= 1e-12 {
                                 continue;
                             }
-                            let relative = velocity_at(bodies, body_a, point)
-                                - velocity_at(bodies, body_b, point);
                             let previous = *slot;
-                            let raw = previous - relative.dot3(tangent) / tangent_mass;
+                            let raw = previous - velocity / tangent_mass;
                             let next = raw.clamp(-max_friction, max_friction);
                             if raw.is_finite() {
                                 raw_max = raw_max.max(raw.abs());
@@ -712,6 +1036,22 @@ impl Solver {
                 }
                 if let Some(fractions) = &mut fractions {
                     fractions[index] = friction_fraction;
+                }
+                if let Some(feedbacks) = &mut feedbacks {
+                    let scale = if options.velocity_friction_switch {
+                        delta_time * friction_fraction
+                    } else {
+                        0.0
+                    };
+                    // SDK `m_frictionRhsFactor` is negative, so the exported
+                    // RHS is the negated previous relative velocity. The
+                    // solver subtracts it, which increases the corrective
+                    // impulse and promotes sticking.
+                    feedbacks[index] = FrictionFeedback {
+                        tangent_1: -last_velocity_1 * scale,
+                        tangent_2: -last_velocity_2 * scale,
+                        angular: -last_angular_velocity * scale,
+                    };
                 }
 
                 impulses[index] = accumulated;
@@ -1278,5 +1618,193 @@ mod tests {
         assert_eq!(legacy_impulses, sentinel_impulses);
         assert_eq!(legacy_fractions, sentinel_fractions);
         assert_eq!(legacy_bodies, sentinel_bodies);
+    }
+
+    fn spinning_bodies() -> (Vec<SolverBody>, ContactConstraint) {
+        let bodies = vec![
+            SolverBody::new(
+                1.0,
+                Vec4::from_xyz(1.0, 1.0, 1.0),
+                Vec4::from_xyz(0.0, 1.0, 0.0),
+                Vec4::from_xyz(1.0, -1.0, 0.0),
+                Vec4::from_xyz(0.0, 5.0, 0.0),
+            ),
+            SolverBody::static_body(Vec4::ZERO),
+        ];
+        let mut contact =
+            ContactConstraint::new(0, 1, Vec4::Y, Vec4::from_xyz(0.0, 0.5, 0.0), 0.1, 0.5);
+        contact.contact_radius = 0.5;
+        (bodies, contact)
+    }
+
+    #[test]
+    fn angular_friction_multipliers_split_an_over_limit_impulse() {
+        let multipliers = angular_friction_multipliers(AngularFrictionInput {
+            limit: 1.0,
+            linear_velocity_1: 1.0,
+            linear_velocity_2: 0.0,
+            angular_velocity: 2.0,
+            impulse_1: 0.6,
+            impulse_2: 0.0,
+            angular_impulse: 0.8,
+            contact_radius: 0.5,
+        });
+        assert!(multipliers.linear > 0.0 && multipliers.linear <= 1.0);
+        assert!(multipliers.angular > 0.0 && multipliers.angular <= 1.0);
+        assert!(multipliers.fraction <= multipliers.linear);
+        assert!(multipliers.fraction <= multipliers.angular);
+    }
+
+    #[test]
+    fn angular_friction_multipliers_keep_unsaturated_fraction_at_one() {
+        let multipliers = angular_friction_multipliers(AngularFrictionInput {
+            limit: 10.0,
+            linear_velocity_1: 1.0,
+            linear_velocity_2: 0.0,
+            angular_velocity: 1.0,
+            impulse_1: 0.1,
+            impulse_2: 0.1,
+            angular_impulse: 0.1,
+            contact_radius: 0.5,
+        });
+        assert_eq!(multipliers.linear, 1.0);
+        assert_eq!(multipliers.angular, 1.0);
+        assert_eq!(multipliers.fraction, 1.0);
+    }
+
+    #[test]
+    fn angular_friction_disabled_matches_legacy_bitwise() {
+        let solver = Solver::default();
+        let (mut legacy_bodies, legacy_contact) = spinning_bodies();
+        let mut legacy_impulses = vec![ContactImpulse::default(); 1];
+        let mut legacy_fractions = vec![-1.0; 1];
+        solver.solve_contacts_subset_with_options(
+            &mut legacy_bodies,
+            &[legacy_contact],
+            &[0],
+            &mut legacy_impulses,
+            &mut legacy_fractions,
+            1.0 / 60.0,
+            SolveOptions::default(),
+        );
+
+        let (mut plain_bodies, plain_contact) = spinning_bodies();
+        let mut plain_impulses = vec![ContactImpulse::default(); 1];
+        let mut plain_fractions = vec![-1.0; 1];
+        solver.solve_contacts_subset_with_options(
+            &mut plain_bodies,
+            &[plain_contact],
+            &[0],
+            &mut plain_impulses,
+            &mut plain_fractions,
+            1.0 / 60.0,
+            SolveOptions {
+                angular_friction: false,
+                ..SolveOptions::default()
+            },
+        );
+        assert_eq!(legacy_impulses, plain_impulses);
+        assert_eq!(legacy_fractions, plain_fractions);
+        assert_eq!(legacy_bodies, plain_bodies);
+    }
+
+    #[test]
+    fn angular_friction_reduces_spin_and_slide() {
+        let solver = Solver::default();
+        let (mut legacy_bodies, legacy_contact) = spinning_bodies();
+        let mut legacy_impulses = vec![ContactImpulse::default(); 1];
+        let mut legacy_fractions = vec![-1.0; 1];
+        solver.solve_contacts_subset_with_options(
+            &mut legacy_bodies,
+            &[legacy_contact],
+            &[0],
+            &mut legacy_impulses,
+            &mut legacy_fractions,
+            1.0 / 60.0,
+            SolveOptions::default(),
+        );
+
+        let (mut angular_bodies, angular_contact) = spinning_bodies();
+        let mut angular_impulses = vec![ContactImpulse::default(); 1];
+        let mut angular_fractions = vec![-1.0; 1];
+        solver.solve_contacts_subset_with_options(
+            &mut angular_bodies,
+            &[angular_contact],
+            &[0],
+            &mut angular_impulses,
+            &mut angular_fractions,
+            1.0 / 60.0,
+            SolveOptions {
+                angular_friction: true,
+                circular_cone: true,
+                ..SolveOptions::default()
+            },
+        );
+        assert!(angular_bodies[0].angular_velocity.y < legacy_bodies[0].angular_velocity.y);
+        assert!(angular_fractions[0] < 1.0);
+    }
+
+    fn solve_with_rhs(
+        enabled: bool,
+        rhs: f32,
+    ) -> (
+        Vec<ContactImpulse>,
+        Vec<SolverBody>,
+        Vec<f32>,
+        Vec<FrictionFeedback>,
+    ) {
+        let solver = Solver::default();
+        let (mut bodies, mut contact) = ground_and_falling();
+        bodies[0].linear_velocity = Vec4::from_xyz(1.0, -1.0, 0.0);
+        contact.friction = 0.2;
+        contact.friction_rhs_1 = rhs;
+        let mut impulses = vec![ContactImpulse::default(); 1];
+        let mut fractions = vec![-1.0; 1];
+        let mut feedbacks = vec![FrictionFeedback::default(); 1];
+        solver.solve_contacts_subset_with_feedback(
+            &mut bodies,
+            &[contact],
+            &[0],
+            &mut impulses,
+            &mut fractions,
+            &mut feedbacks,
+            1.0 / 60.0,
+            SolveOptions {
+                velocity_friction_switch: enabled,
+                ..SolveOptions::default()
+            },
+        );
+        (impulses, bodies, fractions, feedbacks)
+    }
+
+    #[test]
+    fn velocity_friction_feedback_is_exported_from_solved_velocities() {
+        let (_, _, fractions, feedbacks) = solve_with_rhs(true, 0.0);
+        assert!(fractions[0] > 0.0);
+        assert!(
+            feedbacks[0].tangent_1.abs() + feedbacks[0].tangent_2.abs() > 0.0,
+            "expected nonzero exported RHS, got {feedbacks:?}"
+        );
+    }
+
+    #[test]
+    fn velocity_friction_rhs_changes_the_solve_only_when_enabled() {
+        let (off_impulses, off_bodies, _, _) = solve_with_rhs(false, 1.0);
+        let (on_impulses, on_bodies, _, _) = solve_with_rhs(true, 1.0);
+        assert_ne!(off_impulses, on_impulses);
+        assert_ne!(off_bodies, on_bodies);
+    }
+
+    #[test]
+    fn velocity_friction_rhs_is_ignored_when_disabled() {
+        let (zero_impulses, zero_bodies, zero_fractions, mut zero_feedbacks) =
+            solve_with_rhs(false, 0.0);
+        let (rhs_impulses, rhs_bodies, rhs_fractions, rhs_feedbacks) = solve_with_rhs(false, 5.0);
+        assert_eq!(zero_impulses, rhs_impulses);
+        assert_eq!(zero_bodies, rhs_bodies);
+        assert_eq!(zero_fractions, rhs_fractions);
+        // The exporter still fills the slice, but with zeros: the opt-in is off.
+        zero_feedbacks.fill(FrictionFeedback::default());
+        assert_eq!(zero_feedbacks, rhs_feedbacks);
     }
 }

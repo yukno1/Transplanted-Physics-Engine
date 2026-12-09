@@ -45,4 +45,4 @@ pub use solver::{
     ContactConstraint, ContactImpulse, Solver, SolverBody, SolverSettings, SolverStats,
     contact_tangents,
 };
-pub(crate) use solver::{SolveOptions, clamp_tangent_pair_circular};
+pub(crate) use solver::{FrictionFeedback, SolveOptions, clamp_tangent_pair_circular};

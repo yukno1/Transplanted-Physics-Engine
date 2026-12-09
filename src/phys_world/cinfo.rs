@@ -67,10 +67,19 @@ pub struct WorldCinfo {
     pub enable_shape_face_cache: bool,
     /// Whether tangential contact impulses are clipped to a two-dimensional
     /// friction circle instead of a per-axis box (default false). Disabled by
-    /// default so every existing trajectory stays bit-identical. The SDK's
-    /// angular friction multiplier and velocity-level static/dynamic switch
-    /// remain outside this subset.
+    /// default so every existing trajectory stays bit-identical.
     pub enable_circular_friction_cone: bool,
+    /// Whether friction also uses the angular Jacobian about the contact
+    /// normal with SDK-style linear/angular importance splitting (default
+    /// false). Disabled by default so every existing trajectory stays
+    /// bit-identical; enabling it requires a deterministic `contactRadius`
+    /// derived from the manifold geometry.
+    pub enable_angular_friction: bool,
+    /// Whether the previous step's tangential/angular contact velocity is fed
+    /// back as the friction Jacobian RHS, scaled by the continuous friction
+    /// fraction (default false). Disabled by default so every existing
+    /// trajectory stays bit-identical.
+    pub enable_velocity_friction_switch: bool,
     /// Whether each solver iteration's normal impulse increment is clipped to
     /// the combined material cap (default false). Disabled by default so
     /// every existing trajectory stays bit-identical; only the semantic
@@ -184,6 +193,8 @@ impl Default for WorldCinfo {
             enable_gsk_warm_start: false,
             enable_shape_face_cache: false,
             enable_circular_friction_cone: false,
+            enable_angular_friction: false,
+            enable_velocity_friction_switch: false,
             enable_impulse_clipping: false,
             shape_key_layout: ShapeKeyLayout::Portable,
             enable_solver_block_stream: false,
@@ -306,6 +317,20 @@ impl WorldCinfo {
         self
     }
 
+    /// Enable or disable angular friction about the contact normal.
+    #[must_use]
+    pub fn with_angular_friction(mut self, enabled: bool) -> Self {
+        self.enable_angular_friction = enabled;
+        self
+    }
+
+    /// Enable or disable velocity-RHS static/dynamic friction feedback.
+    #[must_use]
+    pub fn with_velocity_friction_switch(mut self, enabled: bool) -> Self {
+        self.enable_velocity_friction_switch = enabled;
+        self
+    }
+
     /// Enable or disable per-iteration normal impulse clipping.
     #[must_use]
     pub fn with_impulse_clipping(mut self, enabled: bool) -> Self {
@@ -373,6 +398,8 @@ mod tests {
         assert!(!cinfo.enable_gsk_warm_start);
         assert!(!cinfo.enable_shape_face_cache);
         assert!(!cinfo.enable_circular_friction_cone);
+        assert!(!cinfo.enable_angular_friction);
+        assert!(!cinfo.enable_velocity_friction_switch);
         assert!(!cinfo.enable_impulse_clipping);
         assert_eq!(cinfo.shape_key_layout, ShapeKeyLayout::Portable);
         assert!(!cinfo.enable_solver_block_stream);
@@ -397,6 +424,8 @@ mod tests {
             .with_gsk_warm_start(true)
             .with_shape_face_cache(true)
             .with_circular_friction_cone(true)
+            .with_angular_friction(true)
+            .with_velocity_friction_switch(true)
             .with_impulse_clipping(true)
             .with_sdk_shape_keys()
             .with_solver_block_stream(true)
@@ -415,6 +444,8 @@ mod tests {
         assert!(cinfo.enable_gsk_warm_start);
         assert!(cinfo.enable_shape_face_cache);
         assert!(cinfo.enable_circular_friction_cone);
+        assert!(cinfo.enable_angular_friction);
+        assert!(cinfo.enable_velocity_friction_switch);
         assert!(cinfo.enable_impulse_clipping);
         assert_eq!(cinfo.shape_key_layout, ShapeKeyLayout::SdkBits);
         assert!(cinfo.enable_solver_block_stream);

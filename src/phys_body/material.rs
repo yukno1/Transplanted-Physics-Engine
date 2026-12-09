@@ -33,8 +33,9 @@
 //!   (exactly what the SDK's `(priority << 16) | policy` max produces).
 //! - `m_staticFriction` combines with `COMBINE_MAX` as in the SDK. The extra
 //!   over dynamic friction is added to the contact row when the previous
-//!   step's friction impulse did not saturate; there is no velocity-level
-//!   static/dynamic switching.
+//!   step's friction impulse did not saturate. The optional velocity-RHS
+//!   feedback (`WorldCinfo::with_velocity_friction_switch`, default off) adds
+//!   the SDK's cross-step static/dynamic switch subset.
 
 /// How two materials' friction/restitution values are combined
 /// (`hknpMaterial::CombinePolicy`).

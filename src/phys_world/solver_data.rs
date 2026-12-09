@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::base_math::{Transform, Vec4, Vec4Ext};
+use crate::phys_solver::FrictionFeedback;
 use crate::phys_types::BodyId;
 use crate::phys_world::tasks::{
     PreparedContactPoint, PreparedContactRowGroup, PreparedRestitution,
@@ -426,6 +427,7 @@ impl SolverBlockStream {
                 friction_scale: desc.friction_scale,
                 max_contact_impulse: f32::MAX,
                 fraction_of_clipped_impulse_to_apply: 1.0,
+                friction_rhs: FrictionFeedback::default(),
             });
         }
         self.group_offsets.push(self.len);
@@ -715,6 +717,7 @@ mod tests {
                 friction_scale: 1.0,
                 max_contact_impulse: f32::MAX,
                 fraction_of_clipped_impulse_to_apply: 1.0,
+                friction_rhs: FrictionFeedback::default(),
             })
             .collect();
         PreparedContactRowGroup {

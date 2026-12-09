@@ -56,6 +56,8 @@ fn main() {
     benchmark_face_clip_scratch(narrowphase_iterations);
     benchmark_world_face_cache(fall_steps);
     benchmark_friction_cone(fall_steps);
+    benchmark_angular_friction(fall_steps);
+    benchmark_velocity_friction_switch(fall_steps);
     benchmark_impulse_clipping(fall_steps);
     benchmark_solver(solver_iterations);
     benchmark_world_fall(fall_bodies, fall_steps, 1, "world_fall_n");
@@ -727,6 +729,124 @@ fn benchmark_friction_cone(steps: usize) {
         steps,
         "ms/step",
         String::from("8 diagonal sliders on ground"),
+    );
+}
+
+fn benchmark_angular_friction(steps: usize) {
+    let steps = steps as u32;
+    // Eight spinning boxes on one ground plate: each manifold has a nonzero
+    // contactRadius and the angular branch shares the friction circle with
+    // the two tangential impulses.
+    let build_world = |angular_friction: bool| {
+        let mut world = World::new(WorldCinfo::new().with_angular_friction(angular_friction));
+        world.create_body(
+            &BodyCinfo::new(Arc::new(BoxShape::with_convex_radius(
+                Vec4::from_xyz(10.0, 0.5, 10.0),
+                0.0,
+            )) as Arc<dyn Shape>)
+            .with_position(Vec4::from_xyz(0.0, -0.5, 0.0)),
+        );
+        for index in 0..8 {
+            world.create_body(
+                &BodyCinfo::new(Arc::new(BoxShape::with_convex_radius(
+                    Vec4::from_xyz(0.25, 0.25, 0.25),
+                    0.0,
+                )) as Arc<dyn Shape>)
+                .with_motion_type(MotionType::Dynamic)
+                .with_position(Vec4::from_xyz(-4.2 + index as f32 * 1.2, 0.25, 0.0))
+                .with_angular_velocity(Vec4::from_xyz(0.0, 8.0, 0.0)),
+            );
+        }
+        world
+    };
+
+    let mut off = build_world(false);
+    let off_elapsed = measure(steps, || {
+        off.step(1.0 / 60.0);
+        black_box(off.last_contact_count())
+    });
+    report(
+        "world_angular_friction_off",
+        off_elapsed,
+        steps,
+        "ms/step",
+        String::from("8 spinning boxes on ground"),
+    );
+
+    let mut on = build_world(true);
+    let on_elapsed = measure(steps, || {
+        on.step(1.0 / 60.0);
+        black_box(on.last_contact_count())
+    });
+    report(
+        "world_angular_friction_on",
+        on_elapsed,
+        steps,
+        "ms/step",
+        String::from("8 spinning boxes on ground"),
+    );
+}
+
+fn benchmark_velocity_friction_switch(steps: usize) {
+    let steps = steps as u32;
+    const SLIDER_MATERIAL: MaterialId = MaterialId::new(43);
+
+    let build_world = |enabled: bool| {
+        let mut world = World::new(WorldCinfo::new().with_velocity_friction_switch(enabled));
+        let mut library = MaterialLibrary::new();
+        let low_dynamic = Material::DEFAULT
+            .with_dynamic_friction(0.05)
+            .with_static_friction(0.05);
+        library.set(MaterialId::PRESET_DEFAULT, low_dynamic);
+        library.set(SLIDER_MATERIAL, low_dynamic.with_static_friction(0.2));
+        world.set_material_library(library);
+        world.create_body(
+            &BodyCinfo::new(Arc::new(BoxShape::with_convex_radius(
+                Vec4::from_xyz(10.0, 0.5, 10.0),
+                0.0,
+            )) as Arc<dyn Shape>)
+            .with_position(Vec4::from_xyz(0.0, -0.5, 0.0)),
+        );
+        for index in 0..8 {
+            world.create_body(
+                &BodyCinfo::new(Arc::new(BoxShape::with_convex_radius(
+                    Vec4::from_xyz(0.25, 0.25, 0.25),
+                    0.0,
+                )) as Arc<dyn Shape>)
+                .with_motion_type(MotionType::Dynamic)
+                .with_mass(1.0)
+                .with_position(Vec4::from_xyz(-4.2 + index as f32 * 1.2, 0.25, 0.0))
+                .with_linear_velocity(Vec4::from_xyz(0.05, 0.0, 0.0))
+                .with_material(SLIDER_MATERIAL),
+            );
+        }
+        world
+    };
+
+    let mut off = build_world(false);
+    let off_elapsed = measure(steps, || {
+        off.step(1.0 / 60.0);
+        black_box(off.last_contact_count())
+    });
+    report(
+        "world_velocity_friction_switch_off",
+        off_elapsed,
+        steps,
+        "ms/step",
+        String::from("8 slow sliders on ground"),
+    );
+
+    let mut on = build_world(true);
+    let on_elapsed = measure(steps, || {
+        on.step(1.0 / 60.0);
+        black_box(on.last_contact_count())
+    });
+    report(
+        "world_velocity_friction_switch_on",
+        on_elapsed,
+        steps,
+        "ms/step",
+        String::from("8 slow sliders on ground"),
     );
 }
 

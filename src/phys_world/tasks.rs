@@ -21,7 +21,7 @@ use crate::base_thread::{Priority, TaskExecutor, TaskGraph};
 use crate::phys_collide::ShapeFaceCacheSnapshot;
 use crate::phys_collide::support::GskFeatures;
 use crate::phys_solver::{
-    ContactConstraint, ContactImpulse, SolveOptions, Solver, SolverBody,
+    ContactConstraint, ContactImpulse, FrictionFeedback, SolveOptions, Solver, SolverBody,
     clamp_tangent_pair_circular, contact_tangents,
 };
 use crate::phys_types::{BodyId, MotionId};
@@ -122,6 +122,9 @@ pub(crate) struct PreparedContactPoint {
     pub(crate) max_contact_impulse: f32,
     /// Applied fraction of the cap once an increment is clipped.
     pub(crate) fraction_of_clipped_impulse_to_apply: f32,
+    /// Cached velocity RHS of the friction Jacobian, zero unless the
+    /// velocity-level friction switch is enabled.
+    pub(crate) friction_rhs: FrictionFeedback,
 }
 
 /// Restitution bookkeeping of one manifold
@@ -158,6 +161,20 @@ struct ContactRowChunk {
     contact_keys: Vec<ContactKey>,
     contact_impulses: Vec<ContactImpulse>,
     events: Vec<PostCollideEvent>,
+}
+
+/// Deterministic `calcFrictContactRad` subset: distance from the manifold
+/// anchor (first point) to this contact point, with a squared epsilon floor
+/// for single-point manifolds. Exact `sqrt` replaces the SDK's 5-bit approximation.
+fn contact_radius_from_anchor(
+    points: &[PreparedContactPoint],
+    point: &PreparedContactPoint,
+) -> f32 {
+    let anchor = points
+        .first()
+        .map_or(point.position, |first| first.position);
+    let delta = point.position - anchor;
+    (delta.dot3(delta) + 1e-12).sqrt()
 }
 
 fn finalize_contact_rows_chunk(
@@ -220,6 +237,10 @@ fn finalize_contact_rows_chunk(
             constraint.max_contact_impulse = point.max_contact_impulse;
             constraint.fraction_of_clipped_impulse_to_apply =
                 point.fraction_of_clipped_impulse_to_apply;
+            constraint.contact_radius = contact_radius_from_anchor(&group.points, point);
+            constraint.friction_rhs_1 = point.friction_rhs.tangent_1;
+            constraint.friction_rhs_2 = point.friction_rhs.tangent_2;
+            constraint.friction_rhs_angular = point.friction_rhs.angular;
             chunk.constraints.push(constraint);
             chunk.contact_keys.push(ContactKey {
                 body_a: group.body_a,
@@ -417,17 +438,19 @@ fn solve_island_chunk(
     let mut bodies = buffers.solver_bodies.to_vec();
     let mut contacts = buffers.contact_impulses.to_vec();
     let mut friction_fractions = vec![0.0f32; buffers.contact_impulses.len()];
+    let mut friction_feedbacks = vec![FrictionFeedback::default(); buffers.contact_impulses.len()];
     let mut joints = buffers.joint_impulses.to_vec();
     let mut local = Vec::with_capacity(end - start);
 
     for (island_index, island) in islands.iter().enumerate().take(end).skip(start) {
         if !island.contacts.is_empty() {
-            solver.solve_contacts_subset_with_options(
+            solver.solve_contacts_subset_with_feedback(
                 &mut bodies,
                 buffers.constraints,
                 &island.contacts,
                 &mut contacts,
                 &mut friction_fractions,
+                &mut friction_feedbacks,
                 delta_time,
                 options,
             );
@@ -449,6 +472,11 @@ fn solve_island_chunk(
                 .contacts
                 .iter()
                 .map(|&i| (i, friction_fractions[i]))
+                .collect(),
+            friction_feedbacks: island
+                .contacts
+                .iter()
+                .map(|&i| (i, friction_feedbacks[i]))
                 .collect(),
             joints: island.joints.iter().map(|&i| (i, joints[i])).collect(),
         });
