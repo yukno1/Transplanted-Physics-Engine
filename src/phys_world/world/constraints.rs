@@ -247,6 +247,17 @@ impl World {
             })
     }
 
+    /// Iterate every live joint constraint in slot order (`getConstraints`).
+    pub fn constraints(&self) -> impl Iterator<Item = (ConstraintId, &WorldJoint)> + '_ {
+        self.joints.iter().enumerate().filter_map(|(slot, entry)| {
+            let entry = entry.as_ref()?;
+            Some((
+                crate::phys_world::constraint::constraint_id(slot),
+                &entry.joint,
+            ))
+        })
+    }
+
     /// Set or clear the cone/twist limits of a ragdoll joint.
     ///
     /// Fails for IDs that do not resolve to a live ragdoll joint.
