@@ -70,7 +70,48 @@ fn simplified_constructor_keeps_queryable_geometry() {
 }
 
 #[test]
+fn inner_sphere_limit_disabled_keeps_requested_convex_radius() {
+    // Port of NpConvexHullSimplificationLimitTest::testBox (first block):
+    // m_limitSimplificationsBasedOnInnerSphereRadius = -1 keeps boxRadius.
+    let config = HullSimplifyConfig::default();
+    let shape = ConvexHullShape::try_from_points_simplified(cube_points(0.01), 0.01, config)
+        .expect("box hull");
+    assert!(
+        (shape.convex_radius() - 0.01).abs() <= 0.01 * 0.001,
+        "convex radius {}",
+        shape.convex_radius()
+    );
+}
+
+#[test]
+fn inner_sphere_limit_caps_convex_radius_to_five_percent() {
+    // testBox second block: enabling the limit caps the radius at
+    // innerSphereRadius * 0.05; the SDK treats the config value as an enable
+    // flag and hardcodes the 5% ratio.
+    let config = HullSimplifyConfig {
+        limit_simplifications_based_on_inner_sphere_radius: 0.05,
+        ..HullSimplifyConfig::default()
+    };
+    let shape = ConvexHullShape::try_from_points_simplified(cube_points(0.01), 0.01, config)
+        .expect("limited box hull");
+    assert!(
+        shape.convex_radius() <= 0.01 * 0.05,
+        "convex radius {}",
+        shape.convex_radius()
+    );
+}
+
+#[test]
 fn invalid_simplify_config_is_reported() {
+    let config = HullSimplifyConfig {
+        limit_simplifications_based_on_inner_sphere_radius: f32::NAN,
+        ..HullSimplifyConfig::default()
+    };
+    assert!(ConvexHullShape::try_from_points_simplified(cube_points(1.0), 0.0, config,).is_err());
+}
+
+#[test]
+fn invalid_tolerance_simplify_config_is_reported() {
     let config = HullSimplifyConfig {
         tolerance: -0.1,
         ..HullSimplifyConfig::default()

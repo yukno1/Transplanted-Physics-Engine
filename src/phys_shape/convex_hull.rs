@@ -16,7 +16,8 @@ use core::any::Any;
 use glam::{Mat3, Quat, Vec4};
 
 use crate::base_geometry::convex_hull::{
-    HullSimplifyConfig, build_convex_hull, build_convex_hull_with_tolerance, simplify_convex_hull,
+    HullSimplifyConfig, INNER_SPHERE_SIMPLIFICATION_PERCENTAGE, build_convex_hull,
+    build_convex_hull_with_tolerance, inner_sphere_radius, simplify_convex_hull,
 };
 use crate::base_math::{Aabb, Vec4Ext};
 use crate::phys_types::{CollisionDispatchType, ShapeFlags, ShapeType};
@@ -153,17 +154,30 @@ impl ConvexHullShape {
     /// The default point-cloud constructors do not simplify. Lower-dimensional
     /// clouds remain unchanged; degenerate simplification returns an error so
     /// callers can fall back to [`ConvexHullShape::try_from_points`].
+    ///
+    /// When
+    /// [`HullSimplifyConfig::limit_simplifications_based_on_inner_sphere_radius`]
+    /// is non-negative, a positive `convex_radius` is capped at 5% of the hull
+    /// inner-sphere radius (`hknpConvexShape.cpp:1451-1460`). The SDK treats
+    /// the config field as an enable flag and hardcodes the 5% ratio.
     pub fn try_from_points_simplified(
         points: Vec<Vec4>,
         convex_radius: f32,
         config: HullSimplifyConfig,
     ) -> Result<Self, ConvexHullBuildError> {
         let hull = build_convex_hull(&points)?;
+        let radius = if config.limit_simplifications_based_on_inner_sphere_radius >= 0.0
+            && convex_radius > 0.0
+        {
+            convex_radius.min(inner_sphere_radius(&hull) * INNER_SPHERE_SIMPLIFICATION_PERCENTAGE)
+        } else {
+            convex_radius
+        };
         let simplified = simplify_convex_hull(&hull, config)?;
         Ok(Self::new(
             simplified.vertices().to_vec(),
             simplified.faces().to_vec(),
-            convex_radius,
+            radius,
         ))
     }
 

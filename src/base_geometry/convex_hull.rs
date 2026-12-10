@@ -18,10 +18,15 @@ use std::collections::BTreeSet;
 
 use crate::base_math::{Vec4, Vec4Ext};
 
+use crate::base_geometry::inner_sphere::calculate_inner_sphere;
 use crate::base_geometry::weld::{WeldError, WeldOptions, weld_vertices};
 
 /// Default weld tolerance applied before hull construction.
 pub const DEFAULT_HULL_TOLERANCE: f32 = 1e-6;
+
+/// Percentage of the hull inner-sphere radius used to cap both simplification
+/// tolerance and convex radius (`hknpConvexShape.cpp:1294`, hardcoded in SDK).
+pub const INNER_SPHERE_SIMPLIFICATION_PERCENTAGE: f32 = 0.05;
 
 /// Maximum number of planes handled by the deterministic plane-merge subset.
 const MAX_SIMPLIFY_PLANES: usize = 128;
@@ -39,6 +44,12 @@ pub struct HullSimplifyConfig {
     pub max_vertices: Option<usize>,
     /// Merge near-coplanar faces before optional vertex decimation.
     pub merge_near_coplanar: bool,
+    /// When non-negative, cap both the effective simplification tolerance and
+    /// the convex radius to 5% of the hull inner-sphere radius
+    /// (`hknpConvexShapeBuildConfig::m_limitSimplificationsBasedOnInnerSphereRadius`).
+    /// The SDK treats the field as an enable flag only; the 5% ratio is fixed.
+    /// Negative values disable the cap. Default: `-1.0`.
+    pub limit_simplifications_based_on_inner_sphere_radius: f32,
 }
 
 impl Default for HullSimplifyConfig {
@@ -48,6 +59,7 @@ impl Default for HullSimplifyConfig {
             min_cos_angle: 0.999,
             max_vertices: None,
             merge_near_coplanar: true,
+            limit_simplifications_based_on_inner_sphere_radius: -1.0,
         }
     }
 }
@@ -341,6 +353,9 @@ fn validate_simplify_config(config: &HullSimplifyConfig) -> Result<(), HullError
         || config.min_cos_angle < -1.0
         || config.min_cos_angle > 1.0
         || config.max_vertices.is_some_and(|max| max < 4)
+        || !config
+            .limit_simplifications_based_on_inner_sphere_radius
+            .is_finite()
     {
         return Err(HullError::InvalidConfig);
     }
@@ -360,8 +375,7 @@ pub fn merge_coplanar_planes(
     validate_simplify_config(&HullSimplifyConfig {
         tolerance,
         min_cos_angle,
-        max_vertices: None,
-        merge_near_coplanar: true,
+        ..HullSimplifyConfig::default()
     })?;
     if hull.dimension() != HullDimension::Volume || hull.faces().len() > MAX_SIMPLIFY_PLANES {
         return Err(HullError::Degenerate);
@@ -430,12 +444,20 @@ pub fn simplify_convex_hull(
         return Ok(hull.clone());
     }
 
+    let tolerance = if config.limit_simplifications_based_on_inner_sphere_radius >= 0.0 {
+        config
+            .tolerance
+            .min(inner_sphere_radius(hull) * INNER_SPHERE_SIMPLIFICATION_PERCENTAGE)
+    } else {
+        config.tolerance
+    };
+
     let mut current = hull.clone();
-    if config.merge_near_coplanar && config.tolerance > 0.0 {
-        current = merge_coplanar_planes(&current, config.tolerance, config.min_cos_angle)?;
+    if config.merge_near_coplanar && tolerance > 0.0 {
+        current = merge_coplanar_planes(&current, tolerance, config.min_cos_angle)?;
     }
     if let Some(max_vertices) = config.max_vertices {
-        current = decimate_vertices(&current, max_vertices, config.tolerance)?;
+        current = decimate_vertices(&current, max_vertices, tolerance)?;
     }
     Ok(current)
 }
@@ -477,6 +499,65 @@ fn planes_from_hull(hull: &ConvexHull3D) -> Result<Vec<HullPlane>, HullError> {
         Err(HullError::Degenerate)
     } else {
         Ok(planes)
+    }
+}
+
+/// Radius of the largest sphere inside `hull` (`getInnerSphereRadius` in
+/// `hknpConvexShape.cpp:1223-1258`).
+///
+/// Face planes are converted to the inward-test convention used by
+/// [`calculate_inner_sphere`] and the hull vertex centroid is used as the
+/// initial center. Degenerate/low-dimensional hulls and solver failures fall
+/// back to half of the smallest AABB extent, matching the SDK's
+/// `calcInnerSphereAabb` fallback.
+pub fn inner_sphere_radius(hull: &ConvexHull3D) -> f32 {
+    let fallback = aabb_inner_sphere_radius(hull.vertices());
+    let Ok(planes) = planes_from_hull(hull) else {
+        return fallback;
+    };
+    if planes.len() < 4 {
+        return fallback;
+    }
+    let mut center = Vec4::ZERO;
+    center.w = 1.0;
+    for &vertex in hull.vertices() {
+        center.x += vertex.x;
+        center.y += vertex.y;
+        center.z += vertex.z;
+    }
+    let count = hull.vertices().len() as f32;
+    center.x /= count;
+    center.y /= count;
+    center.z /= count;
+    let planes: Vec<Vec4> = planes
+        .iter()
+        .map(|plane| Vec4::new(plane.normal.x, plane.normal.y, plane.normal.z, plane.offset))
+        .collect();
+    match calculate_inner_sphere(&planes, center) {
+        Ok((_, radius)) if radius.is_finite() && radius > 0.0 => radius,
+        _ => fallback,
+    }
+}
+
+fn aabb_inner_sphere_radius(vertices: &[Vec4]) -> f32 {
+    if vertices.is_empty() {
+        return 0.0;
+    }
+    let mut min = Vec4::splat(f32::MAX);
+    let mut max = Vec4::splat(f32::MIN);
+    for &vertex in vertices {
+        min.x = min.x.min(vertex.x);
+        min.y = min.y.min(vertex.y);
+        min.z = min.z.min(vertex.z);
+        max.x = max.x.max(vertex.x);
+        max.y = max.y.max(vertex.y);
+        max.z = max.z.max(vertex.z);
+    }
+    let extent = (max.x - min.x).min(max.y - min.y).min(max.z - min.z);
+    if extent.is_finite() && extent > 0.0 {
+        extent * 0.5
+    } else {
+        0.0
     }
 }
 
@@ -907,6 +988,68 @@ mod tests {
         assert_eq!(hull.dimension(), HullDimension::Volume);
         assert_eq!(hull.vertices().len(), 8);
         assert_eq!(hull.faces().len(), 12);
+    }
+
+    #[test]
+    fn inner_sphere_radius_matches_cube_half_extent() {
+        let hull = build_convex_hull(&cube()).unwrap();
+        let radius = inner_sphere_radius(&hull);
+        assert!((radius - 1.0).abs() <= 0.01, "radius {radius}");
+    }
+
+    #[test]
+    fn inner_sphere_radius_falls_back_for_lower_dimensions() {
+        let line =
+            build_convex_hull(&[Vec4::from_xyz(0.0, 0.0, 0.0), Vec4::from_xyz(2.0, 0.0, 0.0)])
+                .unwrap();
+        assert_eq!(inner_sphere_radius(&line), 0.0);
+    }
+
+    #[test]
+    fn inner_sphere_limit_caps_simplification_tolerance() {
+        let mut points = cube();
+        points.push(Vec4::from_xyz(0.0, 0.0, 1.01));
+        let hull = build_convex_hull(&points).unwrap();
+        let radius = inner_sphere_radius(&hull);
+        assert!(radius > 0.0 && radius <= 1.0 + 1e-3, "radius {radius}");
+        let config = HullSimplifyConfig {
+            tolerance: 0.1,
+            max_vertices: Some(8),
+            ..HullSimplifyConfig::default()
+        };
+        let limited = simplify_convex_hull(
+            &hull,
+            HullSimplifyConfig {
+                limit_simplifications_based_on_inner_sphere_radius: 0.05,
+                ..config
+            },
+        )
+        .unwrap();
+        let capped_tolerance = config
+            .tolerance
+            .min(radius * INNER_SPHERE_SIMPLIFICATION_PERCENTAGE);
+        let explicit = simplify_convex_hull(
+            &hull,
+            HullSimplifyConfig {
+                tolerance: capped_tolerance,
+                ..config
+            },
+        )
+        .unwrap();
+        assert_eq!(limited, explicit);
+    }
+
+    #[test]
+    fn nan_inner_sphere_limit_is_rejected() {
+        let hull = build_convex_hull(&cube()).unwrap();
+        let config = HullSimplifyConfig {
+            limit_simplifications_based_on_inner_sphere_radius: f32::NAN,
+            ..HullSimplifyConfig::default()
+        };
+        assert_eq!(
+            simplify_convex_hull(&hull, config),
+            Err(HullError::InvalidConfig)
+        );
     }
 
     #[test]
