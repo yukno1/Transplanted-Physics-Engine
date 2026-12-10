@@ -1527,3 +1527,22 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 - `docs/phase9-test-matrix.md`：#24 → Ported（结构/行为等价），计数 12 Ported / 7 Partial / 22 Blocked；新增场景行 S39。`README.md` 模块表/计数同步。
 - 门禁：触及文件 `rustfmt --edition 2024 --check --config skip_children=true`、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿（不触热路径，bench 冒烟仅作回归确认）。
+
+## 43. 高度场 min-max 树与 HNP-1300（#18 `NpHeightFieldShapeUnitTest`，2026-12-10）
+
+### 43.1 落地范围
+
+- **`MinMaxQuadTree`**（新建 `src/phys_shape/height_field_min_max_tree.rs`）：逐式移植 `hknpMinMaxQuadTree.{h,cpp,inl}` 的 `init`（金字塔层数、`m_offset`/`m_multiplier`/`m_invMultiplier`）、`setMinMax`（`(h-offset)*invMultiplier ± 1` 饱和到 `u16`、按 `(x&1)+2*(z&1)` 打包）、`getMinMax`、`updateRegion`/`buildTree`（越界 min→`0xffff`、max→0），并在 `phys_shape/mod.rs` 导出 `MinMaxQuadTree`/`MinMaxLevel`。
+- **`HeightFieldShape::with_min_max_tree`**（`src/phys_shape/height_field.rs`）：opt-in 构造器，逐样本 `set_min_max` 后 `build_tree`，`min_max_tree()` 访问器对应 SDK `m_boundingVolumeData`；默认构造器与 `with_quad_type` 保持 `None`，奇数尺寸返回 `InvalidDimensions`（SDK `init` 要求偶数）。
+- **`invMultiplier` 守卫**（`hknpMinMaxQuadTree.cpp:42`）：`max <= min` 时取 `0.0`，复现 HNP-1300「平坦高度场不能产生 INF」回归。`tests/original_unit_tests.rs::np_height_field_shape_test_heights` 复刻 C++ `testHeights` 的 10 个平坦高度用例 + 非平坦有限正值断言。
+
+### 43.2 行为与一致性
+
+- 树为纯新增 opt-in 表示，不替换默认扫描版 `get_min_max_in_region_inclusive`；`ShapeKeyLayout` 默认值、raycast/leaf-key、宽相与求解器均未改动，`GOLDEN_TRACE_30`、S1–S39、`glam_parity` 逐位不变。
+- 新增测试：`tests/original_unit_tests.rs` 1 个 `testHeights` 移植；`height_field_min_max_tree.rs` 6 个单测（flat 守卫、非 flat 倒数、量化往返、两层聚合、非方形层分辨率、重复构造逐位相等）。既有 4 个高度场集成测试与 19 个 `height_field`/`height_field_min_max_tree` 单测全绿。
+- 已知偏差：树的 `u16` 量化含 ±1 保护与饱和，不宣称与扫描版 min/max 逐位等价；padding 格（SDK 构建器的 `HK_REAL_MAX` 填充）不在本项；Rust `round` 与 SDK `storeSaturateUint16` 在极端值上可能差 1 LSB（单测按 `4×multiplier` 容差）；不宣称与 C++ 量化逐位一致。
+
+### 43.3 矩阵与门禁
+
+- `docs/phase9-test-matrix.md`：#18 → Ported（opt-in 树 + HNP-1300 回归），计数 13 Ported / 6 Partial / 22 Blocked；新增场景行 S40。`README.md` 模块表/计数同步。
+- 门禁：触及文件 `rustfmt --edition 2024 --check --config skip_children=true`、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿（不触热路径，bench 冒烟仅作回归确认）。

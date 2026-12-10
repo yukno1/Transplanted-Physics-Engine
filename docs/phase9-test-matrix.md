@@ -49,7 +49,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 15 | `NpDeflectedSphereCastTest` | 偏转球投射 | Blocked | 基础 `shape_cast` 已实现（Phase 11）；`hknpDeflectedLinearCast` 未移植 |
 | 16 | `NpEstimateNumShapeKeysTest` | shape key 数量估计 | Blocked | shape key 迭代器未移植 |
 | 17 | `NpEventsAfterWorldCopyTest` | world 拷贝后事件 | Blocked | world copy/事件未移植 |
-| 18 | `NpHeightFieldShapeUnitTest` | 高度场采样/AABB/单元 | Partial（2026-12-09） | 网格/scale/AABB + shape key 迭代（`leaf_key::height_field_shape_keys`）、`get_min_max_in_region_inclusive`（扫描版，结果与 tree 对外等价）、`QuadType`/`cell_triangle_indices`/`cell_triangle_vertices` 已覆盖（`original_unit_tests.rs` 三个移植子测试）；min-max quad tree 与 `invMultiplier` 编码（`testHeights`）未移植；默认折叠的 raycast 顶点序保持仓库原序（与 SDK 绕序不同，见 `height_field.rs` 模块文档） |
+| 18 | `NpHeightFieldShapeUnitTest` | 高度场采样/AABB/单元 | Ported（2026-12-10） | 网格/scale/AABB + shape key 迭代（`leaf_key::height_field_shape_keys`）、`get_min_max_in_region_inclusive`（扫描版）、`QuadType`/`cell_triangle_indices`/`cell_triangle_vertices` 已覆盖；`MinMaxQuadTree`（`hknpMinMaxQuadTree` u16 量化/±1 保护带/金字塔层）通过 `HeightFieldShape::with_min_max_tree` opt-in 提供，`np_height_field_shape_test_heights` 移植 HNP-1300 flat `invMultiplier==0` 回归；偏差：默认仍走扫描版（树查询不逐位等价）、奇数尺寸返回错误（不实现 padding 格）、默认折叠 raycast 顶点序为仓库原序（见 `height_field.rs` 模块文档） |
 | 19 | `NpInnerSphereTest` | 内接球 | Ported（2026-12-09） | `base_geometry::calculate_inner_sphere` 逐式移植 `hkGeometryUtils::calculateInnerSphere`（滚动点/平面收缩，平面集由 `phys_shape::inner_sphere_planes` 从多边形面推导）；`tests/inner_sphere.rs` 移植 basic/random/invalid 三个子测试（1%/2% 容差与原测试一致）；偏差：随机凸体用确定性 QuickHull 子集而非 `makeFromVertices`、RNG 为测试本地 LCG、不宣称与 C++ 逐位一致 |
 | 20 | `NpManyBodiesTest` | 大量 body 创建/销毁 | Ported（结构） | body 数量/生命周期；原测试的 capacity/碰撞统计语义有差异 |
 | 21 | `NpMassPropertiesTreeTest` | 质量属性树 | Partial（2026-11-22） | `MassPropertiesTree`/`CompressedMassProperties` 四子成组压缩聚合已实现；真实资产 golden 未验证 |
@@ -74,7 +74,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 40 | `NpWorldSnapshotTest` | world 快照/拷贝 | Partial | 已新增 `World::snapshot`/`hvk-trace`；完整 world copy 未移植 |
 | 41 | `TimeStampHash` | 时间戳哈希（辅助） | Blocked | 原版 determinism util 未移植 |
 
-**结论**：41 个中当前可落地 12 个 Ported + 7 个 Partial（2026-12-10：网格 leaf shape 查询 #24 转为 Ported、凸包简化上限 #12 转为 Ported；2026-12-09：高度场扩展 #18 保持 Partial、约束映射 #2 转为 Ported（结构）、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包构建与质量属性树/重建精度为 #13/#14/#21/#29 Partial），其余 22 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
+**结论**：41 个中当前可落地 13 个 Ported + 6 个 Partial（2026-12-10：高度场 min-max 树与 HNP-1300 #18 转为 Ported、网格 leaf shape 查询 #24 转为 Ported、凸包简化上限 #12 转为 Ported；2026-12-09：约束映射 #2、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包构建与质量属性树/重建精度为 #13/#14/#21/#29 Partial），其余 22 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
 
 ## 3. Rust 测试矩阵（新增）
 
@@ -119,6 +119,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | S37 | 凸体内接球 | L1 | 盒 (5,2.5,3.5) 内接球半径 ≈ 最小半长（1% 容差）；随机点云凸体（8/16/32/64 顶点 × 10）的计算半径在爬山微调半径的 2% 内；初值在体外返回失败；同输入重复调用逐位一致 | `tests/inner_sphere.rs`、`src/base_geometry/inner_sphere.rs`、`src/phys_shape/mod.rs::inner_sphere_planes` |
 | S38 | 凸包内接球简化上限 | L1/L2 | 立方体半边长 0.01：关闭上限时凸半径 ≈ 0.01（0.1% 容差）；开启后 ≤ 0.0005；开启时的简化结果 == 用显式裁剪 tolerance 运行的结果；默认配置下既有简化与 world 轨迹逐位不变 | `tests/convex_hull_simplification.rs`、`src/base_geometry/convex_hull.rs`、`src/phys_shape/convex_hull.rs` |
 | S39 | 网格 leaf shape 枚举与收集 | L1/L2 | 4 三角形两四边形网格：`mesh_shape_keys` 产出 4 个升序 portable key 且逐 key 解码回索引；每个 key 的 `leaf_triangle_vertices` 与 SDK helper 的 xyz 几何一致（1e-6）；scale (1,2,3) 烘焙进顶点与 collector 缩放逐分量相等；compound 嵌套 key 保留 child index 与 inner triangle 位；越界 key/index 返回失败 | `tests/original_unit_tests.rs::np_mesh_shape_leaf_shape_query`、`src/phys_shape/mesh.rs::leaf_triangle_vertices`、`src/phys_collide/query.rs::leaf_key` |
+| S40 | 高度场 min-max 树与 HNP-1300 | L1 | 平坦 2×2 高度场（高度 `i+4·eps`，i=0..10）：`with_min_max_tree` 的 `invMultiplier == 0.0` 且有限；非平坦场 `invMultiplier > 0` 且有限；`u16` 量化往返误差 ≤ `4·multiplier`；两层树全局 min/max 聚合正确；非方形 6×4 层分辨率序列为 (3,2)/(2,1)/(1,1)；重复构造逐位相等；默认构造器无树、既有扫描 min/max 位相等 | `tests/original_unit_tests.rs::np_height_field_shape_test_heights`、`src/phys_shape/height_field_min_max_tree.rs`、`src/phys_shape/height_field.rs` |
 
 ## 4. 基准场景（`cargo bench -p proton-engine --bench simulation`）
 
