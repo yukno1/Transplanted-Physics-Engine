@@ -13,9 +13,10 @@
 //! always used. One documented deviation: the raycast/leaf-key traversal keeps
 //! this port's original vertex order `(0,1,3)/(0,3,2)` for the default fold
 //! instead of the SDK's `(0,2,3)/(3,1,0)` winding, so default query results stay
-//! bitwise identical. The SDK min-max quad tree and its `invMultiplier` encoding
-//! are not ported; [`HeightFieldShape::get_min_max_in_region_inclusive`] scans
-//! the region directly (same result, no tree).
+//! bitwise identical. [`HeightFieldShape::get_min_max_in_region_inclusive`]
+//! scans the region directly by default; the SDK's quantized min-max quad tree
+//! is available opt-in through [`HeightFieldShape::with_min_max_tree`]
+//! (`hknpMinMaxQuadTree`, including the flat-grid `invMultiplier` guard).
 
 use core::any::Any;
 
@@ -26,6 +27,7 @@ use crate::base_math::Aabb;
 use crate::base_math::Vec4Ext;
 use crate::phys_types::{CollisionDispatchType, ShapeFlags, ShapeType};
 
+use crate::phys_shape::height_field_min_max_tree::MinMaxQuadTree;
 use crate::phys_shape::mass::mass_from_aabb;
 use crate::phys_shape::{
     MassConfig, MassError, MassProperties, MassQuality, Shape, TriangleShape, aabb_bounding_radius,
@@ -102,6 +104,7 @@ pub struct HeightFieldShape {
     heights: Vec<f32>,
     aabb: Aabb,
     quad_type: QuadType,
+    min_max_tree: Option<MinMaxQuadTree>,
 }
 
 impl HeightFieldShape {
@@ -155,6 +158,7 @@ impl HeightFieldShape {
             heights,
             aabb,
             quad_type: QuadType::default(),
+            min_max_tree: None,
         })
     }
 
@@ -169,6 +173,43 @@ impl HeightFieldShape {
     ) -> Result<Self, HeightFieldError> {
         let mut shape = Self::new(int_size_x, int_size_z, scale, heights)?;
         shape.quad_type = quad_type;
+        Ok(shape)
+    }
+
+    /// Build a height field with an SDK-style min-max quad tree attached
+    /// (`hknpHeightFieldShape` bounding volume).
+    ///
+    /// The tree quantizes sample heights to `u16` with a guard that makes the
+    /// reciprocal step zero for flat fields (HNP-1300). Both grid dimensions
+    /// must be even, matching `hknpMinMaxQuadTree::init`; odd dimensions return
+    /// [`HeightFieldError::InvalidDimensions`]. The default constructors leave
+    /// the tree absent and keep the direct-scan min/max path unchanged.
+    pub fn with_min_max_tree(
+        int_size_x: usize,
+        int_size_z: usize,
+        scale: Vec4,
+        heights: Vec<f32>,
+    ) -> Result<Self, HeightFieldError> {
+        if int_size_x % 2 != 0 || int_size_z % 2 != 0 {
+            return Err(HeightFieldError::InvalidDimensions);
+        }
+        let mut shape = Self::new(int_size_x, int_size_z, scale, heights)?;
+        let min_height = shape.heights.iter().copied().fold(f32::INFINITY, f32::min) * scale.y;
+        let max_height = shape
+            .heights
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max)
+            * scale.y;
+        let mut tree = MinMaxQuadTree::init(int_size_x, int_size_z, min_height, max_height);
+        for z in 0..int_size_z {
+            for x in 0..int_size_x {
+                let sample = shape.heights[z * int_size_x + x] * scale.y;
+                tree.set_min_max(x, z, sample, sample);
+            }
+        }
+        tree.build_tree();
+        shape.min_max_tree = Some(tree);
         Ok(shape)
     }
 
@@ -222,11 +263,18 @@ impl HeightFieldShape {
         self.quad_type
     }
 
+    /// Optional SDK-style min-max quad tree (`m_boundingVolumeData`).
+    #[inline]
+    pub fn min_max_tree(&self) -> Option<&MinMaxQuadTree> {
+        self.min_max_tree.as_ref()
+    }
+
     /// Inclusive sample min/max over a sub-rectangle, scaled to world Y
     /// (`getMinMaxInRegionInclusive`).
     ///
-    /// The SDK answers from a per-cell min-max quad tree; this port scans the
-    /// region directly, producing the same result without the tree.
+    /// The default path scans the region directly. An SDK-style quantized
+    /// min-max tree is available via [`HeightFieldShape::with_min_max_tree`],
+    /// but its `u16` encoding does not answer this query bit-for-bit.
     ///
     /// # Panics
     /// Panics when the region is empty or out of range.

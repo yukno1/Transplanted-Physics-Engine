@@ -327,10 +327,9 @@ fn collect_leaf_triangles(
 
 #[test]
 fn np_height_field_shape_unit_test_structural() {
-    // Partial port of NpHeightFieldShapeUnitTest: samples/AABB/scale.
-    // The SDK min-max quad tree (m_boundingVolumeData/m_minMaxTree invMultiplier)
-    // is not ported; shape keys, region min/max and cell triangle indices are
-    // covered by the dedicated tests below.
+    // Structural subset of NpHeightFieldShapeUnitTest: samples/AABB/scale.
+    // Shape keys, region min/max, cell triangle indices and the SDK min-max
+    // quad tree (HNP-1300 invMultiplier) are covered by dedicated tests below.
     let heightfield = HeightFieldShape::new(
         3,
         3,
@@ -345,6 +344,39 @@ fn np_height_field_shape_unit_test_structural() {
     let aabb = heightfield.aabb();
     assert!(aabb.min.abs_diff_eq(Vec3A::ZERO, 0.0));
     assert!(aabb.max.abs_diff_eq(Vec3A::new(2.0, 8.0, 2.0), 0.0));
+}
+
+#[test]
+fn np_height_field_shape_test_heights() {
+    // Port of NpHeightFieldShapeUnitTest::testHeights (HNP-1300): a flat
+    // height field must not produce an INF invMultiplier. The SDK guard sets
+    // it to zero when max <= min (hknpMinMaxQuadTree.cpp:42).
+    const EPS: f32 = 4.0 * f32::EPSILON;
+    for i in 0..10 {
+        let height = i as f32 + EPS;
+        let shape = HeightFieldShape::with_min_max_tree(2, 2, Vec4::ONE, vec![height; 4])
+            .expect("flat 2x2 height field");
+        let tree = shape.min_max_tree().expect("bounding volume tree");
+        let inv_mul = tree.inv_multiplier();
+        assert_eq!(inv_mul, 0.0, "flat height {height} with invMul {inv_mul}");
+        assert!(inv_mul > -f32::MAX && inv_mul < f32::MAX);
+    }
+
+    // Non-flat field: the reciprocal step is finite and positive.
+    let shape = HeightFieldShape::with_min_max_tree(2, 2, Vec4::ONE, vec![0.0, 10.0, 10.0, 0.0])
+        .expect("sloped 2x2 height field");
+    let tree = shape.min_max_tree().expect("bounding volume tree");
+    assert!(
+        tree.inv_multiplier() > 0.0 && tree.inv_multiplier().is_finite(),
+        "non-flat invMultiplier {}",
+        tree.inv_multiplier()
+    );
+
+    // Odd dimensions are rejected by the opt-in tree constructor.
+    assert_eq!(
+        HeightFieldShape::with_min_max_tree(3, 2, Vec4::ONE, vec![0.0; 6]),
+        Err(proton::phys_shape::height_field::HeightFieldError::InvalidDimensions)
+    );
 }
 
 #[test]

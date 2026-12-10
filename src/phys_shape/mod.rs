@@ -67,6 +67,7 @@ pub mod compound;
 pub mod convex_hull;
 pub mod cylinder;
 pub mod height_field;
+pub mod height_field_min_max_tree;
 pub mod mass;
 pub mod mesh;
 pub mod scaled;
@@ -79,6 +80,7 @@ pub use compound::{CompoundShape, ShapeInstance};
 pub use convex_hull::{ConvexHullBuildError, ConvexHullShape};
 pub use cylinder::CylinderShape;
 pub use height_field::{HeightFieldShape, QuadType};
+pub use height_field_min_max_tree::{MinMaxLevel, MinMaxQuadTree};
 pub use mass::{
     CompressedMassProperties, MassConfig, MassDistribution, MassError, MassProperties,
     MassPropertiesTree, MassQuality, PackedUnitVector4, PackedVector3, ShapeCacheKey,
