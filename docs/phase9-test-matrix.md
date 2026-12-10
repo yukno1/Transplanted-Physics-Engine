@@ -55,7 +55,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 21 | `NpMassPropertiesTreeTest` | 质量属性树 | Partial（2026-11-22） | `MassPropertiesTree`/`CompressedMassProperties` 四子成组压缩聚合已实现；真实资产 golden 未验证 |
 | 22 | `NpMeshShapeCompressionTests` | 压缩网格 | Blocked | `hknpCompressedMeshShape` 未移植 |
 | 23 | `NpMeshShapeInteriorPrimitivesTest` | 网格内部图元 | Blocked | 复合窄相/内部三角形未移植 |
-| 24 | `NpMeshShapeUnitTest` | 网格 BVH/三角形 | Partial | 顶点/三角形/BVH 叶子覆盖已覆盖；leaf shape 查询未移植 |
+| 24 | `NpMeshShapeUnitTest` | 网格 BVH/三角形 | Ported（2026-12-10） | 顶点/三角形/BVH 叶子覆盖 + `leaf_key::mesh_shape_keys`/`mesh_triangle_index`（`hknpShapeKeyIterator` 子集）、`MeshShape::leaf_triangle_vertices`（`getLeafShapes` 三角形子集）+ `original_unit_tests.rs` 的 `np_mesh_shape_leaf_shape_query`（key 枚举/顶点收集/缩放等价/compound 嵌套 key）；偏差：compressed/extern 网格属 #22、key 为 Portable 编码不宣称与 SDK 逐位一致、无 material/connectivity |
 | 25 | `NpMotionSpeedLimitTest` | 速度上限 | Ported（2026-12-09） | `MotionProperties` 速度模板 + 幂等裁剪 + 下一步同步 + 求解回写限速；仅线/角速度上限，damping/gravity factor 与 C++ 资产精度未移植 |
 | 26 | `NpMutableConvexShapeTest` | 可变凸形状 | Blocked | mutability/signals 未移植 |
 | 27 | `NpMutablePrimitiveConvexShapeTest` | 可变基础凸体 | Blocked | 同上 |
@@ -74,7 +74,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 40 | `NpWorldSnapshotTest` | world 快照/拷贝 | Partial | 已新增 `World::snapshot`/`hvk-trace`；完整 world copy 未移植 |
 | 41 | `TimeStampHash` | 时间戳哈希（辅助） | Blocked | 原版 determinism util 未移植 |
 
-**结论**：41 个中当前可落地 11 个 Ported + 8 个 Partial（2026-12-10：凸包简化上限 #12 转为 Ported；2026-12-09：高度场扩展 #18 保持 Partial、约束映射 #2 转为 Ported（结构）、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包构建与质量属性树/重建精度为 #13/#14/#21/#29 Partial），其余 22 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
+**结论**：41 个中当前可落地 12 个 Ported + 7 个 Partial（2026-12-10：网格 leaf shape 查询 #24 转为 Ported、凸包简化上限 #12 转为 Ported；2026-12-09：高度场扩展 #18 保持 Partial、约束映射 #2 转为 Ported（结构）、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包构建与质量属性树/重建精度为 #13/#14/#21/#29 Partial），其余 22 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
 
 ## 3. Rust 测试矩阵（新增）
 
@@ -118,6 +118,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | S36 | body↔约束映射一致性 | L2 | 每个 live body 的 `constraints_of_body` 与全量 `constraints` 扫描交集完全一致；4950 个 ball-socket 约束分批（每批 100、倒序）销毁后逐批校验；端点总数 == 2×约束数 | `tests/body_to_constraints_map.rs`、`src/phys_world/world/constraints.rs` |
 | S37 | 凸体内接球 | L1 | 盒 (5,2.5,3.5) 内接球半径 ≈ 最小半长（1% 容差）；随机点云凸体（8/16/32/64 顶点 × 10）的计算半径在爬山微调半径的 2% 内；初值在体外返回失败；同输入重复调用逐位一致 | `tests/inner_sphere.rs`、`src/base_geometry/inner_sphere.rs`、`src/phys_shape/mod.rs::inner_sphere_planes` |
 | S38 | 凸包内接球简化上限 | L1/L2 | 立方体半边长 0.01：关闭上限时凸半径 ≈ 0.01（0.1% 容差）；开启后 ≤ 0.0005；开启时的简化结果 == 用显式裁剪 tolerance 运行的结果；默认配置下既有简化与 world 轨迹逐位不变 | `tests/convex_hull_simplification.rs`、`src/base_geometry/convex_hull.rs`、`src/phys_shape/convex_hull.rs` |
+| S39 | 网格 leaf shape 枚举与收集 | L1/L2 | 4 三角形两四边形网格：`mesh_shape_keys` 产出 4 个升序 portable key 且逐 key 解码回索引；每个 key 的 `leaf_triangle_vertices` 与 SDK helper 的 xyz 几何一致（1e-6）；scale (1,2,3) 烘焙进顶点与 collector 缩放逐分量相等；compound 嵌套 key 保留 child index 与 inner triangle 位；越界 key/index 返回失败 | `tests/original_unit_tests.rs::np_mesh_shape_leaf_shape_query`、`src/phys_shape/mesh.rs::leaf_triangle_vertices`、`src/phys_collide/query.rs::leaf_key` |
 
 ## 4. 基准场景（`cargo bench -p proton-engine --bench simulation`）
 

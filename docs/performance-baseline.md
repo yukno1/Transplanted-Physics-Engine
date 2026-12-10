@@ -1509,3 +1509,21 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 - `docs/phase9-test-matrix.md`：#12 → Ported（上限配置），计数 11 Ported / 8 Partial / 22 Blocked；新增场景行 S38。`README.md` 模块表/计数与本报告同步。
 - 门禁：触及文件 `rustfmt --edition 2024 --check --config skip_children=true`、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。
+
+## 42. 网格 leaf shape 查询（#24 `NpMeshShapeUnitTest`，2026-12-10）
+
+### 42.1 落地范围
+
+- **`MeshShape::leaf_triangle_vertices`**（`src/phys_shape/mesh.rs`）：按存储三角形索引顺序返回 leaf 三角形三个世界顶点（`hknpMeshShape::getLeafShapes` 三角形子集），越界返回 `None`；形状层不解析 `ShapeKey`，维持 `phys_shape → phys_collide` 零反向依赖。
+- **`leaf_key::{mesh_shape_keys, mesh_triangle_index}`**（`src/phys_collide/query.rs`）：仿 `height_field_shape_keys` 按索引升序列出网格三角形的 portable key；`mesh_triangle_index` 校验 key 类型与索引范围后解码回三角形索引，与既有 `mesh_leaf_key`（Portable 布局）逐位一致；在 `phys_collide/mod.rs` 重新导出。
+
+### 42.2 行为与一致性
+
+- 全部为查询侧新增 API，不修改 `ShapeKeyLayout` 默认值、`WorldCinfo::with_sdk_shape_keys`、宽相或求解器；默认查询/世界轨迹逐位不变，`GOLDEN_TRACE_30`、S1–S38、`glam_parity` 不变。
+- 新增测试：`tests/original_unit_tests.rs` 的 `np_mesh_shape_leaf_shape_query`（key 枚举/解码、leaf 顶点与 SDK helper xyz 几何、baked-vs-collector 缩放等价、compound 嵌套 key 编码）；`src/phys_shape/mesh.rs` 1 个单测（顶点顺序、越界）。既有 `np_mesh_shape_unit_test_structural` 与 mesh 单测保持不动。
+- 已知偏差：`hknpCompressedMeshShape`/`hknpExternMeshShape` 属 #22（Blocked），本测试以 `MeshShape` + `CompoundShape` 结构替代；key 为 Portable 编码，不宣称与 SDK `hknpShapeKey` 逐位相同；无 material/connectivity 解码（shape tag codec 属 #38）。
+
+### 42.3 矩阵与门禁
+
+- `docs/phase9-test-matrix.md`：#24 → Ported（结构/行为等价），计数 12 Ported / 7 Partial / 22 Blocked；新增场景行 S39。`README.md` 模块表/计数同步。
+- 门禁：触及文件 `rustfmt --edition 2024 --check --config skip_children=true`、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿（不触热路径，bench 冒烟仅作回归确认）。
