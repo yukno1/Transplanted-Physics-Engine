@@ -372,6 +372,52 @@ pub fn merge_coplanar_planes(
     tolerance: f32,
     min_cos_angle: f32,
 ) -> Result<ConvexHull3D, HullError> {
+    let merged = merged_hull_planes(hull, tolerance, min_cos_angle)?;
+
+    if merged.len() < 4 || merged.len() > MAX_SIMPLIFY_PLANES {
+        return Err(HullError::Degenerate);
+    }
+    let candidates = intersect_planes(&merged, tolerance)?;
+    build_convex_hull_with_tolerance(&candidates, tolerance)
+}
+
+/// Face planes of a volumetric hull, with coplanar adjacent triangles merged
+/// back into one polygon plane.
+///
+/// This is the query-side counterpart of [`merge_coplanar_planes`]: the same
+/// adjacency/union-find merge rule, but returning only the support planes
+/// instead of rebuilding a hull. A plane is `Vec4(normal, w)` with `xyz` = unit
+/// outward normal and `w = -normal·vertex`; a point is inside when
+/// `dot4xyz1 = normal·p + w <= 0`. That is the plane convention expected by
+/// [`deflected_sphere_cast`](crate::base_geometry::deflected_cast::deflected_sphere_cast)
+/// and by [`calculate_inner_sphere`].
+///
+/// `tolerance` and `min_cos_angle` have the same meaning as in
+/// [`HullSimplifyConfig`]; non-finite or out-of-range values report
+/// [`HullError::InvalidConfig`]. Lower-dimensional hulls report
+/// [`HullError::Degenerate`], as does a result outside the 4..=128 plane range.
+pub fn hull_face_planes(
+    hull: &ConvexHull3D,
+    tolerance: f32,
+    min_cos_angle: f32,
+) -> Result<Vec<Vec4>, HullError> {
+    let merged = merged_hull_planes(hull, tolerance, min_cos_angle)?;
+    if merged.len() < 4 || merged.len() > MAX_SIMPLIFY_PLANES {
+        return Err(HullError::Degenerate);
+    }
+    Ok(merged
+        .into_iter()
+        .map(|plane| Vec4::new(plane.normal.x, plane.normal.y, plane.normal.z, plane.offset))
+        .collect())
+}
+
+/// Group triangle face planes into merged polygon planes (shared by
+/// [`merge_coplanar_planes`] and [`hull_face_planes`]).
+fn merged_hull_planes(
+    hull: &ConvexHull3D,
+    tolerance: f32,
+    min_cos_angle: f32,
+) -> Result<Vec<HullPlane>, HullError> {
     validate_simplify_config(&HullSimplifyConfig {
         tolerance,
         min_cos_angle,
@@ -423,11 +469,7 @@ pub fn merge_coplanar_planes(
         merged.push(HullPlane { normal, offset });
     }
 
-    if merged.len() < 4 || merged.len() > MAX_SIMPLIFY_PLANES {
-        return Err(HullError::Degenerate);
-    }
-    let candidates = intersect_planes(&merged, tolerance)?;
-    build_convex_hull_with_tolerance(&candidates, tolerance)
+    Ok(merged)
 }
 
 /// Move every face plane of a volumetric hull inward by `distance` and rebuild

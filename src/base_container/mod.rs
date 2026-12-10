@@ -10,6 +10,7 @@
 //! | [`HashMap`] | `hkHashMap` | `std::collections::HashMap` with a deterministic FNV-1a hasher |
 //! | [`HashSet`] | `hkHashSet` | `std::collections::HashSet` with the same hasher |
 //! | [`HkHasher`] | `hkHash` (`hkHashBase`) | fixed-seed deterministic hashing |
+//! | [`CompressedIntArray`] / [`IntSize`] | `hknpConnectivityGraph::CompressedIntArray` | runtime 8/16/32-bit packing into 32-bit words; standalone container subset |
 //!
 //! # Zero external dependencies
 //!
@@ -46,6 +47,7 @@
 
 pub mod array;
 pub mod block_stream;
+pub mod compressed_int_array;
 pub mod hash;
 pub mod hash_map;
 pub mod hash_set;
@@ -54,6 +56,7 @@ pub use array::Array;
 pub use block_stream::{
     BLOCK_DATA_SIZE, BLOCK_HEADER_SIZE, BLOCK_TOTAL_SIZE, BlockStream, default_block_capacity,
 };
+pub use compressed_int_array::{CompressedIntArray, IntSize};
 pub use hash::{BuildHkHasher, HkHasher};
 pub use hash_map::{HashMap, TryInsertResult};
 pub use hash_set::HashSet;

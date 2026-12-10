@@ -1566,3 +1566,24 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 - `docs/phase9-test-matrix.md`：#14 → Ported 并修正备注口径，计数 14 Ported / 5 Partial / 22 Blocked；新增场景行 S41。`README.md` 模块表新增 ConvexHull 构建配置行、计数同步。
 - 门禁：触及文件 `rustfmt --edition 2024 --check --config skip_children=true`、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿（不触热路径，bench 冒烟仅作回归确认）。
+
+## 45. 偏转球投射与压缩整数数组（#15 + #8，2026-12-10）
+
+### 45.1 落地范围
+
+- **偏转球投射**（`src/base_geometry/deflected_cast.rs`，新模块）：逐式移植 `hkGeometryUtils::deflectedSphereCast`（`original/Common/Source/Common/GeometryUtilities/Misc/hkGeometryUtils.cpp:2360-2447`）——`c_planeConvexRadius = 0.0001` 的平面内缩、逐平面沿线求交取最近命中、按命中平面反射方向、刷新剩余直线距离，最多 `maxIterations` 次；同时移植 `hkGeometryProcessing::intersectLineWithPlane`（`hkGeometryProcessing.inl:365-375`）。`squaredDistanceFromPointToInfLine` 的 SDK 实现未随源码发布，按点到直线投影公式重写（返回平方距离并写出投影长度，语义即 C++ 调用点的 `toi` 出参）。
+- **凸包面平面**（`src/base_geometry/convex_hull.rs`）：把 `merge_coplanar_planes` 的邻接并查集+支撑平面合并主体抽为私有 `merged_hull_planes`，新增 `hull_face_planes(hull, tolerance, min_cos_angle) -> Result<Vec<Vec4>, HullError>` 返回合并后的多边形支撑平面（`Vec4(normal, -support)`，`normal·p + w <= 0` 为内部）；`merge_coplanar_planes` 改为复用同一主体再走三平面求交重建，行为不变。
+- **压缩整数数组**（`src/base_container/compressed_int_array.rs`，新模块）：移植 `hknpConnectivityGraph::CompressedIntArray`（`hknpConnectivityGraph.h:127-184`、`.inl:127-175`、`.cpp:533-541`）——`IntSize`（`UNINITIALIZED/UINT8/UINT16/UINT32`，判别值 0/4/2/1）、`getIntSizeFromValue`、`setBitsAndSize`（`((size-1) >> (intSize>>1)) + 1` 个 u32 字）、`clear`、`get/set` 小端打包；越界 panic，debug 构建校验值宽度。`hknpConnectivityGraph` 本体（按边表选择宽度、遍历消费方）不在本阶段。
+- **测试**：`tests/deflected_sphere_cast.rs`（7 个测试：6 组手工平面场景 + 16 个确定性随机凸包）与 `tests/compressed_int_array.rs`（宽度阈值 + 三宽度 20 元素读写并整组回读）；模块内另有 3 + 4 个单测与 doc 示例。随机顶点用固定种子本地 LCG（`0x12345678`）替代 `hkUnitTest::PseudoRandomGenerator`。
+
+### 45.2 行为与一致性
+
+- 两个模块均为独立新增：`deflected_sphere_cast`/`hull_face_planes` 是纯函数，`CompressedIntArray` 是独立容器，均不被 `World::step`/加载路径调用；默认热路径与既有基准场景零改动。
+- `GOLDEN_TRACE_30`、S1–S41 与既有集成测试逐位不变（本次改动不触 world/shape 构造路径）；`merge_coplanar_planes` 的公开签名、简化结果与既有测试输出不变（仅内部改为复用 `merged_hull_planes`）。
+- 已知偏差：#15 只覆盖 `hkGeometryUtils::deflectedSphereCast` 的平面集形式，`hknpDeflectedLinearCast`（世界/形状层偏转投射）仍未移植；随机凸包用例的顶点流与 C++ 不同，且 C++ `squaredDistanceFromPointToInfLine` 无源码可对照，故不宣称与 C++ 逐位一致（几何断言按原测试 1e-3 容差）。#8 只移植独立容器，`hknpConnectivityGraph` 依赖的连通图/边表语义未移植。
+
+### 45.3 矩阵与门禁
+
+- `docs/phase9-test-matrix.md`：#15、#8 → Ported 并补备注口径（原 #15 备注「基础 shape_cast 已实现」与测试实际调用的 `deflectedSphereCast` 不符，已修正），计数 16 Ported / 5 Partial / 20 Blocked；新增场景行 S42（偏转球投射）与 S43（压缩整数数组）。`README.md` 模块表新增「偏转球投射」「压缩整数数组」两行、§8 新增补口条目、两处计数同步。
+- 基准（本机 quick 采集，不触热路径，仅冒烟记录；宿主负载敏感、不同运行波动较大）：`deflected_sphere_cast_hull_planes` 约 0.33–0.61 µs/iter（51 个合并面平面）；`compressed_int_array_U8`/`U16`/`U32` 约 1.4–2.6 µs/iter（每 iter 512 次 set + 512 次 get）。既有 `world_fall_n`、`convex_hull_simplify_octagonal_prism` 等场景与 §44 基线同量级。
+- 门禁：触及文件 `rustfmt --edition 2024 --check --config skip_children=true`、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、`RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿；全仓 `cargo fmt --all -- --check` 仍会在若干未触及的既有文件上报差异（这些文件内容与 HEAD 逐字节相同，属工具链既有差异，非本阶段引入）。

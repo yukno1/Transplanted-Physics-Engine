@@ -39,14 +39,14 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 5 | `NpBreakableCompoundShapeTest` | 可破坏复合体 | Blocked | `hknpBreakableCompoundShape` 未移植 |
 | 6 | `NpCalcAabbWithScaleTest` | 缩放形状 AABB | Ported（scaled convex） | `ScaledConvexShape` 支持 `ScaleSurface`/`ScaleVertices` 与旋转世界 AABB；compound/mesh 的缩放仍未移植 |
 | 7 | `NpCollisionCachePropertiesTest` | 碰撞缓存属性 | Blocked | collision cache 未移植 |
-| 8 | `NpCompressedIntArrayTest` | 压缩整数数组 | Blocked | 相关容器未移植 |
+| 8 | `NpCompressedIntArrayTest` | 压缩整数数组 | Ported（2026-12-10） | `base_container::CompressedIntArray`/`IntSize` 移植 `hknpConnectivityGraph::CompressedIntArray`（8/16/32 位小端打包、`getIntSizeFromValue`、`setBitsAndSize`/`clear`/`get`/`set`）；`tests/compressed_int_array.rs` 移植 `testGetBitsFromValue` 与三宽度 `testSetGet`，并在写入后整组回读以捕获跨元素打包破坏；`hknpConnectivityGraph` 本体（按边表选择宽度、遍历消费方）未移植 |
 | 9 | `NpConnectivityGraphTest` | 凸体连接图 | Blocked | connectivity graph 未移植 |
 | 10 | `NpConstraintDataMemoryMapTest` | 约束内存布局 | Blocked | 约束系统未移植 |
 | 11 | `NpConstraintDeepCopyTest` | 约束深拷贝 | Blocked | 约束系统未移植 |
 | 12 | `NpConvexHullSimplificationLimitTest` | 凸包简化上限 | Ported（2026-12-10，上限配置） | `HullSimplifyConfig::limit_simplifications_based_on_inner_sphere_radius`（默认 -1 关闭，非负值开启；SDK 百分比硬编码 0.05）+ `base_geometry::inner_sphere_radius`（平面/质心 + AABB 回退）；`simplify_convex_hull` 裁剪 tolerance、`try_from_points_simplified` 裁剪凸半径；`tests/convex_hull_simplification.rs` 移植 `testBox` 的关闭/开启两断言；`m_minArea`/`m_minEdgeLength`/`ensureContainment` 与布尔运算未移植（不在原 `testBox` 断言内） |
 | 13 | `NpConvexHullUtilTest` | 点云→凸包 | Partial（2026-11-23） | `ConvexHullShape::try_from_points`/`from_points` + `base_geometry` 确定性 QuickHull 子集已实现；`hknpConvexHullUtil` 的 face connectivity/质量属性未移植 |
 | 14 | `NpConvexShapeConstructionTest` | 凸形状构建/面信息 | Ported（2026-12-10） | 点云凸包 + `ShapeFace`/`polytope_faces` + 确定性简化已实现；`ConvexBuildConfig`（`build_faces`/`shrink_by_radius`/`extra_transform`/`mass_config`）与 `try_from_half_extents_with_config`/`try_from_points_with_config` 复刻 SDK `BuildConfig` 开关与 radius 收缩语义（nominal 质量属性独立于收缩顶点）；`original_unit_tests.rs::np_convex_shape_construction_test` 移植 13 个 SDK 活跃子测试的 AABB/flags/惯性断言。偏差：原测试 volume/COM 断言在 SDK 已注释、face connectivity/mutable shape 不在该测试断言内（仍属 #26/#27）；半径收缩对一般凸体为平面内缩近似，`extra_transform` 用固定 seed，不宣称与 C++ 逐位一致 |
-| 15 | `NpDeflectedSphereCastTest` | 偏转球投射 | Blocked | 基础 `shape_cast` 已实现（Phase 11）；`hknpDeflectedLinearCast` 未移植 |
+| 15 | `NpDeflectedSphereCastTest` | 偏转球投射 | Ported（2026-12-10） | `base_geometry::deflected_sphere_cast` 逐式移植 `hkGeometryUtils::deflectedSphereCast`（`c_planeConvexRadius=0.0001`、逐平面内缩、沿方向求交、反射与剩余距离刷新、20 次迭代上限）；新增 `intersect_line_with_plane`（`hkGeometryProcessing.inl:365-375`）与 `hull_face_planes`（共面三角形合并为多边形平面，供随机凸体用例）；`tests/deflected_sphere_cast.rs` 移植单平面/双平面/双平面棱边/两平面间滑动/第三平面阻挡/角落阻挡 6 组手工场景 + 16 个确定性随机凸包（质心内接球半半径、目标 `(1,1,1)`、最大平面距离 + 投射半径 ≈ 0，容差 1e-3）；偏差：随机顶点用本地 LCG、`squaredDistanceFromPointToInfLine` 按投影公式重写（SDK 未发布该实现）、不宣称与 C++ 逐位一致；`hknpDeflectedLinearCast`（世界/形状层）仍未移植 |
 | 16 | `NpEstimateNumShapeKeysTest` | shape key 数量估计 | Blocked | shape key 迭代器未移植 |
 | 17 | `NpEventsAfterWorldCopyTest` | world 拷贝后事件 | Blocked | world copy/事件未移植 |
 | 18 | `NpHeightFieldShapeUnitTest` | 高度场采样/AABB/单元 | Ported（2026-12-10） | 网格/scale/AABB + shape key 迭代（`leaf_key::height_field_shape_keys`）、`get_min_max_in_region_inclusive`（扫描版）、`QuadType`/`cell_triangle_indices`/`cell_triangle_vertices` 已覆盖；`MinMaxQuadTree`（`hknpMinMaxQuadTree` u16 量化/±1 保护带/金字塔层）通过 `HeightFieldShape::with_min_max_tree` opt-in 提供，`np_height_field_shape_test_heights` 移植 HNP-1300 flat `invMultiplier==0` 回归；偏差：默认仍走扫描版（树查询不逐位等价）、奇数尺寸返回错误（不实现 padding 格）、默认折叠 raycast 顶点序为仓库原序（见 `height_field.rs` 模块文档） |
@@ -74,7 +74,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 40 | `NpWorldSnapshotTest` | world 快照/拷贝 | Partial | 已新增 `World::snapshot`/`hvk-trace`；完整 world copy 未移植 |
 | 41 | `TimeStampHash` | 时间戳哈希（辅助） | Blocked | 原版 determinism util 未移植 |
 
-**结论**：41 个中当前可落地 14 个 Ported + 5 个 Partial（2026-12-10：凸形状构建配置 #14、高度场 min-max 树与 HNP-1300 #18、网格 leaf shape 查询 #24、凸包简化上限 #12 转为 Ported；2026-12-09：约束映射 #2、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包算法族与质量属性树/重建精度为 #13/#21/#29 Partial），其余 22 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
+**结论**：41 个中当前可落地 16 个 Ported + 5 个 Partial（2026-12-10：偏转球投射 #15、压缩整数数组 #8、凸形状构建配置 #14、高度场 min-max 树与 HNP-1300 #18、网格 leaf shape 查询 #24、凸包简化上限 #12 转为 Ported；2026-12-09：约束映射 #2、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包算法族与质量属性树/重建精度为 #13/#21/#29 Partial），其余 20 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
 
 ## 3. Rust 测试矩阵（新增）
 
@@ -121,6 +121,8 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | S39 | 网格 leaf shape 枚举与收集 | L1/L2 | 4 三角形两四边形网格：`mesh_shape_keys` 产出 4 个升序 portable key 且逐 key 解码回索引；每个 key 的 `leaf_triangle_vertices` 与 SDK helper 的 xyz 几何一致（1e-6）；scale (1,2,3) 烘焙进顶点与 collector 缩放逐分量相等；compound 嵌套 key 保留 child index 与 inner triangle 位；越界 key/index 返回失败 | `tests/original_unit_tests.rs::np_mesh_shape_leaf_shape_query`、`src/phys_shape/mesh.rs::leaf_triangle_vertices`、`src/phys_collide/query.rs::leaf_key` |
 | S40 | 高度场 min-max 树与 HNP-1300 | L1 | 平坦 2×2 高度场（高度 `i+4·eps`，i=0..10）：`with_min_max_tree` 的 `invMultiplier == 0.0` 且有限；非平坦场 `invMultiplier > 0` 且有限；`u16` 量化往返误差 ≤ `4·multiplier`；两层树全局 min/max 聚合正确；非方形 6×4 层分辨率序列为 (3,2)/(2,1)/(1,1)；重复构造逐位相等；默认构造器无树、既有扫描 min/max 位相等 | `tests/original_unit_tests.rs::np_height_field_shape_test_heights`、`src/phys_shape/height_field_min_max_tree.rs`、`src/phys_shape/height_field.rs` |
 | S41 | 凸形状构建配置与 radius 收缩 | L1/L2 | 半边长 (1,2,3)、radius 0.25：half-extents/8 顶点的 zero/shrink/expand × faces on/off 六组 AABB（nominal ±(1,2,3)、expanded ±(1.25,2.25,3.25)，eps 0.001）与 flags/volume 一致；`build_faces=false` 走无面回退；固定 seed extra-transform 的旋转+平移盒 AABB（eps 0.13）；变换后惯性张量逆旋回局部与 box 解析公式 3×3 全分量误差 < 0.01；原构造器几何与 `shrink_by_radius=false` 配置逐位相等；shrink 平面内缩 0.25 后 box 顶点 ±0.75、退化走原 hull、零距离/低维 no-op | `tests/original_unit_tests.rs::np_convex_shape_construction_test`、`src/phys_shape/convex_hull.rs`、`src/base_geometry/convex_hull.rs::shrink_hull` |
+| S42 | 偏转球投射（#15） | L1 | 单平面 `z=-1` 从 `(0,0,8)` 到 `(0,0,-8)`：结果 `(0,0,0)`（容差 1e-3，含 0.0001 凸半径留隙）；双平面、双平面棱边、两平面间滑动至 `(-8,0,0)`、第三平面 `(-1,0,0,w=-7)` 停在 `(-6,0,0)`、角落平面 `(0,-1,0,w=-1)` 停在 `(-8,0,0)`；16 个确定性随机凸包（64 点 LCG，1/4 缩放）：质心内接球半半径投射到 `(1,1,1)` 后 `max(plane·out+w) + castRadius ∈ (-0.001, 0.001)`；同输入重复调用逐位一致 | `tests/deflected_sphere_cast.rs`、`src/base_geometry/deflected_cast.rs`、`src/base_geometry/convex_hull.rs::hull_face_planes` |
+| S43 | 压缩整数数组（#8） | L1 | `getIntSizeFromValue`：`0/0xff→U8`、`0x100/0xffff→U16`、`0x10000/0xffffffff→U32`；三宽度各 20 元素：`storage` 字数 == 20/每字值数，`set` 后立即 `get` 相等，`set(0,N)` 后 `get(0)==N`，写入循环后整组回读相等；越界 `get` 触发 panic；同输入重复运行逐位一致 | `tests/compressed_int_array.rs`、`src/base_container/compressed_int_array.rs` |
 
 ## 4. 基准场景（`cargo bench -p proton-engine --bench simulation`）
 

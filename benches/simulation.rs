@@ -16,7 +16,11 @@ use proton::body::{BodyCinfo, MotionProperties};
 use proton::collide::{
     BodyAabb, BroadPhase, BroadPhaseConfig, BroadPhaseScratch, closest_points, collide,
 };
-use proton::geometry::HullSimplifyConfig;
+use proton::container::{CompressedIntArray, IntSize};
+use proton::geometry::{
+    HullSimplifyConfig, build_convex_hull, calculate_inner_sphere, deflected_sphere_cast,
+    hull_face_planes,
+};
 use proton::math::Vec4Ext;
 use proton::math::{Aabb, Mat3, Quat, Transform, Vec4};
 use proton::np_types::{BodyId, MaterialId, MotionType};
@@ -110,6 +114,8 @@ fn main() {
     benchmark_gsk_warm_start(stack_steps as u32);
     benchmark_solver_block_stream(stack_steps as u32);
     benchmark_convex_hull_simplification(narrowphase_iterations);
+    benchmark_deflected_cast(query_iterations);
+    benchmark_compressed_int_array(query_iterations);
     benchmark_raycast_world(query_iterations);
     benchmark_shape_cast_world(query_iterations);
     benchmark_joint_chain(joint_bodies, joint_steps);
@@ -580,6 +586,89 @@ fn benchmark_convex_hull_simplification(iterations: u32) {
         "ms/iter",
         String::from("16-to-8"),
     );
+}
+
+fn benchmark_deflected_cast(iterations: u32) {
+    // Base-geometry-only scenario: 64 deterministic random points build a hull
+    // once, its merged polygon planes and inner sphere are precomputed, then the
+    // measured loop is the 20-iteration deflected sphere cast alone.
+    let mut points = Vec::new();
+    let mut state = 0x1234_5678u32;
+    let mut random = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    for _ in 0..64 {
+        points.push(Vec4::from_xyz(
+            random() * 0.25,
+            random() * 0.25,
+            random() * 0.25,
+        ));
+    }
+    let hull = build_convex_hull(&points).expect("64 random points build a hull");
+    let planes = hull_face_planes(&hull, 1.0e-4, 0.999).expect("merged hull planes");
+    let mut center = Vec4::ZERO;
+    center.w = 1.0;
+    for vertex in hull.vertices() {
+        center.x += vertex.x;
+        center.y += vertex.y;
+        center.z += vertex.z;
+    }
+    let count = hull.vertices().len() as f32;
+    center.x /= count;
+    center.y /= count;
+    center.z /= count;
+    let (center, radius) = calculate_inner_sphere(&planes, center).expect("inner sphere");
+    let cast_radius = 0.5 * radius;
+    let target = Vec4::new(1.0, 1.0, 1.0, 0.0);
+
+    let elapsed = measure(iterations, || {
+        black_box(deflected_sphere_cast(
+            &planes,
+            center,
+            cast_radius,
+            target,
+            20,
+        ));
+        0
+    });
+    report_us(
+        "deflected_sphere_cast_hull_planes",
+        elapsed,
+        iterations,
+        format!("planes={}", planes.len()),
+    );
+}
+
+fn benchmark_compressed_int_array(iterations: u32) {
+    // `setBitsAndSize` runs once; each measured iteration does 512 packed
+    // writes followed by 512 packed reads, for each of the three widths.
+    for int_size in [IntSize::U8, IntSize::U16, IntSize::U32] {
+        let mut ints = CompressedIntArray::new();
+        ints.set_bits_and_size(int_size, 512);
+        // Stay inside the packed width: `set` debug-asserts the value fits.
+        let mask = if int_size.bits() >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << int_size.bits()) - 1
+        };
+        let elapsed = measure(iterations, || {
+            for index in 0..512usize {
+                ints.set(index, (index as u32).wrapping_mul(0x9e37_79b9) & mask);
+            }
+            let mut checksum = 0u32;
+            for index in 0..512usize {
+                checksum = checksum.wrapping_add(ints.get(index));
+            }
+            black_box(checksum as usize)
+        });
+        report_us(
+            &format!("compressed_int_array_{int_size:?}"),
+            elapsed,
+            iterations,
+            String::from("512 set + 512 get"),
+        );
+    }
 }
 
 fn benchmark_face_clip_scratch(iterations: u32) {
