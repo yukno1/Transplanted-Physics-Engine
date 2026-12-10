@@ -8,6 +8,13 @@
 //! Static and keyframed bodies do **not** merge islands: two separate stacks on
 //! the same ground are two islands, which is what enables per-island sleeping
 //! and parallel solving later.
+//!
+//! # Union-find note
+//!
+//! The private `find`/`union` helpers below are intentionally kept separate from
+//! `base_container::UnionFind`. The island code's `usize` parent array and
+//! island ordering are behavior-bearing; switching to the `hkUnionFind` port
+//! would change the solver sweep order and needs its own bitwise validation.
 
 use crate::phys_types::BodyId;
 

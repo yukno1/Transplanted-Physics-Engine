@@ -14,7 +14,8 @@ use std::time::Instant;
 use proton::body::material::{Material, MaterialLibrary};
 use proton::body::{BodyCinfo, MotionProperties};
 use proton::collide::{
-    BodyAabb, BroadPhase, BroadPhaseConfig, BroadPhaseScratch, closest_points, collide,
+    BodyAabb, BroadPhase, BroadPhaseConfig, BroadPhaseScratch, ConnectivityGraph,
+    ConnectivityGraphMask, DisjointInput, Edge, NodeId, closest_points, collide,
 };
 use proton::container::{CompressedIntArray, IntSize};
 use proton::geometry::{
@@ -116,6 +117,8 @@ fn main() {
     benchmark_convex_hull_simplification(narrowphase_iterations);
     benchmark_deflected_cast(query_iterations);
     benchmark_compressed_int_array(query_iterations);
+    let graph_large_iterations = if quick { 2 } else { 5 };
+    benchmark_connectivity_graph(query_iterations, graph_large_iterations);
     benchmark_raycast_world(query_iterations);
     benchmark_shape_cast_world(query_iterations);
     benchmark_joint_chain(joint_bodies, joint_steps);
@@ -669,6 +672,75 @@ fn benchmark_compressed_int_array(iterations: u32) {
             String::from("512 set + 512 get"),
         );
     }
+}
+
+fn benchmark_connectivity_graph(small_iterations: u32, large_iterations: u32) {
+    // Small graph: the 10-node / 10-edge fixture from the unit test.
+    let edges = [
+        Edge::new(NodeId::new(1), NodeId::new(3)),
+        Edge::new(NodeId::new(9), NodeId::new(5)),
+        Edge::new(NodeId::new(5), NodeId::new(0)),
+        Edge::new(NodeId::new(9), NodeId::new(6)),
+        Edge::new(NodeId::new(5), NodeId::new(6)),
+        Edge::new(NodeId::new(0), NodeId::new(6)),
+        Edge::new(NodeId::new(4), NodeId::new(0)),
+        Edge::new(NodeId::new(4), NodeId::new(8)),
+        Edge::new(NodeId::new(8), NodeId::new(0)),
+        Edge::new(NodeId::new(8), NodeId::new(2)),
+    ];
+    let mut graph = ConnectivityGraph::new();
+    graph
+        .initialize(10, &edges)
+        .expect("small connectivity graph");
+    let mask = ConnectivityGraphMask::new(&graph);
+    let input = DisjointInput::with_mask(&mask);
+    let elapsed = measure(small_iterations, || {
+        black_box(graph.find_disjoint_sets(&input).sets.len())
+    });
+    report_us(
+        "connectivity_graph_find_disjoint_small",
+        elapsed,
+        small_iterations,
+        format!("nodes={} edges={}", graph.node_count(), graph.edge_count()),
+    );
+
+    // Very large graph: 4000 nodes / 120000 edges, mirrored from the C++ test.
+    const N: u32 = 4000;
+    const E: u32 = 120_000;
+    const EDGES_PER_NODE: u32 = E / N;
+    let large_edges: Vec<Edge> = (0..E)
+        .map(|i| {
+            Edge::new(
+                NodeId::new((i / EDGES_PER_NODE) as u16),
+                NodeId::new((i % N) as u16),
+            )
+        })
+        .collect();
+    let mut large = ConnectivityGraph::new();
+    let elapsed = measure(large_iterations, || {
+        large
+            .initialize(N as usize, &large_edges)
+            .expect("very large connectivity graph");
+        0
+    });
+    report_us(
+        "connectivity_graph_build_very_large",
+        elapsed,
+        large_iterations,
+        format!("nodes={N} edges={E}"),
+    );
+
+    let large_mask = ConnectivityGraphMask::new(&large);
+    let large_input = DisjointInput::with_mask(&large_mask);
+    let elapsed = measure(large_iterations, || {
+        black_box(large.find_disjoint_sets(&large_input).sets.len())
+    });
+    report_us(
+        "connectivity_graph_find_disjoint_very_large",
+        elapsed,
+        large_iterations,
+        format!("nodes={N} edges={E}"),
+    );
 }
 
 fn benchmark_face_clip_scratch(iterations: u32) {

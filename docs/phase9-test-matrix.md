@@ -40,7 +40,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 6 | `NpCalcAabbWithScaleTest` | 缩放形状 AABB | Ported（scaled convex） | `ScaledConvexShape` 支持 `ScaleSurface`/`ScaleVertices` 与旋转世界 AABB；compound/mesh 的缩放仍未移植 |
 | 7 | `NpCollisionCachePropertiesTest` | 碰撞缓存属性 | Blocked | collision cache 未移植 |
 | 8 | `NpCompressedIntArrayTest` | 压缩整数数组 | Ported（2026-12-10） | `base_container::CompressedIntArray`/`IntSize` 移植 `hknpConnectivityGraph::CompressedIntArray`（8/16/32 位小端打包、`getIntSizeFromValue`、`setBitsAndSize`/`clear`/`get`/`set`）；`tests/compressed_int_array.rs` 移植 `testGetBitsFromValue` 与三宽度 `testSetGet`，并在写入后整组回读以捕获跨元素打包破坏；`hknpConnectivityGraph` 本体（按边表选择宽度、遍历消费方）未移植 |
-| 9 | `NpConnectivityGraphTest` | 凸体连接图 | Blocked | connectivity graph 未移植 |
+| 9 | `NpConnectivityGraphTest` | 凸体连接图 | Ported（2026-12-10，图/掩码子集） | `phys_collide::ConnectivityGraph`/`ConnectivityGraphMask`/`DisjointInput`/`DisjointResult` 移植 `hknpConnectivityGraph` + `hknpConnectivityGraphMask`：边按 `(nodeA,nodeB)` 排序、`edgeIdsB` 与 node→edge 索引的 8/16/32 位压缩（`first+1` 哨兵）、`findEdge`/`forEachNodeEdge`/`findNodeEdges`/`findBoundaryEdges`/`getOppositeNode`、并查集分组 + 外部锚点节点 + 最大集合前置、禁用边/锚点掩码与 `Set::makeMask`；`base_container::{BitSet, UnionFind, CompressedIntArray}` 为通用复用件；`tests/connectivity_graph.rs` 移植全部 15 个子测试并加越界输入、重复边/自环两个补充测试。偏差：owned `DisjointResult` 取代 `Buffer`/`LocalBuffer`，查询返回 `Option`、`initialize` 返回 `Result`；`PackedManifold` pack/unpack 与 `m_manifolds` 载荷、`hknpConnectivityGraphBuilder`、`hknpShapeConnectivityGraph` 未移植；重复边的 edgeId 映射不宣称与 C++ 快速排序逐位一致 |
 | 10 | `NpConstraintDataMemoryMapTest` | 约束内存布局 | Blocked | 约束系统未移植 |
 | 11 | `NpConstraintDeepCopyTest` | 约束深拷贝 | Blocked | 约束系统未移植 |
 | 12 | `NpConvexHullSimplificationLimitTest` | 凸包简化上限 | Ported（2026-12-10，上限配置） | `HullSimplifyConfig::limit_simplifications_based_on_inner_sphere_radius`（默认 -1 关闭，非负值开启；SDK 百分比硬编码 0.05）+ `base_geometry::inner_sphere_radius`（平面/质心 + AABB 回退）；`simplify_convex_hull` 裁剪 tolerance、`try_from_points_simplified` 裁剪凸半径；`tests/convex_hull_simplification.rs` 移植 `testBox` 的关闭/开启两断言；`m_minArea`/`m_minEdgeLength`/`ensureContainment` 与布尔运算未移植（不在原 `testBox` 断言内） |
@@ -74,7 +74,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 40 | `NpWorldSnapshotTest` | world 快照/拷贝 | Partial | 已新增 `World::snapshot`/`hvk-trace`；完整 world copy 未移植 |
 | 41 | `TimeStampHash` | 时间戳哈希（辅助） | Blocked | 原版 determinism util 未移植 |
 
-**结论**：41 个中当前可落地 16 个 Ported + 5 个 Partial（2026-12-10：偏转球投射 #15、压缩整数数组 #8、凸形状构建配置 #14、高度场 min-max 树与 HNP-1300 #18、网格 leaf shape 查询 #24、凸包简化上限 #12 转为 Ported；2026-12-09：约束映射 #2、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包算法族与质量属性树/重建精度为 #13/#21/#29 Partial），其余 20 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
+**结论**：41 个中当前可落地 17 个 Ported + 5 个 Partial（2026-12-10：连通图 #9、偏转球投射 #15、压缩整数数组 #8、凸形状构建配置 #14、高度场 min-max 树与 HNP-1300 #18、网格 leaf shape 查询 #24、凸包简化上限 #12 转为 Ported；2026-12-09：约束映射 #2、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包算法族与质量属性树/重建精度为 #13/#21/#29 Partial），其余 19 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
 
 ## 3. Rust 测试矩阵（新增）
 
@@ -123,6 +123,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | S41 | 凸形状构建配置与 radius 收缩 | L1/L2 | 半边长 (1,2,3)、radius 0.25：half-extents/8 顶点的 zero/shrink/expand × faces on/off 六组 AABB（nominal ±(1,2,3)、expanded ±(1.25,2.25,3.25)，eps 0.001）与 flags/volume 一致；`build_faces=false` 走无面回退；固定 seed extra-transform 的旋转+平移盒 AABB（eps 0.13）；变换后惯性张量逆旋回局部与 box 解析公式 3×3 全分量误差 < 0.01；原构造器几何与 `shrink_by_radius=false` 配置逐位相等；shrink 平面内缩 0.25 后 box 顶点 ±0.75、退化走原 hull、零距离/低维 no-op | `tests/original_unit_tests.rs::np_convex_shape_construction_test`、`src/phys_shape/convex_hull.rs`、`src/base_geometry/convex_hull.rs::shrink_hull` |
 | S42 | 偏转球投射（#15） | L1 | 单平面 `z=-1` 从 `(0,0,8)` 到 `(0,0,-8)`：结果 `(0,0,0)`（容差 1e-3，含 0.0001 凸半径留隙）；双平面、双平面棱边、两平面间滑动至 `(-8,0,0)`、第三平面 `(-1,0,0,w=-7)` 停在 `(-6,0,0)`、角落平面 `(0,-1,0,w=-1)` 停在 `(-8,0,0)`；16 个确定性随机凸包（64 点 LCG，1/4 缩放）：质心内接球半半径投射到 `(1,1,1)` 后 `max(plane·out+w) + castRadius ∈ (-0.001, 0.001)`；同输入重复调用逐位一致 | `tests/deflected_sphere_cast.rs`、`src/base_geometry/deflected_cast.rs`、`src/base_geometry/convex_hull.rs::hull_face_planes` |
 | S43 | 压缩整数数组（#8） | L1 | `getIntSizeFromValue`：`0/0xff→U8`、`0x100/0xffff→U16`、`0x10000/0xffffffff→U32`；三宽度各 20 元素：`storage` 字数 == 20/每字值数，`set` 后立即 `get` 相等，`set(0,N)` 后 `get(0)==N`，写入循环后整组回读相等；越界 `get` 触发 panic；同输入重复运行逐位一致 | `tests/compressed_int_array.rs`、`src/base_container/compressed_int_array.rs` |
+| S44 | 连通图与连通掩码（#9） | L1 | 15 个原版子测试：空图/无掩码空图、50 节点无边（节点边集与边界边为空）、边按 `(nodeA,nodeB)` 排序、`findNodeEdges`（节点 7 为空）、无掩码 3 集合（最大集合在索引 0）、禁用 (1,3) 与节点 0 全部邻边后的分裂、禁用全部边 → 10 个单点集合、锚点 1/2/7 经外部锚点合并为单集合及 unanchor/禁边后的分裂、1000 节点正/反序逐个追加锚点、空锚点输入、`makeMask` 递归逐边禁用的集合/边往返、4000 节点/120000 边单集合；补充：越界节点返回 `Err` 且图不变、重复边/自环容忍且禁一条后仍连通 | `tests/connectivity_graph.rs`、`src/phys_collide/connectivity_graph.rs`、`src/base_container/bit_field.rs`、`src/base_container/union_find.rs` |
 
 ## 4. 基准场景（`cargo bench -p proton-engine --bench simulation`）
 

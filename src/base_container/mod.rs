@@ -11,6 +11,8 @@
 //! | [`HashSet`] | `hkHashSet` | `std::collections::HashSet` with the same hasher |
 //! | [`HkHasher`] | `hkHash` (`hkHashBase`) | fixed-seed deterministic hashing |
 //! | [`CompressedIntArray`] / [`IntSize`] | `hknpConnectivityGraph::CompressedIntArray` | runtime 8/16/32-bit packing into 32-bit words; standalone container subset |
+//! | [`BitSet`] | `hkBitField` / `hkRelOffsetBitField` | fixed range of bits addressed from `start_bit`, 32-bit words |
+//! | [`UnionFind`] | `hkUnionFind` | signed parent array, lower-root union, group assignment and reindexing |
 //!
 //! # Zero external dependencies
 //!
@@ -24,9 +26,9 @@
 //!
 //! `hkLocalArray` / `hkInplaceArray` (stack-backed arrays), `hkArrayView`,
 //! `hkString*`, `hkPointerMap`, `hkRelArray`, `hkTree`, `hkQueue`/`hkDeque`,
-//! bitfields and the concurrent containers. Block-stream readers/consumers/ranges
-//! (`hkBlockStreamIterators`, `hkBlockStreamRange`) are also deferred to the
-//! multithreaded work.
+//! serialized/raw rel-offset bitfield forms and the concurrent containers.
+//! Block-stream readers/consumers/ranges (`hkBlockStreamIterators`,
+//! `hkBlockStreamRange`) are also deferred to the multithreaded work.
 //!
 //! ```
 //! use proton::container::{Array, HashMap, BlockStream};
@@ -46,13 +48,16 @@
 //! ```
 
 pub mod array;
+pub mod bit_field;
 pub mod block_stream;
 pub mod compressed_int_array;
 pub mod hash;
 pub mod hash_map;
 pub mod hash_set;
+pub mod union_find;
 
 pub use array::Array;
+pub use bit_field::BitSet;
 pub use block_stream::{
     BLOCK_DATA_SIZE, BLOCK_HEADER_SIZE, BLOCK_TOTAL_SIZE, BlockStream, default_block_capacity,
 };
@@ -60,6 +65,7 @@ pub use compressed_int_array::{CompressedIntArray, IntSize};
 pub use hash::{BuildHkHasher, HkHasher};
 pub use hash_map::{HashMap, TryInsertResult};
 pub use hash_set::HashSet;
+pub use union_find::UnionFind;
 
 #[cfg(test)]
 mod tests {

@@ -7,8 +7,9 @@
 //! 8, 16 or 32 bits depending on the largest value the array must hold, packing
 //! values little-endian into 32-bit words.
 //!
-//! Only the standalone container is ported; `hknpConnectivityGraph` itself
-//! (the consumer that chooses the width per edge list) is not yet ported.
+//! This module stays the standalone container; its consumer is now
+//! [`crate::phys_collide::ConnectivityGraph`], which chooses the width per edge
+//! list exactly like `hknpConnectivityGraph::initialize`.
 //!
 //! ```
 //! use proton::container::{CompressedIntArray, IntSize};

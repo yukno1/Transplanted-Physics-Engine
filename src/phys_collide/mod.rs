@@ -6,6 +6,7 @@
 //! | Rust item | Original C++ | Notes |
 //! |---|---|---|
 //! | [`BroadPhase`] | `hknpBroadPhase` (grid subset) | uniform grid over world AABBs, deterministic canonical [`BodyPair`]s |
+//! | [`ConnectivityGraph`] / [`ConnectivityGraphMask`] | `hknpConnectivityGraph` / `hknpConnectivityGraphMask` | immutable undirected node/edge graph, editable edge/node mask, union-find disjoint sets |
 //! | [`gjk`] | `hkcdGsk::getClosestPoint` (GJK) | world-space closest points/intersection for convex shapes |
 //! | `epa` | `hkcdGsk` penetration branch | penetration depth/normal from the GJK tetrahedron |
 //! | [`Manifold`] / [`ContactPoint`] | `hknpManifold` / `hkcdManifold4` | normal B → A, positions on B, negative distance = penetration |
@@ -37,8 +38,14 @@
 //! semantics, collision caches/welding, composite/height-field/mesh narrow
 //! phase (only their queries are traversed), SDF and particle collision paths,
 //! rotating shape casts and continuous collision detection.
+//!
+//! The connectivity graph ports the graph and mask only: `PackedManifold`
+//! pack/unpack and the manifold payload, `hknpConnectivityGraphBuilder`, the
+//! shape-property wrapper `hknpShapeConnectivityGraph`, and the solver-side
+//! `Buffer`/`LocalBuffer` plumbing are not ported.
 
 pub mod broadphase;
+pub mod connectivity_graph;
 pub(crate) mod epa;
 pub(crate) mod face_cache;
 pub(crate) mod face_clip;
@@ -54,6 +61,10 @@ pub(crate) mod support;
 
 pub use broadphase::{
     BodyAabb, BodyPair, BroadPhase, BroadPhaseConfig, BroadPhaseRunStats, BroadPhaseScratch,
+};
+pub use connectivity_graph::{
+    ConnectivityGraph, ConnectivityGraphError, ConnectivityGraphMask, DisjointInput,
+    DisjointResult, DisjointSet, Edge, EdgeId, NodeId,
 };
 pub(crate) use face_cache::ShapeFaceCacheSnapshot;
 pub use filter::{CollisionFilter, GroupCollisionFilter, PairCollisionFilter};

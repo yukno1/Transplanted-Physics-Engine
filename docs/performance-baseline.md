@@ -1587,3 +1587,32 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 - `docs/phase9-test-matrix.md`：#15、#8 → Ported 并补备注口径（原 #15 备注「基础 shape_cast 已实现」与测试实际调用的 `deflectedSphereCast` 不符，已修正），计数 16 Ported / 5 Partial / 20 Blocked；新增场景行 S42（偏转球投射）与 S43（压缩整数数组）。`README.md` 模块表新增「偏转球投射」「压缩整数数组」两行、§8 新增补口条目、两处计数同步。
 - 基准（本机 quick 采集，不触热路径，仅冒烟记录；宿主负载敏感、不同运行波动较大）：`deflected_sphere_cast_hull_planes` 约 0.33–0.61 µs/iter（51 个合并面平面）；`compressed_int_array_U8`/`U16`/`U32` 约 1.4–2.6 µs/iter（每 iter 512 次 set + 512 次 get）。既有 `world_fall_n`、`convex_hull_simplify_octagonal_prism` 等场景与 §44 基线同量级。
 - 门禁：触及文件 `rustfmt --edition 2024 --check --config skip_children=true`、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、`RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿；全仓 `cargo fmt --all -- --check` 仍会在若干未触及的既有文件上报差异（这些文件内容与 HEAD 逐字节相同，属工具链既有差异，非本阶段引入）。
+
+## 46. 连通图与连通掩码（#9 `NpConnectivityGraphTest`，2026-12-10）
+
+### 46.1 落地范围
+
+- **连通图**（`src/phys_collide/connectivity_graph.rs`，新模块）：移植 `hknpConnectivityGraph`（`original/Physics/Source/Physics/Physics/Base/ConnectivityGraph/hknpConnectivityGraph.{h,inl,cpp}`）与 `hknpConnectivityGraphMask.{h,cpp}`。`initialize` 按 `(node_a,node_b)` 稳定排序边表、生成按 `(node_b,node_a)` 排序的 `edge_ids_b`，并以 `first+1`/`0=invalid` 编码写入每节点两个 `CompressedIntArray` 起点索引；宽度选择保持 C++ 口径（边 id 用 `from_value(E)`，节点索引用 `from_value(E+1)`）。查询侧移植 `findEdge`（下界二分，重复边取第一条）、`forEachNodeEdge`/`findNodeEdges`（先 nodeA 表后 nodeB 表）、`findBoundaryEdges`（节点集异或）、`getOppositeNode`。
+- **不交集合**：`findDisjointSets` 使用 `node_count + 1` 的并查集，索引 `node_count` 是内部锚点节点；有掩码时先加启用边再加 `anchor—anchored_node`，无掩码加全部边。`assign_groups` → 最大组前置 → 按节点升序展开组内节点 → 去掉末尾锚点 → 映射集合；仅经锚点相连的集合保持空启用边。全禁用边且无锚点时走 C++ 特例，直接输出单点集合。
+- **通用复用件**（`src/base_container/`）：`bit_field.rs` 移植 `hkBitField`/`hkRelOffsetBitField` 所需子集（范围偏移、`get/set/clear`、`bit_count`、升序 `for_each_set_bit`、`assign_all`、`or_with`、padding 清零）；`union_find.rs` 移植 `hkUnionFind` 的 `addEdge`/`collapseTree`/`assignGroups`/`moveBiggestGroupToIndexZero`/`sortByGroupId`（有符号父数组、小根合并）。`CompressedIntArray` 复用 #8 的既有实现。
+- **测试**：新增 `tests/connectivity_graph.rs`，逐条移植 `NpConnectivityGraphTest.cpp:116-569` 的 15 个子测试，并补“越界输入返回 `Err` 且图不变”“重复边/自环容忍”两个测试；模块内另有 6 + 5 + 6 个单测（位图边界/扩缩容、并查集分组/最大组平局/组内升序、压缩索引 `+1` 哨兵与宽度阈值）。
+
+### 46.2 行为与一致性
+
+- 三个模块均为独立新增数据层，不被 `World::step`、形状构建或查询路径调用；默认热路径零改动。
+- `GOLDEN_TRACE_30`、S1–S43 与既有集成/doctest 逐位不变；全量 `cargo test -j 1` 通过（763 个 lib 测试、全部集成测试、31 doctest 通过 / 1 忽略）。
+- 集合内节点按升序输出、最大集合在索引 0、锚点集合索引与 `makeMask` 往返均按 C++ 顺序；所有排序为稳定排序，位图遍历按位升序，未使用 `HashMap` 迭代。
+- 重复边与自环无需特判即可参与并查集；`findEdge` 以 `partition_point` 返回第一个重复项。C++ 在单点集合含自环时不推进启用边游标的怪癖被保留并有注释说明。
+
+### 46.3 已知偏差
+
+- `DisjointResult` 为 owned 结果（`Vec<DisjointSet>` + 节点→集合表），未移植调用方托管的 `Buffer`/`LocalBuffer`；`findSetContainingNode` 返回 `Option<usize>`，`initialize` 先校验后修改并返回 `ConnectivityGraphError`（C++ 用断言）。
+- `PackedManifold` 仅保留不透明空类型：`pack`/`unpack`、`m_manifolds` 载荷与真实资产 manifold 未移植；`has_edge_manifolds()` 恒为 `false`。
+- `hknpConnectivityGraphBuilder`、`hknpShapeConnectivityGraph` 形状属性挂接、`hkUnionFind` 的 `merge`/`reindex`/`isOneGroup` 未移植；`phys_world::island` 的 islands union-find 未改为复用新 `UnionFind`（其 `usize` 父数组与岛顺序承载行为，改动留待单独验证）。
+- 重复边的 edgeId 映射使用稳定排序，不宣称与 C++ `explicitStackQuickSort` 的非稳定次序逐位一致；不宣称与 C++ 或真实资产整体逐位等价。
+
+### 46.4 矩阵与门禁
+
+- `docs/phase9-test-matrix.md`：#9 → Ported（图/掩码子集）并写入偏差口径；计数由 16 Ported / 5 Partial / 20 Blocked 更新为 17 / 5 / 19；新增场景行 S44（连通图与连通掩码）。`README.md` §3 的 `phys_collide`/`base_container` 行补充条目，§8 新增完成项，两处计数同步。
+- 基准（本机 quick 采集，仅冒烟记录；宿主负载敏感）：`connectivity_graph_find_disjoint_small` 约 1.21 µs/iter（10 节点/10 边，含掩码）；`connectivity_graph_build_very_large` 约 7.21 ms/iter（4000 节点/120000 边重建）；`connectivity_graph_find_disjoint_very_large` 约 1.57 ms/iter（同规模一次分组）。既有 `world_fall_n` 等场景与 §45 基线同量级。
+- 门禁：`rustfmt --edition 2024 --check --config skip_children=true`（触及文件）、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、`RUSTDOCFLAGS='-D warnings' cargo doc --no-deps`、`cargo bench --bench simulation -- --quick`、`git diff --check` 全绿；全仓 `cargo fmt --all -- --check` 的既有未触及文件差异未改动。
