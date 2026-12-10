@@ -430,6 +430,37 @@ pub fn merge_coplanar_planes(
     build_convex_hull_with_tolerance(&candidates, tolerance)
 }
 
+/// Move every face plane of a volumetric hull inward by `distance` and rebuild
+/// the vertices (`hkgpConvexHull::absoluteScale(-distance, SKM_CLAMPED_PLANES)`
+/// subset used by `hknpConvexShape::BuildConfig::m_shrinkByRadius`).
+///
+/// The hull-plane convention is `normal·p + offset <= 0`
+/// inside, so shrinking moves the boundary to `offset + distance`. The result
+/// is exact for boxes and axis-aligned half-extent hulls; general polytopes are
+/// approximated by the plane-offset intersection. Lower-dimensional hulls and
+/// zero distance return the original vertices. A distance that collapses the
+/// hull reports [`HullError::Degenerate`] so callers can keep the input.
+pub fn shrink_hull(hull: &ConvexHull3D, distance: f32) -> Result<ConvexHull3D, HullError> {
+    if hull.dimension() != HullDimension::Volume {
+        return Ok(hull.clone());
+    }
+    if !distance.is_finite() {
+        return Err(HullError::InvalidConfig);
+    }
+    if distance == 0.0 {
+        return Ok(hull.clone());
+    }
+    let mut planes = planes_from_hull(hull)?;
+    for plane in &mut planes {
+        plane.offset += distance;
+        if !plane.offset.is_finite() {
+            return Err(HullError::Degenerate);
+        }
+    }
+    let candidates = intersect_planes(&planes, DEFAULT_HULL_TOLERANCE)?;
+    build_convex_hull_with_tolerance(&candidates, DEFAULT_HULL_TOLERANCE)
+}
+
 /// Simplify a hull with the deterministic `base_geometry` subset.
 ///
 /// Lower-dimensional hulls are returned unchanged. Degenerate intermediate
@@ -933,6 +964,29 @@ mod tests {
     #[test]
     fn rejects_empty_input() {
         assert_eq!(build_convex_hull(&[]), Err(HullError::EmptyInput));
+    }
+
+    #[test]
+    fn shrink_hull_moves_box_vertices_inward() {
+        let hull = build_convex_hull(&cube()).unwrap();
+        let shrunk = shrink_hull(&hull, 0.25).unwrap();
+        let mut max_abs = 0.0f32;
+        for vertex in shrunk.vertices() {
+            max_abs = max_abs.max(vertex.x.abs());
+            max_abs = max_abs.max(vertex.y.abs());
+            max_abs = max_abs.max(vertex.z.abs());
+        }
+        assert!((max_abs - 0.75).abs() < 1e-4, "max_abs {max_abs}");
+        assert_eq!(shrunk.vertices().len(), 8);
+    }
+
+    #[test]
+    fn shrink_hull_zero_and_lower_dimension_are_noops() {
+        let hull = build_convex_hull(&cube()).unwrap();
+        assert_eq!(shrink_hull(&hull, 0.0).unwrap(), hull);
+        let point = build_convex_hull(&[Vec4::ZERO]).unwrap();
+        assert_eq!(shrink_hull(&point, 0.5).unwrap(), point);
+        assert_eq!(shrink_hull(&hull, f32::NAN), Err(HullError::InvalidConfig));
     }
 
     #[test]

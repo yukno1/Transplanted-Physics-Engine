@@ -17,9 +17,9 @@ use glam::{Mat3, Quat, Vec4};
 
 use crate::base_geometry::convex_hull::{
     HullSimplifyConfig, INNER_SPHERE_SIMPLIFICATION_PERCENTAGE, build_convex_hull,
-    build_convex_hull_with_tolerance, inner_sphere_radius, simplify_convex_hull,
+    build_convex_hull_with_tolerance, inner_sphere_radius, shrink_hull, simplify_convex_hull,
 };
-use crate::base_math::{Aabb, Vec4Ext};
+use crate::base_math::{Aabb, Transform, Vec4Ext};
 use crate::phys_types::{CollisionDispatchType, ShapeFlags, ShapeType};
 
 pub use crate::base_geometry::convex_hull::HullError as ConvexHullBuildError;
@@ -30,12 +30,57 @@ use crate::phys_shape::{
     outer_product, unit_direction,
 };
 
+/// Build options for [`ConvexHullShape`] (`hknpConvexShape::BuildConfig` subset).
+///
+/// All fields default to SDK `BuildConfig` behaviour: faces are built, a
+/// positive convex radius shrinks the source vertices so the outer AABB is
+/// preserved (unlike [`ConvexHullShape::try_from_points`], which keeps the
+/// vertices and expands the AABB), no extra transform is applied and mass
+/// properties are computed on demand from the caller's [`MassConfig`]. Every
+/// field is opt-in through
+/// [`ConvexHullShape::try_from_points_with_config`] and
+/// [`ConvexHullShape::try_from_half_extents_with_config`]; the existing
+/// constructors keep their original behaviour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConvexBuildConfig {
+    /// Emit triangle faces (`m_buildFaces`). Without faces the hull supports
+    /// AABB/support only and reports an unknown volume.
+    pub build_faces: bool,
+    /// Inward-shrink the source vertices by the convex radius
+    /// (`m_shrinkByRadius`). Disabled keeps the vertices and expands the AABB
+    /// by the radius instead.
+    pub shrink_by_radius: bool,
+    /// Bake a rigid transform into the stored vertices (`m_extraTransform`).
+    /// Applied after the optional radius shrink.
+    pub extra_transform: Option<Transform>,
+    /// Mass configuration recorded with the hull (`m_massConfig`). The hull
+    /// derives mass properties on demand; this field is exposed so callers can
+    /// pass the same config to [`Shape::mass_properties`].
+    pub mass_config: Option<MassConfig>,
+}
+
+impl Default for ConvexBuildConfig {
+    fn default() -> Self {
+        Self {
+            build_faces: true,
+            shrink_by_radius: true,
+            extra_transform: None,
+            mass_config: None,
+        }
+    }
+}
+
 /// Convex hull (`hknpConvexHull` / `hknpConvexPolytopeShape`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConvexHullShape {
     vertices: Vec<Vec4>,
     faces: Vec<[u32; 3]>,
     convex_radius: f32,
+    /// Pre-shrink geometry (vertices + faces) kept for mass-property
+    /// derivation when `ConvexBuildConfig::shrink_by_radius` moved the stored
+    /// vertices inward. `None` for every existing constructor, so their mass
+    /// path is unchanged.
+    mass_geometry: Option<(Vec<Vec4>, Vec<[u32; 3]>)>,
 }
 
 impl ConvexHullShape {
@@ -58,6 +103,7 @@ impl ConvexHullShape {
             vertices,
             faces,
             convex_radius,
+            mass_geometry: None,
         }
     }
 
@@ -191,6 +237,91 @@ impl ConvexHullShape {
         Self::try_from_points(points, convex_radius)
             .expect("failed to build convex hull from points")
     }
+
+    /// Build a hull from a point cloud with explicit build options.
+    ///
+    /// This is the opt-in counterpart of [`Self::try_from_points`]. With
+    /// [`ConvexBuildConfig::shrink_by_radius`] enabled (the SDK default) a
+    /// positive radius moves the face planes inward before storing vertices;
+    /// disabling it reproduces the unshrunk geometry of [`Self::try_from_points`].
+    pub fn try_from_points_with_config(
+        points: Vec<Vec4>,
+        convex_radius: f32,
+        config: ConvexBuildConfig,
+    ) -> Result<Self, ConvexHullBuildError> {
+        let hull = build_convex_hull(&points)?;
+        Self::from_hull_with_config(hull, convex_radius, config)
+    }
+
+    /// Build an axis-aligned box hull from half-extents with explicit build
+    /// options (`makeFromHalfExtents`).
+    pub fn try_from_half_extents_with_config(
+        half_extents: Vec4,
+        convex_radius: f32,
+        config: ConvexBuildConfig,
+    ) -> Result<Self, ConvexHullBuildError> {
+        if !(half_extents.x > 0.0 && half_extents.y > 0.0 && half_extents.z > 0.0) {
+            return Err(ConvexHullBuildError::InvalidConfig);
+        }
+        let points = [
+            Vec4::new(half_extents.x, half_extents.y, half_extents.z, 0.0),
+            Vec4::new(half_extents.x, half_extents.y, -half_extents.z, 0.0),
+            Vec4::new(half_extents.x, -half_extents.y, half_extents.z, 0.0),
+            Vec4::new(half_extents.x, -half_extents.y, -half_extents.z, 0.0),
+            Vec4::new(-half_extents.x, half_extents.y, half_extents.z, 0.0),
+            Vec4::new(-half_extents.x, half_extents.y, -half_extents.z, 0.0),
+            Vec4::new(-half_extents.x, -half_extents.y, half_extents.z, 0.0),
+            Vec4::new(-half_extents.x, -half_extents.y, -half_extents.z, 0.0),
+        ];
+        let hull = build_convex_hull(&points)?;
+        Self::from_hull_with_config(hull, convex_radius, config)
+    }
+
+    /// Apply the build options to an already-built hull. Shrink first (so a
+    /// baked transform is applied to the final vertices), then drop faces if
+    /// requested and apply the extra transform.
+    fn from_hull_with_config(
+        hull: crate::base_geometry::ConvexHull3D,
+        convex_radius: f32,
+        config: ConvexBuildConfig,
+    ) -> Result<Self, ConvexHullBuildError> {
+        if !convex_radius.is_finite() || convex_radius < 0.0 {
+            return Err(ConvexHullBuildError::InvalidConfig);
+        }
+        // SDK mass properties are derived from the nominal (pre-shrink) hull;
+        // only the collision vertices are moved inward by the convex radius.
+        let shrunk = config.shrink_by_radius && convex_radius > 0.0;
+        let nominal_vertices: Vec<Vec4> = hull.vertices().to_vec();
+        let nominal_faces: Vec<[u32; 3]> = hull.faces().to_vec();
+        let hull = if shrunk {
+            // A radius too large for the hull collapses it; the SDK clamps to
+            // the inner sphere. Keep the unshrunk hull on degenerate results.
+            shrink_hull(&hull, convex_radius).unwrap_or_else(|_| hull.clone())
+        } else {
+            hull
+        };
+        let faces = if config.build_faces {
+            hull.faces().to_vec()
+        } else {
+            Vec::new()
+        };
+        let apply_transform = |vertices: Vec<Vec4>| match config.extra_transform {
+            Some(transform) => vertices
+                .into_iter()
+                .map(|vertex| transform.transform_point(vertex))
+                .collect(),
+            None => vertices,
+        };
+        let vertices = apply_transform(hull.vertices().to_vec());
+        let mass_geometry = if shrunk && config.build_faces {
+            Some((apply_transform(nominal_vertices), nominal_faces))
+        } else {
+            None
+        };
+        let mut shape = Self::new(vertices, faces, convex_radius);
+        shape.mass_geometry = mass_geometry;
+        Ok(shape)
+    }
 }
 
 impl Shape for ConvexHullShape {
@@ -244,15 +375,18 @@ impl Shape for ConvexHullShape {
     }
 
     fn mass_properties(&self, config: MassConfig) -> Result<MassProperties, MassError> {
-        if self.faces.is_empty() {
+        let (vertices, faces) = match &self.mass_geometry {
+            Some((vertices, faces)) => (vertices, faces),
+            None => (&self.vertices, &self.faces),
+        };
+        if faces.is_empty() {
             return mass_from_aabb(&self.aabb(), config);
         }
 
-        let vertices = &self.vertices;
         let mut signed_volume = 0.0f32;
         let mut center_integral = Vec4::ZERO;
         let mut second_moment = Mat3::ZERO;
-        for &[a, b, c] in &self.faces {
+        for &[a, b, c] in faces {
             let pa = vertices[a as usize];
             let pb = vertices[b as usize];
             let pc = vertices[c as usize];

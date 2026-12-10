@@ -33,7 +33,7 @@ pub mod weld;
 pub use convex_hull::{
     ConvexHull3D, DEFAULT_HULL_TOLERANCE, HullDimension, HullError, HullSimplifyConfig,
     INNER_SPHERE_SIMPLIFICATION_PERCENTAGE, build_convex_hull, build_convex_hull_with_tolerance,
-    inner_sphere_radius, merge_coplanar_planes, simplify_convex_hull,
+    inner_sphere_radius, merge_coplanar_planes, shrink_hull, simplify_convex_hull,
 };
 pub use inner_sphere::{InnerSphereError, calculate_inner_sphere};
 pub use weld::{WeldError, WeldOptions, WeldResult, weld_vertices};

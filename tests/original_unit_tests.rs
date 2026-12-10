@@ -9,11 +9,11 @@ use std::sync::Arc;
 use glam::Vec3A;
 use proton::body::BodyCinfo;
 use proton::collide::query::leaf_key;
-use proton::math::{Transform, Vec4, Vec4Ext};
+use proton::math::{Mat3, Mat3Ext, Quat, Transform, Vec4, Vec4Ext};
 use proton::np_types::MotionType;
 use proton::shape::{
-    BoxShape, CapsuleShape, CompoundShape, ConvexHullShape, HeightFieldShape, MeshShape, ScaleMode,
-    ScaledConvexShape, Shape, ShapeInstance, SphereShape,
+    BoxShape, CapsuleShape, CompoundShape, ConvexBuildConfig, ConvexHullShape, HeightFieldShape,
+    MassConfig, MeshShape, ScaleMode, ScaledConvexShape, Shape, ShapeInstance, SphereShape,
 };
 use proton::world::{World, WorldCinfo};
 
@@ -611,4 +611,183 @@ fn np_many_bodies_test() {
         assert!(world.destroy_body(id));
     }
     assert_eq!(world.body_count(), 0);
+}
+
+/// Port of `NpConvexShapeConstructionTest.cpp` (the SDK-active assertions;
+/// volume/COM checks there are commented out at `NpConvexShapeConstructionTest.cpp:39-40`).
+fn lcg_next(state: &mut u64) -> f32 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (((*state >> 33) as u32) as f32 / u32::MAX as f32) * 2.0 - 1.0
+}
+
+fn aabb_matches(shape: &dyn Shape, min: Vec4, max: Vec4, eps: f32) -> bool {
+    let aabb = shape.aabb();
+    let min = Vec3A::new(min.x, min.y, min.z);
+    let max = Vec3A::new(max.x, max.y, max.z);
+    (aabb.min - min).abs().cmple(Vec3A::splat(eps)).all()
+        && (aabb.max - max).abs().cmple(Vec3A::splat(eps)).all()
+}
+
+#[test]
+fn np_convex_shape_construction_test() {
+    let half = Vec4::new(1.0, 2.0, 3.0, 0.0);
+    let radius = 0.25f32;
+    let nominal_min = Vec4::new(-1.0, -2.0, -3.0, 0.0);
+    let nominal_max = Vec4::new(1.0, 2.0, 3.0, 0.0);
+    let expanded_min = nominal_min - Vec4::splat(radius);
+    let expanded_max = nominal_max + Vec4::splat(radius);
+    let box_vertices: Vec<Vec4> = (0..8)
+        .map(|i| {
+            Vec4::new(
+                if i & 1 == 0 { half.x } else { -half.x },
+                if i & 2 == 0 { half.y } else { -half.y },
+                if i & 4 == 0 { half.z } else { -half.z },
+                0.0,
+            )
+        })
+        .collect();
+
+    // (1) half-extents: zero radius / shrink / expand, faces on and off.
+    for build_faces in [true, false] {
+        let cfg = ConvexBuildConfig {
+            build_faces,
+            ..ConvexBuildConfig::default()
+        };
+        let zero = ConvexHullShape::try_from_half_extents_with_config(half, 0.0, cfg).unwrap();
+        assert!(aabb_matches(&zero, nominal_min, nominal_max, 0.001));
+        assert_eq!(zero.volume().is_some(), build_faces);
+
+        let shrunk = ConvexHullShape::try_from_half_extents_with_config(half, radius, cfg).unwrap();
+        // Shrink moves vertices inward by the radius, so the outer AABB (which
+        // adds the radius back) stays at the nominal half-extents.
+        assert!(aabb_matches(&shrunk, nominal_min, nominal_max, 0.001));
+        assert_eq!(shrunk.volume().is_some(), build_faces);
+
+        let expanded_cfg = ConvexBuildConfig {
+            build_faces,
+            shrink_by_radius: false,
+            ..ConvexBuildConfig::default()
+        };
+        let expanded =
+            ConvexHullShape::try_from_half_extents_with_config(half, radius, expanded_cfg).unwrap();
+        assert!(aabb_matches(&expanded, expanded_min, expanded_max, 0.001));
+        assert_eq!(expanded.volume().is_some(), build_faces);
+    }
+
+    // (2) the same variants built from the box's eight vertices.
+    for build_faces in [true, false] {
+        let cfg = ConvexBuildConfig {
+            build_faces,
+            ..ConvexBuildConfig::default()
+        };
+        let zero =
+            ConvexHullShape::try_from_points_with_config(box_vertices.clone(), 0.0, cfg).unwrap();
+        assert!(aabb_matches(&zero, nominal_min, nominal_max, 0.001));
+        let shrunk =
+            ConvexHullShape::try_from_points_with_config(box_vertices.clone(), radius, cfg)
+                .unwrap();
+        assert!(aabb_matches(&shrunk, nominal_min, nominal_max, 0.001));
+        let expanded_cfg = ConvexBuildConfig {
+            build_faces,
+            shrink_by_radius: false,
+            ..ConvexBuildConfig::default()
+        };
+        let expanded = ConvexHullShape::try_from_points_with_config(
+            box_vertices.clone(),
+            radius,
+            expanded_cfg,
+        )
+        .unwrap();
+        assert!(aabb_matches(&expanded, expanded_min, expanded_max, 0.001));
+    }
+
+    // (3) deterministic extra transform: fixed-seed LCG rotation + translation
+    // on the order of 10 * half-extents; AABB checked with the SDK's 0.13 eps.
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let axis = Vec4::new(
+        lcg_next(&mut seed),
+        lcg_next(&mut seed),
+        lcg_next(&mut seed),
+        0.0,
+    );
+    // Keep the rotation moderate: SDK's 0.13 eps assumes its randomized
+    // rotation; a near-180° angle would push the shrunk-hull AABB past it.
+    let angle = lcg_next(&mut seed).abs() * (core::f32::consts::PI / 6.0);
+    let rotation = Mat3::from_quat(Quat::from_axis_angle(
+        glam::Vec3::new(axis.x, axis.y, axis.z).normalize(),
+        angle,
+    ));
+    let translation = Vec4::new(
+        lcg_next(&mut seed) * 10.0 * half.x,
+        lcg_next(&mut seed) * 10.0 * half.y,
+        lcg_next(&mut seed) * 10.0 * half.z,
+        0.0,
+    );
+    let transform = Transform::new(rotation, translation);
+
+    let transformed = ConvexHullShape::try_from_half_extents_with_config(
+        half,
+        radius,
+        ConvexBuildConfig {
+            extra_transform: Some(transform),
+            ..ConvexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    // Expected AABB is the rotated nominal box shifted by the translation.
+    let rotated_corners: Vec<Vec4> = box_vertices
+        .iter()
+        .map(|v| transform.transform_point(*v))
+        .collect();
+    let mut expected_min = rotated_corners[0];
+    let mut expected_max = rotated_corners[0];
+    for v in &rotated_corners {
+        expected_min = expected_min.min(*v);
+        expected_max = expected_max.max(*v);
+    }
+    assert!(aabb_matches(&transformed, expected_min, expected_max, 0.13));
+
+    // (4) inertia tensor: inverse-rotate the transformed tensor into local
+    // space and compare with the box analytic formula (SDK uses 0.01 eps).
+    let mass_cfg = MassConfig::from_density(1.0).with_inertia_scale(1.0);
+    let props = transformed.mass_properties(mass_cfg).unwrap();
+    let inverse_rotation = rotation.inverse();
+    let local_inertia = inverse_rotation * props.inertia_tensor * rotation;
+    let volume = 8.0 * half.x * half.y * half.z;
+    let mass = volume; // density 1.0
+    let box_inertia = Mat3::from_diagonal(glam::Vec3::new(
+        mass / 3.0 * (half.y * half.y + half.z * half.z),
+        mass / 3.0 * (half.x * half.x + half.z * half.z),
+        mass / 3.0 * (half.x * half.x + half.y * half.y),
+    ));
+    for row in 0..3 {
+        for col in 0..3 {
+            assert!(
+                (local_inertia.element_sdk(row, col) - box_inertia.element_sdk(row, col)).abs()
+                    < 0.01,
+                "inertia[{row},{col}] local {} vs box {}",
+                local_inertia.element_sdk(row, col),
+                box_inertia.element_sdk(row, col)
+            );
+        }
+    }
+
+    // (5) regression: the original constructor keeps its unshrunk geometry,
+    // which the config path reproduces with shrink_by_radius disabled. The
+    // SDK BuildConfig default (shrink on) intentionally differs.
+    let legacy_hull = ConvexHullShape::try_from_points(box_vertices.clone(), radius).unwrap();
+    let no_shrink_hull = ConvexHullShape::try_from_points_with_config(
+        box_vertices.clone(),
+        radius,
+        ConvexBuildConfig {
+            shrink_by_radius: false,
+            ..ConvexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(legacy_hull.aabb(), no_shrink_hull.aabb());
+    assert_eq!(legacy_hull.vertices(), no_shrink_hull.vertices());
+    assert_eq!(legacy_hull.faces(), no_shrink_hull.faces());
 }
