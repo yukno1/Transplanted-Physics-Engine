@@ -1546,3 +1546,23 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 - `docs/phase9-test-matrix.md`：#18 → Ported（opt-in 树 + HNP-1300 回归），计数 13 Ported / 6 Partial / 22 Blocked；新增场景行 S40。`README.md` 模块表/计数同步。
 - 门禁：触及文件 `rustfmt --edition 2024 --check --config skip_children=true`、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿（不触热路径，bench 冒烟仅作回归确认）。
+
+## 44. 凸形状构建配置与 radius 收缩（#14 `NpConvexShapeConstructionTest`，2026-12-10）
+
+### 44.1 落地范围
+
+- **核验口径修正**：原矩阵备注「缺完整 face connectivity 与 mutable shape」与 C++ 测试不符——`NpConvexShapeConstructionTest.cpp:39-40` 的 volume/COM 断言已被 SDK 注释，测试也不含 connectivity/mutable 断言，`m_buildFaces` 仅是构造开关。真实缺口是 `hknpConvexShape::BuildConfig` 的开关与 radius 收缩语义。
+- **构建配置**（`src/phys_shape/convex_hull.rs`）：新增 `ConvexBuildConfig`（`build_faces`/`shrink_by_radius`/`extra_transform`/`mass_config`，默认同 SDK `BuildConfig`）与 `try_from_points_with_config`/`try_from_half_extents_with_config`。正 radius 且 `shrink_by_radius` 时复用 `base_geometry::shrink_hull`（平移面平面 + 三平面求交重建顶点）实现内缩保持 nominal AABB；关闭收缩则膨胀 AABB。`extra_transform` 烘焙进顶点；`build_faces=false` 清 faces 走 AABB 质量回退。
+- **shrink helper**（`src/base_geometry/convex_hull.rs`）：`shrink_hull` 复用私有 `planes_from_hull`/`intersect_planes`，平面约定 `normal·p + offset <= 0` 内缩即 `offset + distance`；低维/零距离 no-op，退化返回 `Degenerate`（调用方保留原 hull）。2 个单测覆盖 box 内缩 0.25 → ±0.75、零距离/低维/NaN。
+- **质量属性**：收缩后顶点内缩，但 SDK 的 mass 从 nominal（shrink 前）hull 推导；`ConvexHullShape` 新增可选 `mass_geometry`（shrink 前顶点+面），仅 config 构造设置，默认构造器为 `None`，`mass_properties` 优先用它。
+
+### 44.2 行为与一致性
+
+- 既有构造器（`try_from_points`/`from_points`/`from_vertices`/`try_from_points_simplified`）签名与几何完全未动；World/场景加载路径不变。`GOLDEN_TRACE_30`、S1–S40、`glam_parity` 逐位不变（determinism 6/6 通过）。
+- 新增集成测试 `np_convex_shape_construction_test`：13 个 SDK 活跃子测试等价——half-extents 与 8 顶点各 6 组 AABB/flags（eps 0.001）、固定 seed extra-transform 旋转+平移 AABB（eps 0.13）、变换后惯性张量逆旋回局部与 box 解析公式 3×3 全分量 < 0.01、原构造器几何与 `shrink_by_radius=false` 逐位相等。
+- 已知偏差：半径收缩对一般凸体为平面内缩近似（box 精确），不宣称 SDK `absoluteScale` clamped-planes/feature-preservation 逐位一致；`extra_transform` 用固定 seed LCG 且旋转角限幅（SDK 随机旋转 + 0.13 eps）；face connectivity/mutable 仍属 #26/#27 Blocked。
+
+### 44.3 矩阵与门禁
+
+- `docs/phase9-test-matrix.md`：#14 → Ported 并修正备注口径，计数 14 Ported / 5 Partial / 22 Blocked；新增场景行 S41。`README.md` 模块表新增 ConvexHull 构建配置行、计数同步。
+- 门禁：触及文件 `rustfmt --edition 2024 --check --config skip_children=true`、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿（不触热路径，bench 冒烟仅作回归确认）。

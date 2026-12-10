@@ -45,7 +45,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 11 | `NpConstraintDeepCopyTest` | 约束深拷贝 | Blocked | 约束系统未移植 |
 | 12 | `NpConvexHullSimplificationLimitTest` | 凸包简化上限 | Ported（2026-12-10，上限配置） | `HullSimplifyConfig::limit_simplifications_based_on_inner_sphere_radius`（默认 -1 关闭，非负值开启；SDK 百分比硬编码 0.05）+ `base_geometry::inner_sphere_radius`（平面/质心 + AABB 回退）；`simplify_convex_hull` 裁剪 tolerance、`try_from_points_simplified` 裁剪凸半径；`tests/convex_hull_simplification.rs` 移植 `testBox` 的关闭/开启两断言；`m_minArea`/`m_minEdgeLength`/`ensureContainment` 与布尔运算未移植（不在原 `testBox` 断言内） |
 | 13 | `NpConvexHullUtilTest` | 点云→凸包 | Partial（2026-11-23） | `ConvexHullShape::try_from_points`/`from_points` + `base_geometry` 确定性 QuickHull 子集已实现；`hknpConvexHullUtil` 的 face connectivity/质量属性未移植 |
-| 14 | `NpConvexShapeConstructionTest` | 凸形状构建/面信息 | Partial（2026-12-03） | 点云凸包 + `ShapeFace`/`polytope_faces` + 确定性简化已实现；SDK 的完整 face connectivity 与 mutable shape 未移植 |
+| 14 | `NpConvexShapeConstructionTest` | 凸形状构建/面信息 | Ported（2026-12-10） | 点云凸包 + `ShapeFace`/`polytope_faces` + 确定性简化已实现；`ConvexBuildConfig`（`build_faces`/`shrink_by_radius`/`extra_transform`/`mass_config`）与 `try_from_half_extents_with_config`/`try_from_points_with_config` 复刻 SDK `BuildConfig` 开关与 radius 收缩语义（nominal 质量属性独立于收缩顶点）；`original_unit_tests.rs::np_convex_shape_construction_test` 移植 13 个 SDK 活跃子测试的 AABB/flags/惯性断言。偏差：原测试 volume/COM 断言在 SDK 已注释、face connectivity/mutable shape 不在该测试断言内（仍属 #26/#27）；半径收缩对一般凸体为平面内缩近似，`extra_transform` 用固定 seed，不宣称与 C++ 逐位一致 |
 | 15 | `NpDeflectedSphereCastTest` | 偏转球投射 | Blocked | 基础 `shape_cast` 已实现（Phase 11）；`hknpDeflectedLinearCast` 未移植 |
 | 16 | `NpEstimateNumShapeKeysTest` | shape key 数量估计 | Blocked | shape key 迭代器未移植 |
 | 17 | `NpEventsAfterWorldCopyTest` | world 拷贝后事件 | Blocked | world copy/事件未移植 |
@@ -74,7 +74,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 40 | `NpWorldSnapshotTest` | world 快照/拷贝 | Partial | 已新增 `World::snapshot`/`hvk-trace`；完整 world copy 未移植 |
 | 41 | `TimeStampHash` | 时间戳哈希（辅助） | Blocked | 原版 determinism util 未移植 |
 
-**结论**：41 个中当前可落地 13 个 Ported + 6 个 Partial（2026-12-10：高度场 min-max 树与 HNP-1300 #18 转为 Ported、网格 leaf shape 查询 #24 转为 Ported、凸包简化上限 #12 转为 Ported；2026-12-09：约束映射 #2、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包构建与质量属性树/重建精度为 #13/#14/#21/#29 Partial），其余 22 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
+**结论**：41 个中当前可落地 14 个 Ported + 5 个 Partial（2026-12-10：凸形状构建配置 #14、高度场 min-max 树与 HNP-1300 #18、网格 leaf shape 查询 #24、凸包简化上限 #12 转为 Ported；2026-12-09：约束映射 #2、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包算法族与质量属性树/重建精度为 #13/#21/#29 Partial），其余 22 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
 
 ## 3. Rust 测试矩阵（新增）
 
@@ -120,6 +120,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | S38 | 凸包内接球简化上限 | L1/L2 | 立方体半边长 0.01：关闭上限时凸半径 ≈ 0.01（0.1% 容差）；开启后 ≤ 0.0005；开启时的简化结果 == 用显式裁剪 tolerance 运行的结果；默认配置下既有简化与 world 轨迹逐位不变 | `tests/convex_hull_simplification.rs`、`src/base_geometry/convex_hull.rs`、`src/phys_shape/convex_hull.rs` |
 | S39 | 网格 leaf shape 枚举与收集 | L1/L2 | 4 三角形两四边形网格：`mesh_shape_keys` 产出 4 个升序 portable key 且逐 key 解码回索引；每个 key 的 `leaf_triangle_vertices` 与 SDK helper 的 xyz 几何一致（1e-6）；scale (1,2,3) 烘焙进顶点与 collector 缩放逐分量相等；compound 嵌套 key 保留 child index 与 inner triangle 位；越界 key/index 返回失败 | `tests/original_unit_tests.rs::np_mesh_shape_leaf_shape_query`、`src/phys_shape/mesh.rs::leaf_triangle_vertices`、`src/phys_collide/query.rs::leaf_key` |
 | S40 | 高度场 min-max 树与 HNP-1300 | L1 | 平坦 2×2 高度场（高度 `i+4·eps`，i=0..10）：`with_min_max_tree` 的 `invMultiplier == 0.0` 且有限；非平坦场 `invMultiplier > 0` 且有限；`u16` 量化往返误差 ≤ `4·multiplier`；两层树全局 min/max 聚合正确；非方形 6×4 层分辨率序列为 (3,2)/(2,1)/(1,1)；重复构造逐位相等；默认构造器无树、既有扫描 min/max 位相等 | `tests/original_unit_tests.rs::np_height_field_shape_test_heights`、`src/phys_shape/height_field_min_max_tree.rs`、`src/phys_shape/height_field.rs` |
+| S41 | 凸形状构建配置与 radius 收缩 | L1/L2 | 半边长 (1,2,3)、radius 0.25：half-extents/8 顶点的 zero/shrink/expand × faces on/off 六组 AABB（nominal ±(1,2,3)、expanded ±(1.25,2.25,3.25)，eps 0.001）与 flags/volume 一致；`build_faces=false` 走无面回退；固定 seed extra-transform 的旋转+平移盒 AABB（eps 0.13）；变换后惯性张量逆旋回局部与 box 解析公式 3×3 全分量误差 < 0.01；原构造器几何与 `shrink_by_radius=false` 配置逐位相等；shrink 平面内缩 0.25 后 box 顶点 ±0.75、退化走原 hull、零距离/低维 no-op | `tests/original_unit_tests.rs::np_convex_shape_construction_test`、`src/phys_shape/convex_hull.rs`、`src/base_geometry/convex_hull.rs::shrink_hull` |
 
 ## 4. 基准场景（`cargo bench -p proton-engine --bench simulation`）
 
