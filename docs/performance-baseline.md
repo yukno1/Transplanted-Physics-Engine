@@ -1490,3 +1490,22 @@ quick：`broadphase_grid_envelope` 0.003 ms/iter，`world_fall_n` 0.032 ms/step�
 
 - `docs/phase9-test-matrix.md`：#2 → Ported（结构）、#19 → Ported、#18 保持 Partial（备注扩展），计数 10 Ported / 9 Partial / 22 Blocked；新增场景行 S35–S37。
 - 门禁：`cargo fmt`（触及文件另做 `rustfmt --edition 2024 --check --config skip_children=true`）、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿（本阶段不触及热路径，bench 冒烟仅作回归确认）。
+
+## 41. 凸包简化的内接球上限（#12 `NpConvexHullSimplificationLimitTest`，2026-12-10）
+
+### 41.1 落地范围
+
+- **`HullSimplifyConfig` 新字段**（`src/base_geometry/convex_hull.rs`）：`limit_simplifications_based_on_inner_sphere_radius: f32`，默认 `-1.0` 关闭，任何非负有限值开启；新常量 `INNER_SPHERE_SIMPLIFICATION_PERCENTAGE = 0.05`。忠实 SDK：config 值本身**只作开启标志**，百分比硬编码 5%；NaN/Inf 被 `validate_simplify_config` 拒绝为 `InvalidConfig`。
+- **`base_geometry::inner_sphere_radius`**（`src/base_geometry/convex_hull.rs`）：按 SDK `getInnerSphereRadius`（`hknpConvexShape.cpp:1223-1258`）复用 §40 的 `calculate_inner_sphere`——`planes_from_hull` 提供平面，顶点质心作初始中心；失败/低维回退为顶点 AABB 最小半边长（对应 `calcInnerSphereAabb`）。
+- **两处裁剪**：`simplify_convex_hull` 用 `min(config.tolerance, inner_radius × 0.05)` 作为实际简化容差；`ConvexHullShape::try_from_points_simplified`（`src/phys_shape/convex_hull.rs`）对正的 `convex_radius` 做同样裁剪（`hknpConvexShape.cpp:1451-1460`）。默认关闭时完全走旧代码路径。
+
+### 41.2 行为与一致性
+
+- opt-in 字段默认 -1，所有既有 hull 构造/简化/世界轨迹逐位不变；不触及宽相与求解器。`GOLDEN_TRACE_30`、S1–S37、`glam_parity` 不变。
+- 新增测试：`tests/convex_hull_simplification.rs` 2 个 `testBox` 移植断言（关闭时凸半径 ≈0.01、0.1% 容差；开启时 ≤0.0005）+ NaN config 拒绝；`base_geometry::convex_hull.rs` 4 个单测（立方体内接球半径、低维回退、显式裁剪容差等价、NaN 拒绝）。既有 4 个集成测试与 11 个原 `base_geometry::convex_hull` 单测保持不动。
+- 已知偏差：低维/退化 hull 走 AABB 回退，不宣称与 C++ 逐位一致；`m_minArea`/`m_minEdgeLength`/`ensureContainment` 与布尔运算未移植（原 `testBox` 不覆盖，继续列为后续项）。
+
+### 41.3 矩阵与门禁
+
+- `docs/phase9-test-matrix.md`：#12 → Ported（上限配置），计数 11 Ported / 8 Partial / 22 Blocked；新增场景行 S38。`README.md` 模块表/计数与本报告同步。
+- 门禁：触及文件 `rustfmt --edition 2024 --check --config skip_children=true`、`cargo clippy --all-targets -- -D warnings`、`cargo test -j 1`、`cargo build --release`、严格 `cargo doc --no-deps`、`git diff --check`、`cargo bench --bench simulation -- --quick` 全绿。

@@ -43,7 +43,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 9 | `NpConnectivityGraphTest` | 凸体连接图 | Blocked | connectivity graph 未移植 |
 | 10 | `NpConstraintDataMemoryMapTest` | 约束内存布局 | Blocked | 约束系统未移植 |
 | 11 | `NpConstraintDeepCopyTest` | 约束深拷贝 | Blocked | 约束系统未移植 |
-| 12 | `NpConvexHullSimplificationLimitTest` | 凸包简化上限 | Partial（2026-12-07） | `base_geometry::{merge_coplanar_planes, simplify_convex_hull}` 与 `try_from_points_simplified` 已实现；SDK 的 `m_minArea`/`m_minEdgeLength`/`ensureContainment` 与布尔运算未移植 |
+| 12 | `NpConvexHullSimplificationLimitTest` | 凸包简化上限 | Ported（2026-12-10，上限配置） | `HullSimplifyConfig::limit_simplifications_based_on_inner_sphere_radius`（默认 -1 关闭，非负值开启；SDK 百分比硬编码 0.05）+ `base_geometry::inner_sphere_radius`（平面/质心 + AABB 回退）；`simplify_convex_hull` 裁剪 tolerance、`try_from_points_simplified` 裁剪凸半径；`tests/convex_hull_simplification.rs` 移植 `testBox` 的关闭/开启两断言；`m_minArea`/`m_minEdgeLength`/`ensureContainment` 与布尔运算未移植（不在原 `testBox` 断言内） |
 | 13 | `NpConvexHullUtilTest` | 点云→凸包 | Partial（2026-11-23） | `ConvexHullShape::try_from_points`/`from_points` + `base_geometry` 确定性 QuickHull 子集已实现；`hknpConvexHullUtil` 的 face connectivity/质量属性未移植 |
 | 14 | `NpConvexShapeConstructionTest` | 凸形状构建/面信息 | Partial（2026-12-03） | 点云凸包 + `ShapeFace`/`polytope_faces` + 确定性简化已实现；SDK 的完整 face connectivity 与 mutable shape 未移植 |
 | 15 | `NpDeflectedSphereCastTest` | 偏转球投射 | Blocked | 基础 `shape_cast` 已实现（Phase 11）；`hknpDeflectedLinearCast` 未移植 |
@@ -74,7 +74,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | 40 | `NpWorldSnapshotTest` | world 快照/拷贝 | Partial | 已新增 `World::snapshot`/`hvk-trace`；完整 world copy 未移植 |
 | 41 | `TimeStampHash` | 时间戳哈希（辅助） | Blocked | 原版 determinism util 未移植 |
 
-**结论**：41 个中当前可落地 10 个 Ported + 9 个 Partial（2026-12-09：高度场扩展 #18 保持 Partial、约束映射 #2 转为 Ported（结构）、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包构建/简化与质量属性树/重建精度为 #12/#13/#14/#21/#29 Partial），其余 22 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
+**结论**：41 个中当前可落地 11 个 Ported + 8 个 Partial（2026-12-10：凸包简化上限 #12 转为 Ported；2026-12-09：高度场扩展 #18 保持 Partial、约束映射 #2 转为 Ported（结构）、内接球 #19 转为 Ported；此前缩放凸形状将 #3/#6 转为 Ported、速度上限将 #25 转为 Ported、Phase 11 将 #28/#31 转为 Ported、凸包构建与质量属性树/重建精度为 #13/#14/#21/#29 Partial），其余 22 个有明确前置系统。Phase 9 不假装"41 个全部通过"，而是把可测部分测透、把不可测部分记录为依赖阻塞。
 
 ## 3. Rust 测试矩阵（新增）
 
@@ -117,6 +117,7 @@ Phase 9 的目标不是“补几个测试”，而是给迁移建立可重复的
 | S35 | 高度场 shape key / 区域 min-max / cell 三角形 | L1/L3 | 分辨率 2..19 的 key 总数 == `(i−1)² × 2` 且逐 key 有效；全部子矩形的区域 min/max 与几何扫描乘 `scale.y` 位相等；`QuadType` 两种折叠的固定索引表与叶子三角形顶点一致（0.01 容差）；默认折叠下查询结果逐位不变 | `tests/original_unit_tests.rs`、`src/phys_shape/height_field.rs`、`src/phys_collide/query.rs` |
 | S36 | body↔约束映射一致性 | L2 | 每个 live body 的 `constraints_of_body` 与全量 `constraints` 扫描交集完全一致；4950 个 ball-socket 约束分批（每批 100、倒序）销毁后逐批校验；端点总数 == 2×约束数 | `tests/body_to_constraints_map.rs`、`src/phys_world/world/constraints.rs` |
 | S37 | 凸体内接球 | L1 | 盒 (5,2.5,3.5) 内接球半径 ≈ 最小半长（1% 容差）；随机点云凸体（8/16/32/64 顶点 × 10）的计算半径在爬山微调半径的 2% 内；初值在体外返回失败；同输入重复调用逐位一致 | `tests/inner_sphere.rs`、`src/base_geometry/inner_sphere.rs`、`src/phys_shape/mod.rs::inner_sphere_planes` |
+| S38 | 凸包内接球简化上限 | L1/L2 | 立方体半边长 0.01：关闭上限时凸半径 ≈ 0.01（0.1% 容差）；开启后 ≤ 0.0005；开启时的简化结果 == 用显式裁剪 tolerance 运行的结果；默认配置下既有简化与 world 轨迹逐位不变 | `tests/convex_hull_simplification.rs`、`src/base_geometry/convex_hull.rs`、`src/phys_shape/convex_hull.rs` |
 
 ## 4. 基准场景（`cargo bench -p proton-engine --bench simulation`）
 
