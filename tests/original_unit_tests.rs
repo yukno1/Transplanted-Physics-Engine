@@ -8,11 +8,12 @@ use std::sync::Arc;
 
 use glam::Vec3A;
 use proton::body::BodyCinfo;
-use proton::math::{Vec4, Vec4Ext};
+use proton::collide::query::leaf_key;
+use proton::math::{Transform, Vec4, Vec4Ext};
 use proton::np_types::MotionType;
 use proton::shape::{
-    BoxShape, CapsuleShape, ConvexHullShape, HeightFieldShape, MeshShape, ScaleMode,
-    ScaledConvexShape, Shape, SphereShape,
+    BoxShape, CapsuleShape, CompoundShape, ConvexHullShape, HeightFieldShape, MeshShape, ScaleMode,
+    ScaledConvexShape, Shape, ShapeInstance, SphereShape,
 };
 use proton::world::{World, WorldCinfo};
 
@@ -209,6 +210,100 @@ fn np_mesh_shape_unit_test_structural() {
     assert_eq!(leaf_triangles.len(), triangle_count);
     for (expected, actual) in (0..triangle_count as u32).zip(leaf_triangles) {
         assert_eq!(expected, actual, "each triangle appears exactly once");
+    }
+}
+
+#[test]
+fn np_mesh_shape_leaf_shape_query() {
+    // Port of NpMeshShapeUnitTest::testGetLeafShape (structure subset):
+    // shape-key enumeration, key -> triangle vertex collection, baked/outside
+    // scaling equivalence and compound-wrapped keys. Compressed/Extern mesh
+    // types are covered by matrix row 22 (Blocked) and are substituted with
+    // MeshShape + CompoundShape here; keys are portable, not SDK-bit-identical.
+    let vertices = [
+        Vec4::from_xyz(-0.5, 0.0, 0.5),
+        Vec4::from_xyz(0.5, 0.0, 0.5),
+        Vec4::from_xyz(0.5, 0.0, -0.5),
+        Vec4::from_xyz(-0.5, 0.0, -0.5),
+        Vec4::from_xyz(1.5, 0.0, 0.5),
+        Vec4::from_xyz(2.5, 0.0, 0.5),
+        Vec4::from_xyz(2.5, 0.0, -0.5),
+        Vec4::from_xyz(1.5, 0.0, -0.5),
+    ];
+    let triangles = [[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+    let expected = [
+        [vertices[0], vertices[1], vertices[2]],
+        [vertices[0], vertices[2], vertices[3]],
+        [vertices[4], vertices[5], vertices[6]],
+        [vertices[4], vertices[6], vertices[7]],
+    ];
+    let mesh = MeshShape::new(vertices.to_vec(), triangles.to_vec());
+
+    // (1) Four ascending portable keys, each decoding back to its triangle.
+    let keys: Vec<_> = leaf_key::mesh_shape_keys(&mesh).collect();
+    assert_eq!(keys.len(), 4);
+    for (i, key) in keys.iter().enumerate() {
+        assert_eq!(*key, leaf_key::new(leaf_key::MESH, i as u32));
+        assert_eq!(leaf_key::mesh_triangle_index(*key, &mesh), Some(i));
+    }
+    assert_eq!(
+        leaf_key::mesh_triangle_index(leaf_key::new(leaf_key::MESH, 4), &mesh),
+        None
+    );
+    assert_eq!(
+        leaf_key::mesh_triangle_index(leaf_key::new(leaf_key::HEIGHT_FIELD, 0), &mesh),
+        None
+    );
+
+    // (2) Each key's leaf triangle vertices match the SDK helper geometry.
+    for (key, expected_triangle) in keys.iter().zip(expected.iter()) {
+        let index = leaf_key::mesh_triangle_index(*key, &mesh).unwrap();
+        let actual = mesh.leaf_triangle_vertices(index).unwrap();
+        for component in 0..3 {
+            assert!(
+                actual[component].abs_diff_eq(expected_triangle[component], 1e-6),
+                "triangle {index} vertex {component}: {actual:?} vs {expected_triangle:?}"
+            );
+        }
+    }
+    assert!(mesh.leaf_triangle_vertices(4).is_none());
+
+    // (3) Baked scale (vertices pre-scaled) equals scaling each collected leaf
+    // vertex by the collector transform, matching the SDK's two scale paths.
+    let scale = Vec4::from_xyz(1.0, 2.0, 3.0);
+    let baked = MeshShape::new(
+        vertices.iter().map(|v| v * scale).collect::<Vec<_>>(),
+        triangles.to_vec(),
+    );
+    let baked_keys: Vec<_> = leaf_key::mesh_shape_keys(&baked).collect();
+    for (plain_key, baked_key) in keys.iter().zip(baked_keys.iter()) {
+        let index = leaf_key::mesh_triangle_index(*plain_key, &mesh).unwrap();
+        assert_eq!(
+            leaf_key::mesh_triangle_index(*baked_key, &baked),
+            Some(index)
+        );
+        let plain = mesh.leaf_triangle_vertices(index).unwrap();
+        let baked_triangle = baked.leaf_triangle_vertices(index).unwrap();
+        for component in 0..3 {
+            assert!(baked_triangle[component].abs_diff_eq(plain[component] * scale, 1e-6));
+        }
+    }
+
+    // (4) A compound-wrapped mesh produces four nested keys preserving the
+    // child index and inner leaf bits (SDK compound + collector key semantics).
+    let compound = CompoundShape::new(vec![ShapeInstance::new(
+        Transform::IDENTITY,
+        Arc::new(mesh.clone()) as Arc<dyn Shape>,
+    )]);
+    assert_eq!(compound.children().len(), 1);
+    let nested: Vec<_> = leaf_key::mesh_shape_keys(&mesh)
+        .map(|key| leaf_key::compound_child(0, key))
+        .collect();
+    assert_eq!(nested.len(), 4);
+    for (i, child_key) in nested.iter().enumerate() {
+        assert_eq!(child_key.raw() >> 24, leaf_key::COMPOUND);
+        assert_eq!((child_key.raw() >> 16) & 0xff, 0, "child index");
+        assert_eq!(child_key.raw() & 0xffff, i as u32, "inner triangle bits");
     }
 }
 

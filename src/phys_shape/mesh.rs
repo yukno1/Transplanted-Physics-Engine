@@ -151,6 +151,20 @@ impl MeshShape {
             &[]
         }
     }
+
+    /// World-space vertices of a leaf triangle (`hknpMeshShape::getLeafShapes`
+    /// triangle subset).
+    ///
+    /// Returns `None` when `triangle_index` is out of range. Vertices follow
+    /// the stored index order of [`MeshShape::triangles`].
+    pub fn leaf_triangle_vertices(&self, triangle_index: usize) -> Option<[Vec4; 3]> {
+        let indices = *self.triangles.get(triangle_index)?;
+        Some([
+            self.vertices[indices[0] as usize],
+            self.vertices[indices[1] as usize],
+            self.vertices[indices[2] as usize],
+        ])
+    }
 }
 
 impl Shape for MeshShape {
@@ -370,5 +384,20 @@ mod tests {
         let mesh = MeshShape::new(vec![Vec4::ZERO, Vec4::from_xyz(1.0, 1.0, 1.0)], Vec::new());
         assert!(mesh.bvh_nodes().is_empty());
         assert_eq!(mesh.triangle_order().len(), 0);
+    }
+
+    #[test]
+    fn leaf_triangle_vertices_follows_stored_index_order() {
+        let vertices = vec![
+            Vec4::from_xyz(-0.5, 0.0, 0.5),
+            Vec4::from_xyz(0.5, 0.0, 0.5),
+            Vec4::from_xyz(0.5, 0.0, -0.5),
+        ];
+        let mesh = MeshShape::new(vertices.clone(), vec![[2, 0, 1]]);
+        assert_eq!(
+            mesh.leaf_triangle_vertices(0),
+            Some([vertices[2], vertices[0], vertices[1]])
+        );
+        assert_eq!(mesh.leaf_triangle_vertices(1), None);
     }
 }

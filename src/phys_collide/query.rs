@@ -115,6 +115,30 @@ pub mod leaf_key {
         })
     }
 
+    /// Iterate every mesh triangle leaf key in ascending index order
+    /// (`hknpShapeKeyIterator` subset).
+    ///
+    /// Emits portable `(MESH << 24) | triangle_index` keys, matching the
+    /// portable encoding used for mesh leaf keys attached to query results.
+    pub fn mesh_shape_keys(shape: &crate::phys_shape::MeshShape) -> impl Iterator<Item = ShapeKey> {
+        (0..shape.triangles().len() as u32).map(|index| new(MESH, index))
+    }
+
+    /// Decode a portable mesh leaf key into its triangle index.
+    ///
+    /// Returns `None` when `key` is not a mesh key or carries an index out of
+    /// range for `shape`.
+    pub fn mesh_triangle_index(
+        key: ShapeKey,
+        shape: &crate::phys_shape::MeshShape,
+    ) -> Option<usize> {
+        if key.raw() >> 24 != MESH {
+            return None;
+        }
+        let index = (key.raw() & 0x00ff_ffff) as usize;
+        (index < shape.triangles().len()).then_some(index)
+    }
+
     /// Combine a compound child index with its nested leaf key.
     pub fn compound_child(child_index: usize, inner: ShapeKey) -> ShapeKey {
         let index = ((child_index as u32 & 0xff) << 16) | (inner.raw() & 0xffff);
