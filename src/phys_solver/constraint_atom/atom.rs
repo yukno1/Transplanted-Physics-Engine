@@ -22,8 +22,10 @@
 
 use super::info::{ConstraintInfo, SchemaTotals, schema};
 
-/// SDK `HK_REAL_MAX` (`HK_FLOAT_MAX`).
-pub const REAL_MAX: f32 = f32::MAX;
+/// SDK `HK_REAL_MAX` (`HK_FLOAT_MAX`) — the literal `3.40282e+38f`, bit pattern
+/// `0x7F7FFFEE`. This is 17 ULP *below* IEEE `f32::MAX`; using `f32::MAX` here
+/// would silently diverge from the SDK's default impulse clamps.
+pub const REAL_MAX: f32 = 3.40282e38_f32;
 /// SDK `HK_REAL_HIGH` (`HK_FLOAT_HIGH`, slightly below `sqrt(FLT_MAX)`).
 pub const REAL_HIGH: f32 = 1.844_672_6e19;
 /// SDK `HK_REAL_PI`.
@@ -385,8 +387,9 @@ impl ConstraintAtom for DeformableAngAtom {
 pub struct BallSocketAtom {
     pub atom_type: AtomType,
     pub _base_pad: [u8; 14],
-    /// `hkUFloat8` raw byte; the SDK ctor initializes it to `1.0f`. The exact
-    /// byte encoding is deferred to P2 (needs the `hkUFloat8` helper).
+    /// `hkUFloat8` raw byte; the SDK ctor initializes it to `1.0f`, which
+    /// `hkUFloat8` encodes as `0x30` (`s_encodedFloats[0x30] = 0x4000` decodes
+    /// to exactly `1.0f`).
     pub velocity_stabilization_factor: u8,
     /// `hkBool`.
     pub enable_linear_impulse_limit: u8,
@@ -401,7 +404,7 @@ impl Default for BallSocketAtom {
         Self {
             atom_type: AtomType::TypeBallSocket,
             _base_pad: [0; 14],
-            velocity_stabilization_factor: 0,
+            velocity_stabilization_factor: 0x30,
             enable_linear_impulse_limit: 0,
             _pad0: [0; 2],
             tau_factor: 1.0,
@@ -1365,6 +1368,25 @@ mod tests {
         assert_eq!(next_multiple_of_16(1), 16);
         assert_eq!(next_multiple_of_16(16), 16);
         assert_eq!(next_multiple_of_16(17), 32);
+    }
+
+    #[test]
+    fn real_constants_are_bit_exact() {
+        // Bit patterns must match the SDK float literals exactly. `REAL_MAX`
+        // is 17 ULP below `f32::MAX` (`0x7F7FFFFF`).
+        assert_eq!(REAL_MAX.to_bits(), 0x7F7F_FFEE);
+        assert_eq!(REAL_HIGH.to_bits(), 0x5F7F_FFF0);
+        assert_eq!(REAL_PI.to_bits(), 0x4049_0FDB);
+    }
+
+    #[test]
+    fn ball_socket_velocity_stabilization_is_one() {
+        // `0x30` is the `hkUFloat8` encoding of `1.0f` (the SDK ctor default);
+        // `0` would decode to `0.0f` and silently disable stabilization.
+        assert_eq!(
+            BallSocketAtom::default().velocity_stabilization_factor,
+            0x30
+        );
     }
 
     #[test]
