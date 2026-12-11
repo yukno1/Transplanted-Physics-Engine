@@ -1,0 +1,329 @@
+# 规格：约束原子（Constraint Atom）与 Jacobian 管线移植
+
+> 状态：**草案 v2，待批准**（2026-12-10）
+> 目标：把原版 `hknpConstraintAtom` 全量 atom、21 种约束数据、Jacobian schema 构建与求解管线移植为 Rust 模块，并通过 `WorldCinfo` 开关以 opt-in 方式接入；默认路径（世界空间行求解器）保持逐位不变。
+> 依据：本轮只读探索 + 独立挑刺后的双向核对。总量约 **35.3k 行 C++**（不含 `Visualize/`）。
+
+### 修订记录（v1 → v2，来自独立挑刺）
+
+已采纳的必须修正：atom 实数口径（27 种 + 2 个哨兵）、runtime 独立存储、岛/缓冲改造、solver info 时间因子、LimitedHinge 映射、motor 家族补齐、wheel-friction 无 build 路径、Breakable 事件、PointToPath 曲线、阶段依赖顺序、32 schema 的 26+6 拆分、单约束 direct 判定、可执行验收、工期重估。未采纳：不改变“全量 atom + 全量类型”的总范围；P7 仍保留但拆为独立里程碑。
+
+---
+
+## 1. 现状与规模
+
+### 1.1 当前 Rust 约束系统
+
+- `src/phys_solver/constraint/` 16 文件，**世界空间关节行 + 顺序脉冲**，无 atom、无持久 Jacobian。
+- 每步 `World::build_solver_joints`（`src/phys_world/world/constraints.rs:472`）生成世界空间 `JointConstraint`；`solve.rs` 按 enum 分派。
+- 已支持 9 类关节：ball-socket、hinge/limited-hinge、fixed、ragdoll、6DOF、prismatic、spring、point-to-plane、wheel。
+- 持久状态仅 `JointImpulse { rows: [f32; 8] }`（`src/phys_solver/constraint/types.rs:482`），**装不下 atom runtime**（Ragdoll 18 results、Clearance 14、LimitedHinge/Prismatic 10）。
+- 模块与 README 明确记录“不做 1:1 constraint-atom 直译”（`src/phys_solver/constraint/mod.rs:9-46`、`README.md:386`）。本次正式修订该决策，需同步更新文档（见 §10）。
+
+### 1.2 原版体量（已核对）
+
+| 部分 | 文件数 | 行数 | 关键内容 |
+|---|---:|---:|---|
+| `Constraint/Atom/hknpConstraintAtom.h` | 1 | 1,568 | 26 个 atom struct、`AtomType` 枚举（真实 atom 1–29 去掉哨兵 8/27，共 **27 种**） |
+| `Constraint/Atom/Bridge/` | 2 | 178 | bridge base/derived（`numSolverResults()` 特判返回 100000） |
+| `Constraint/Data/` | 70 | 14,384 | 21 个约束类型、`ConstraintInfo`/`RuntimeInfo`、functions 注册表、clone |
+| `Solver/ConstraintAtom/` | 49 | 16,141 | 32 个 schema、atom→Jacobian 构建（`.hxx` 1,761 行）、atom solver、单约束/组直接求解 |
+| Constraint 顶层（Instance/Manager/Group） | 9 | 2,241 | runtime、分配/替换/克隆、组链表 |
+| `Constraint/Motor/` | 11 | 764 | Position/Velocity/SpringDamper/Callback + LimitedForce |
+| `Solver/hknpConstraintSolver.*` | 3 | 507 | solver 基类与 range 调度 |
+| **合计（不含 Visualize）** | — | **≈35.3k** | `Visualize/` 2,918 行不计入 |
+
+### 1.3 与 Blocked 测试的关系
+
+- `#10 NpConstraintDataMemoryMapTest` 依赖 hkx writer + 只读原地加载；**本次不解锁 #10**。
+- `#11 NpConstraintDeepCopyTest` 只验证 BallAndSocket 构造的 `hknpConstraint` runtime 深拷贝，还包含 VDB immediate 类。VDB 被本次排除，因此 **#11 最多转 Partial**，不能标 Ported；P6 另加 motor/bridge/wrapper 克隆测试。
+
+---
+
+## 2. 范围
+
+### 2.1 本期做
+
+1. **27 种 atom**（1–29 去掉哨兵 8、27）+ bridge base/derived；枚举值固定，新增类型从 27 起（含 27）。
+2. **21 种约束类型**（`CONSTRAINT_TYPE_BALLANDSOCKET` … `MALLEABLE`）；`USER_0..15` 明确不支持。
+3. **32 个 schema** = 26 个约束 schema + 6 个兼容/占位（接触 2D/3D friction、SetMass、SetCenterOfMass、Timer×2）；占位项保留类型/尺寸与空实现，不计入“已实现”。
+4. atom → schema 构建全分派（含 stable、motor、limit、friction、pulley/rack-pinion/cogwheel、bridge、椭圆/可变形/3D angular）。
+5. atom solver：setup → iterate → export；runtime/result/temps。
+6. 约束实例、深拷贝（含 clone map）、单约束 direct solver 的启用判定。
+7. `WorldCinfo` opt-in 接入；新增约束族 API（分批）。
+8. 组直接求解器单独里程碑（P7）。
+
+### 2.2 明确不做
+
+- hkx writer、只读原地加载、序列化 aid；#10 保持 Blocked。
+- 接触求解器改造与接触 schema 的实际构建（原版接触也不走 schema）。
+- 删除/替换现有行求解器；关闭开关时行为逐位不变。
+- `Visualize/`、VDB、timer 渲染、C++ 函数指针语义（Rust 用枚举/`Arc<dyn Fn>` 等价）。
+- `USER_0..15` 自定义约束类型。
+- 真实资产 golden 与 C++ 逐位等价声明。
+
+---
+
+## 3. 外部可见变化
+
+| 阶段 | 用户可见变化 |
+|---|---|
+| P0–P4 | 无。纯新增模块与内部测试；现有 API 与轨迹不变。 |
+| P5 | 新增 `WorldCinfo::enable_constraint_atoms`（默认 `false`）与 `with_constraint_atoms(bool)`；新增约束族创建 API：`try_create_pulley_constraint` 等，返回 `Result<ConstraintId, ConstraintError>`。**仅开关开启时可用**；关闭时返回 `ConstraintError::Unsupported`（稳定枚举，非文本匹配）。 |
+| P5 | 关节按家族**分批切换**（P5a 基础族 → P5b ragdoll/6dof/prismatic/wheel → P5c 新族），不一次性切全部。 |
+| P6 | `ConstraintInstance` 深拷贝可用；World 无 `Clone`，`snapshot()` 仍不含约束。 |
+| P7 | 组直接求解为独立 opt-in 里程碑，默认关闭。 |
+
+开启开关后的轨迹是新的确定性基线，不与行求解器逐位对齐；两者只在固定场景做容差比较（§8）。关闭开关由现有 `determinism` / `GOLDEN_TRACE_30` 锁定。
+
+---
+
+## 4. 架构
+
+### 4.1 新模块
+
+```text
+src/phys_solver/constraint_atom/
+├── mod.rs                 # 文档、开关、re-export
+├── atom.rs                # 27 种 atom + 基类 + 枚举 + next()/align16
+├── bridge.rs              # bridge base/derived（num_results=100000 特判）
+├── info.rs                # SchemaInfo 常量、ConstraintInfo/RuntimeInfo
+├── runtime.rs             # AtomRuntime：results/temps/external，独立于 JointImpulse
+├── solver_info.rs         # 时间步/刚度因子（见 §4.4）
+├── schema/
+│   ├── mod.rs             # SchemaType 0–32、schema 流、header
+│   ├── element.rs         # Jacobian 元素与 diag/non-diag 数学
+│   ├── builder.rs         # buildLinearJacobianTwoPivots / buildAngularJacobian / screw
+│   ├── bilateral.rs       # 1D bilateral / user-tau / impulse-limit
+│   ├── angular.rs         # 1D angular / 3D angular
+│   ├── limits.rs          # linear/angular/cone/twist/elliptical
+│   ├── friction.rs        # linear/angular/wheel friction
+│   ├── motors.rs          # linear/angular/3D angular motor
+│   ├── stable.rs          # stable ball-socket / stiff-spring / pulley
+│   └── stubs.rs           # 6 个兼容/占位 schema
+├── build/
+│   ├── mod.rs             # 顶层分派 switch
+│   ├── dispatch.rs        # atom 遍历 + HANDLE_* 等价宏
+│   ├── linear.rs          # LIN / LIN_LIMIT / LIN_FRICTION / 2D_ANG / ANG / ANG_FRICTION
+│   ├── angular.rs         # cone / twist / elliptical / 3D angular / deformable
+│   ├── motors.rs          # lin/ang/ragdoll motor
+│   ├── stable.rs          # ball-socket / stiff-spring / pulley
+│   ├── special.rs         # rack-and-pinion / cog-wheel / bridge
+│   └── single.rs          # 单约束直接求解回退 + 支持判定
+├── data/
+│   ├── mod.rs             # ConstraintData 基类 + 21 类型注册表
+│   ├── ball_socket.rs / hinge.rs / limited_hinge.rs / fixed.rs / stiff_spring.rs
+│   ├── ragdoll.rs / six_dof.rs / prismatic.rs / wheel.rs / wheel_friction.rs
+│   ├── pulley.rs / rack_and_pinion.rs / rotational.rs
+│   ├── point_to_path.rs   # + parametric curve
+│   ├── angular_friction.rs / clearance.rs / deformable_fixed.rs
+│   └── wrapper.rs         # breakable / malleable + clone map
+├── motor.rs               # 4 concrete motor + LimitedForce + MaxSize
+├── instance.rs            # ConstraintInstance：atoms/schema/runtime/深拷贝
+├── solver/
+│   ├── mod.rs             # AtomSolver 入口与设置
+│   ├── body.rs            # AtomSolverBody/velocity accumulator（P1 起）
+│   ├── setup.rs           # header、accumulator、schema 预分配、岛内阶段
+│   ├── iterate.rs         # schema switch 迭代
+│   └── export.rs          # 结果写回
+└── group_direct.rs        # P7（独立里程碑）
+```
+
+**文件规模**：仓库无 500 行硬规则（`query.rs` 1,882、`solver.rs` 1,810 已超）。按职责拆分即可；`atom.rs` 若超 ~800 行按 atom 族拆为 `atom/linear.rs`、`atom/angular.rs` 等。
+
+### 4.2 复用
+
+- 数学：`glam` re-export 与 `Vec4Ext`/`Mat3Ext`（`src/base_math/`）。
+- 容器：`Array`、`BlockStream`、`CompressedIntArray`（`src/base_container/`）。
+- `SolverBody`（`src/phys_solver/solver.rs:78`）保持布局不变；atom 侧用独立 `AtomSolverBody`。
+- 岛/任务：`src/phys_world/island.rs`、`tasks.rs` 的顺序与合并语义。
+- 确定性哈希与 bench harness 沿用现状。
+
+### 4.3 世界接缝（修正 v1 的遗漏）
+
+- **`AtomRuntime` 独立存储**：每个约束实例一份 `{ results: Vec<f32>, temps: Vec<f32>, external: Vec<u8> }`，由 `World` 的侧表（`Vec<Option<AtomRuntime>>` 或 slot 外挂）持有，**不塞进 `JointSlot`/`JointImpulse`**。`enable_warm_starting == false` 时每步清空/忽略 atom runtime，与现有接触/关节语义一致。
+- **岛内显式阶段**：扩展 `IslandSolveBuffers` 与 `IslandSolveResult`，携带 `transform/orientation/COM/COM 差` 与双速度流；atom solver 作为 contacts→joints 之后的独立阶段，pooled/串行路径合并序保持不变。
+- **shifted coordinates**：遵循原版“相对 body A COM 的平移坐标”；大世界路径使用 f64 COM（`PreciseTransform` 已有实现）。
+- **solver info**：新增 `AtomSolverSettings`，包含 `sub_step_delta_time`、`inv_num_steps`、`inv_num_micro_steps`、`tau`、`damping`、`tau_div_damp`、`friction_tau_div_damp`、`rhs_factor`、`friction_rhs_factor`。**不拿现有 `baumgarte` 近似**。`WorldCinfo.solver_tau/solver_damp` 此前未传入求解器，本次在 atom 开关开启时显式传入。
+
+### 4.4 布局与 ABI
+
+- atom 用 `#[repr(C)]` + 显式 `u16/u8/f32` + `align(16)`；`AtomType` 固定 `u16`，`BodySpaceIndex` 固定 `u8`。
+- `next()` = `HK_NEXT_MULTIPLE_OF(16, size_of::<T>())`；逐类型 size/align/next 测试。
+- header 固定 32 字节**仅限 x86_64**（32 位为 16 字节）；字段按 `hknpConstraintAtomSolverSetup.h:31-100` 列全：solverResultStriding、flags、bodyASolverIndex/B、cellIndexA/B、schemaSizeDiv16、numTemps、constraintIndex、solverResult*、group 标志。
+- `SchemaType` 是 **schema 首 word 的最低字节**（LE offset 0），不是独立字段；`JointSchemaType` 为 `i8`。
+- `hknpSolverResults` = 2×f32；`hknpSolverElemTemp` = 1×f32；runtime 以 results 数组开头。
+- 以“字段顺序/宽度/对齐/尺寸常量一致”为目标；**不承诺可直接 blit**。
+
+### 4.5 克隆契约
+
+- `CloneMode { DeepCopyMotors, ShallowCopyMotors }` + `CloneMap`（Data→Data、object→object）保证共享与去重；wrapper 的被包裹 Data 不得复制两次。
+- 纯值 Data = 字段复制；motor 型递归/共享；bridge/wrapper 重绑 self/回调/子数据；6DOF 重编译 atoms 与偏移表；WheelFriction 的 axle 只浅引用。
+- `ConstraintInstance.runtime` 始终独立分配并复制内容（但 **wheel-friction 结果存 atom 内**，不适用该契约，见 §4.6）。
+- Breakable 的 force-exceeded 事件纳入 P6：比较结果冲量平方和与阈值，通过显式事件 sink 回调；不做 manager 命令队列。
+- Malleable 仅对 StiffSpring 有效，按原版 `scaleStrength` 改写后走 bridge build。
+
+### 4.6 边界与特例（修正）
+
+- 接触使用独立 `hknpStreamContactJacobian`，不引用 schema；本次不触碰接触路径。
+- Bridge `numSolverResults()` 返回 100000，P0 特判且保证不参与尺寸汇总；bridge 必须最后处理。
+- **WheelFriction 在原版主分派与单约束 switch 都没有 build 路径**，结果存 atom 自身且一个 atom 只能对应一个实例。本次只移植 Data/atom/clone 与“单实例+共享 axle”约束，**不接入通用 solver 路径**；测试矩阵保持 Blocked，并在文档标注原因。
+- PointToPath 为 bridge + `hkLinearParametricCurve`（389 行）+ 自定义 `build_jacobian`，单独文件与用例。
+- 单约束 direct solver 默认关闭，需 `enable_direct_solver` + `is_supported_by_direct_solver` 判定（含跳过 `TYPE_WHEEL_FRICTION`）。
+
+---
+
+## 5. Cinfo → atom 映射（现有 9 关节）
+
+| 关节 | 原版 Data/atoms（顺序） | Cinfo 映射要点 |
+|---|---|---|
+| BallAndSocket | SetLocalTranslations → SetupStabilization → BallSocket | pivot 平移；stabilization 上限取默认（Cinfo 无字段） |
+| Hinge（无 limits/motor） | SetLocalTransforms → SetupStabilization → 2dAng → BallSocket | 由 `reference_axis_a/b` 推 `m_freeRotationAxis/bodySpaceIndex`；tau/damping 用 1 |
+| Hinge（有 limits/motor） | 同上，或 LimitedHinge 的 7 atom 组合 | **决策**：保持 `LimitedHingeCinfo = HingeCinfo` 别名；atom 路径按“是否设置 limits/motor”选择 `LimitedHingeData`，否则 `HingeData` |
+| Fixed | SetLocalTransforms → SetupStabilization → BallSocket → 3dAng | 相对朝向误差 → 3d angular 轴 |
+| Ragdoll | SetLocalTransforms → SetupStabilization → RagdollMotor → AngFriction → TwistLimit → ConeLimit(×2) → BallSocket | cone/twist/plane 角与 `ragdoll_limits` 对应；motor 默认关闭 |
+| 6DOF | 动态编译（Blueprints → compiled atoms） | 由 `SixDofLimitsCinfo`/`AxisMode` 决定 atom 集合；需专门子阶段 |
+| Prismatic | SetLocalTransforms → LinMotor → LinFriction → Ang(3) → Lin → Lin → LinLimit | slider 轴映射；motor 字段映射 |
+| Spring | SetLocalTranslations → SetupStabilization → StiffSpring | rest length/spring/damping |
+| PointToPlane | SetLocalTransforms → Lin | 平面法线映射 |
+| Wheel | SetLocalTransforms → LinLimit → Lin(soft) → Lin → Lin → SetLocalRotations → 2dAng | 悬挂/转向/驱动映射 |
+
+新增族（pulley、rack-pinion、cog-wheel、rotational、point-to-path、angular-friction、linear-slack、deformable-fixed、wheel-friction、breakable、malleable）各自补 Cinfo→atoms 表与默认值；SDK 枚举名为 `CONSTRAINT_TYPE_LINEAR_SLACK`（目录 `Clearance/`）。
+
+---
+
+## 6. 分阶段计划（工期已按挑刺重估）
+
+> 每阶段独立可验收；P0–P4 不改外部行为。估算为单人全职。
+
+### P0 原子基座（约 3–4 天）
+
+- `atom.rs`、`bridge.rs`、`info.rs`；27 种 atom + 2 哨兵；`next()`、`num_solver_results`/`add_to_constraint_info`。
+- 验收：逐类型 size/align/next；哨兵 8/27 不产生结构；bridge 100000 特判且不参与汇总。
+
+### P1 SolverBody/accumulator + schema 框架（约 6–8 天）
+
+> 挑刺修正：accumulator 必须早于 builder，不能留到 P4。
+
+- `solver/body.rs`（AtomSolverBody、velocity accumulator、shifted coords）、`solver_info.rs`、`schema/*`（含 6 个 stub）。
+- 验收：schema 初始化/读写回环；32 项表 = 26 实现 + 6 stub；header 字段/32B（x86_64）；类型首字节存储。
+
+### P2 Data 家族（约 15–25 天）
+
+- `data/*` 21 类型、`ConstraintInfo`/`RuntimeInfo`、functions 等价分派、Cinfo→atoms、clone map、motor。
+- 6DOF 动态编译作为 **P2 末显式子阶段**（Blueprints → compiled atoms、偏移表、dirty 重建）。
+- 验收：21 类型逐一枚举的 atoms 顺序、schema/results/temps 常量；clone 独立性（纯值/motor/bridge/wrapper/6DOF）；6DOF 重编译回环。
+
+### P3 atom → schema 构建（约 10–15 天）
+
+- `build/*` 全分派；linear/angular/friction/limits/stable/motor/special/single。
+- 验收：**每个现有 Data 家族至少 1 个构建用例**（补齐 v1 只测 7 类的缺口）；lin/lin-limit/lin-friction/ang-limit/ang-friction/3D angular/elliptical/motor/pulley/rack-pinion/cogwheel/bridge/single 全覆盖；schema 流长度与 ConstraintInfo 预测一致。
+
+### P4 Atom Solver + 实例骨架（约 8–12 天）
+
+> 挑刺修正：instance runtime 骨架提前到 P4，不等 P6。
+
+- `solver/setup|iterate|export`、`runtime.rs`、`instance.rs` 骨架、单约束 direct 判定。
+- 验收：每家族固定场景与行求解器容差比较；runtime/结果数/temps 断言；同输入逐位确定；岛内阶段与串行一致。
+
+### P5 World opt-in（分批，约 12–18 天）
+
+- 5a：ball-socket/hinge/fixed/spring/point-to-plane + 开关/错误枚举/`ConstraintError::Unsupported`。
+- 5b：ragdoll/6dof/prismatic/wheel。
+- 5c：新增族 Cinfo/API + 构建（含 point-to-path 曲线）。
+- 每批验收：开关关闭时全部既有测试与 `GOLDEN_TRACE_30` 逐位不变；开启时该族独立基线；`enable_warm_starting=false` 清空 atom runtime。
+
+### P6 克隆/生命周期/事件（约 5–8 天）
+
+- DEEP/SHALLOW motor、wrapper/bridge、6DOF 重编译、breakable force-exceeded 事件、#11 等价的 runtime 深拷贝。
+- 验收：#11 转 **Partial**（VDB 未移植，注明）；自建 motor/bridge/wrapper clone 测试。
+
+### P7 组直接求解器（独立里程碑，约 10–14 天）
+
+- 依赖 group API、microstep multiplier、direct solver 设置；约 5.9k 行（cpp 4,809 + 头文件）。
+- 验收：简单组与逐约束容差一致；默认关闭；不影响主线。可与 P5/P6 并行或后置。
+
+**总估**：约 **59–86 个工作日**（P7 另计约 10–14 天并入）。
+
+---
+
+## 7. 风险与对策
+
+| 风险 | 对策 |
+|---|---|
+| 35k 行规模、漂移 | 小包交付、每包独立测试与回滚点；禁止扩范围。 |
+| 两套求解器并存 | atom 路径 opt-in；默认冻结；共享面仅速度缓冲/岛调度。 |
+| 默认位级红线 | P0–P4 不触 `phys_world`；P5 仅新增分支；每包跑 determinism/`GOLDEN_TRACE_30`。 |
+| runtime 装不进 8 行 | 独立 `AtomRuntime` 侧表；不与 `JointImpulse` 混用。 |
+| 时间/刚度因子误用 | 独立 `AtomSolverSettings`；禁止用 `baumgarte` 顶替 tau/damping。 |
+| 6DOF 动态 atom | P2 末显式子阶段 + 专门测试。 |
+| motor/bridge 指针 | `Arc<dyn Motor>`/枚举 + 显式重绑；clone map 去重。 |
+| wheel-friction 无 build 路径 | 只做 Data/clone，标 Blocked，不排 solver 工期。 |
+| 组直接求解器依赖被排除项 | P7 独立里程碑，先补 group/microstep API。 |
+| 验收口号化 | 全部改为表驱动/固定场景/明确阈值（§8）。 |
+
+---
+
+## 8. 验证标准（可执行）
+
+### 8.1 每阶段局部快测
+
+```bash
+cargo test -j 1 constraint_atom
+cargo test --test constraints_and_queries
+cargo test --test determinism
+cargo test --test islands_and_warm_starting
+cargo bench --bench simulation -- --quick
+```
+
+### 8.2 默认路径不变量（每次合并前）
+
+- `tests/determinism.rs` 位级断言与 `GOLDEN_TRACE_30` 不变。
+- 49 个集成测试文件 + 763 个源码 `#[test]` 通过。
+- 开关关闭时新增族创建返回 `ConstraintError::Unsupported`，无任何求解状态生成。
+
+### 8.3 atom 路径验收（去掉口号）
+
+- P0/P1：逐类型 size/align/next 断言；32 schema 表逐项断言（26 实现 + 6 stub）。
+- P2：21 类型表驱动枚举，断言 atoms 顺序与 `ConstraintInfo` 三元组；clone map 去重测试。
+- P3：每家族至少 1 例 schema 构建，断言类型序列、字节长度、results/temps 计数。
+- P4：固定 5 个场景（ball-socket、hinge+limit、prismatic、ragdoll、6DOF），与行求解器比较位置/速度，绝对误差 ≤1e-4、相对误差 ≤1e-3；重复运行逐位一致。
+- P5：开关关闭 `GOLDEN_TRACE_30` 不变；开启按族建立独立基线；Ragdoll 18 / Clearance 14 / motor 10 results 的 runtime 容量断言。
+- P6：#11 等价 runtime 独立性测试转 Partial；motor/bridge/wrapper clone 测试。
+- P7：组求解与逐约束求解容差一致。
+
+### 8.4 合并门禁
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test -j 1
+cargo build --release
+RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
+```
+
+CI 未配置，全部本地执行；失败先在主干复跑归因。
+
+---
+
+## 9. 已拍板与剩余默认
+
+已拍板（2026-12-10）：
+
+1. **布局目标**：结构对齐——保证字段顺序、宽度、对齐与尺寸常量一致，**不承诺 byte 级 blit**；不引入 hkx writer，#10 不解锁。
+2. **P7**：作为**独立后续里程碑**，不阻塞 P0–P6 验收。
+
+剩余默认（如无异议按此执行）：
+
+3. **P5 暴露节奏**：按 5a/5b/5c 分批。
+4. **Breakable 事件**：P6 做最小 force-exceeded sink；不做 manager 命令队列。
+
+---
+
+## 10. 需同步的文档
+
+- `README.md:386`、`README.md:602`、`README.md:986`：从“不做/未移植”改为“默认行求解器 + opt-in atom 管线”。
+- `src/phys_solver/mod.rs:8`、`src/phys_solver/constraint/mod.rs:9-46`、`src/phys_solver/constraint/types.rs:195`、`src/phys_world/mod.rs:99`。
+- `docs/phase9-test-matrix.md`：P6 后 #11 → Partial（注明 VDB 未移植）；#10 维持 Blocked（hkx writer）。
+- `docs/performance-baseline.md`：新增 atom 路径章节，记录开关开/关两组数据。
+- 实现完成后本规格归档或并入架构文档。

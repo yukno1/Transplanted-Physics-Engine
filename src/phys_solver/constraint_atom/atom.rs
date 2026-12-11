@@ -1,0 +1,1474 @@
+//! The 27 constraint atom structs (`hknpConstraintAtom` and its derivations).
+//!
+//! Ports `original/Physics/Source/Physics/Physics/Dynamics/Constraint/Atom/hknpConstraintAtom.h`.
+//!
+//! # Layout contract (§4.4)
+//!
+//! Every atom is `#[repr(C, align(16))]` and reproduces the C++ field order,
+//! width and alignment exactly: the `hknpConstraintAtom` base sub-object is the
+//! 2-byte `hkEnum<AtomType, hkUint16>` discriminator plus tail padding to the
+//! 16-byte `HK_REAL_ALIGNMENT` boundary, so every derived field begins at byte
+//! 16. `next()` is `HK_NEXT_MULTIPLE_OF(16, size_of)`. Member sizes: `hkReal`
+//! = `f32`, `hkUint8`/`hkBool`/`hkUFloat8`/`hkInt8` = `u8`, `hkInt16` = `i16`,
+//! `hkEnum<_,u16>` = `u16`, `hkRelPtr`/`hkViewPtr`/function pointers = 8-byte
+//! [`PtrSlot`].
+//!
+//! The embedded vector/quaternion/matrix/transform members use the dedicated
+//! layout types below rather than the `glam` re-exports: `glam`'s sizes and
+//! alignments follow its SIMD feature configuration, not the SDK ABI, and this
+//! module must match `hkVector4` (16 B), `hkQuaternion` (16 B), `hkMatrix3` /
+//! `hkRotation` (48 B) and `hkTransform` (64 B) byte-for-byte. Numeric paths
+//! (P3+) convert to/from `crate::base_math` as needed.
+
+use super::info::{ConstraintInfo, SchemaTotals, schema};
+
+/// SDK `HK_REAL_MAX` (`HK_FLOAT_MAX`).
+pub const REAL_MAX: f32 = f32::MAX;
+/// SDK `HK_REAL_HIGH` (`HK_FLOAT_HIGH`, slightly below `sqrt(FLT_MAX)`).
+pub const REAL_HIGH: f32 = 1.844_672_6e19;
+/// SDK `HK_REAL_PI`.
+pub const REAL_PI: f32 = core::f32::consts::PI;
+
+/// `HK_NEXT_MULTIPLE_OF(16, size)` — the byte offset of the next atom in a
+/// packed `hknpConstraintData` stream.
+pub const fn next_multiple_of_16(size: usize) -> usize {
+    (size + 15) & !15
+}
+
+// ---------------------------------------------------------------------------
+// Layout-only math types (see module docs)
+// ---------------------------------------------------------------------------
+
+/// `hkVector4` layout: four `f32`, 16 bytes, 16-aligned.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vector4 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+impl Vector4 {
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 0.0,
+    };
+}
+
+impl Default for Vector4 {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+/// `hkQuaternion` layout: sixteen bytes, 16-aligned.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quaternion {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+impl Quaternion {
+    pub const IDENTITY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    };
+}
+
+/// `hkRotation` / `hkMatrix3` layout: three 16-byte columns, 48 bytes.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RotationMatrix3 {
+    pub col0: Vector4,
+    pub col1: Vector4,
+    pub col2: Vector4,
+}
+
+/// `hkTransform` layout: rotation matrix plus translation, 64 bytes.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform {
+    pub rotation: RotationMatrix3,
+    pub translation: Vector4,
+}
+
+/// Eight-byte opaque slot matching the in-memory representation of `hkRelPtr`
+/// (`hkInt64` offset), `hkViewPtr` (native pointer) and function pointers.
+///
+/// P0 is layout-only; the concrete reference (an `Arc<dyn ConstraintMotor>`,
+/// `Axle` handle, `ConstraintData` view or build-function enum) is bound to
+/// this slot from P2 onward.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PtrSlot(pub u64);
+
+// ---------------------------------------------------------------------------
+// Enumerations
+// ---------------------------------------------------------------------------
+
+/// `hknpConstraintAtom::AtomType` — the 2-byte discriminator of every atom.
+///
+/// Values are serialized into asset files, so they must never be renumbered.
+/// New atoms are added from `TypeOverwritePivot` (27) onward. `TypeLinSoftDeleted`
+/// (8) and `TypeOverwritePivot` (27) are sentinels with no associated struct.
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomType {
+    TypeInvalid = 0,
+    TypeBridge = 1,
+    TypeSetLocalTransforms = 2,
+    TypeSetLocalTranslations = 3,
+    TypeSetLocalRotations = 4,
+    TypeBallSocket = 5,
+    TypeStiffSpring = 6,
+    TypeLin = 7,
+    /// Sentinel: the deleted soft-linear-limit type (8), invalid now.
+    TypeLinSoftDeleted = 8,
+    TypeLinLimit = 9,
+    TypeLinFriction = 10,
+    TypeLinMotor = 11,
+    Type2dAng = 12,
+    TypeAng = 13,
+    TypeAngLimit = 14,
+    TypeTwistLimit = 15,
+    TypeConeLimit = 16,
+    TypeAngFriction = 17,
+    TypeAngMotor = 18,
+    TypeRagdollMotor = 19,
+    TypePulley = 20,
+    TypeRackAndPinion = 21,
+    TypeCogWheel = 22,
+    TypeSetupStabilization = 23,
+    Type3dAng = 24,
+    TypeDeformable3dLin = 25,
+    TypeDeformable3dAng = 26,
+    /// Sentinel: patch/enum values are added from here [inclusive] onward.
+    TypeOverwritePivot = 27,
+    TypeWheelFriction = 28,
+    TypeEllipticalLimit = 29,
+    TypeMax = 30,
+}
+
+/// `hknpConstraintAtom::BodySpaceIndex` — which body's space an atom is defined in.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodySpaceIndex {
+    BodyA = 0,
+    BodyB = 1,
+}
+
+/// `hknpConstraintAtomStiffness::Type`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StiffnessKind {
+    TauDampingFactors = 0,
+    SpringDamper = 1,
+}
+
+/// `hknpRagdollMotorConstraintAtom::RagdollMotorMode`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RagdollMotorMode {
+    Orthogonal3d = 0,
+    Slerp3d = 1,
+}
+
+/// `hknpConstraintAtomStiffness` — tau/damping or spring/damper parameters, 12 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtomStiffness {
+    pub strength: f32,
+    pub damping: f32,
+    pub kind: StiffnessKind,
+    pub _pad: [u8; 3],
+}
+
+impl Default for AtomStiffness {
+    fn default() -> Self {
+        Self {
+            strength: 1.0,
+            damping: 1.0,
+            kind: StiffnessKind::TauDampingFactors,
+            _pad: [0; 3],
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Common atom interface (`hknpConstraintAtom` base methods)
+// ---------------------------------------------------------------------------
+
+/// The methods shared by every atom, mirroring the `hknpConstraintAtom` base.
+pub trait ConstraintAtom: Sized {
+    /// `getType()`.
+    fn atom_type(&self) -> AtomType;
+    /// `numSolverResults()` — solver-result slots this atom requires.
+    fn num_solver_results(&self) -> i32;
+    /// `addToConstraintInfo()` — reports schema/result/temp memory.
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo);
+    /// `next()` — byte offset to the following atom in a packed stream.
+    fn next_offset() -> usize {
+        next_multiple_of_16(core::mem::size_of::<Self>())
+    }
+}
+
+// Common 16-byte atom preamble, reproduced verbatim in every struct below:
+// `hknpConstraintAtom` is `HK_CLASSALIGN(struct, HK_REAL_ALIGNMENT)` with only
+// `m_type`, so the base sub-object occupies 16 bytes and each derived member
+// starts at offset 16. `macro_rules!` cannot expand to struct fields, so the
+// two lines are written out (not macro-generated).
+//
+//     pub atom_type: AtomType,
+//     pub _base_pad: [u8; 14],
+
+// ---------------------------------------------------------------------------
+// Atoms
+// ---------------------------------------------------------------------------
+
+/// `hknpSetupStabilizationAtom` (23).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SetupStabilizationAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub max_lin_impulse: f32,
+    pub max_ang_impulse: f32,
+    pub max_angle: f32,
+}
+
+impl Default for SetupStabilizationAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeSetupStabilization,
+            _base_pad: [0; 14],
+            max_lin_impulse: REAL_MAX,
+            max_ang_impulse: REAL_MAX,
+            max_angle: REAL_HIGH,
+        }
+    }
+}
+
+impl ConstraintAtom for SetupStabilizationAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeSetupStabilization
+    }
+    fn num_solver_results(&self) -> i32 {
+        0
+    }
+    fn add_to_constraint_info(&self, _info: &mut ConstraintInfo) {}
+}
+
+/// `hknp3dAngConstraintAtom` (24).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThreeDAngularAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub tau_factor: f32,
+    pub damping_factor: f32,
+}
+
+impl Default for ThreeDAngularAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::Type3dAng,
+            _base_pad: [0; 14],
+            tau_factor: 1.0,
+            damping_factor: 1.0,
+        }
+    }
+}
+
+impl ConstraintAtom for ThreeDAngularAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::Type3dAng
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::StableAngular3D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::StableAngular3D>();
+    }
+}
+
+/// `hknpDeformableLinConstraintAtom` (25).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeformableLinAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub offset: Vector4,
+    pub yield_strength_diag: Vector4,
+    pub yield_strength_off_diag: Vector4,
+    pub ultimate_strength_diag: Vector4,
+    pub ultimate_strength_off_diag: Vector4,
+}
+
+impl Default for DeformableLinAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeDeformable3dLin,
+            _base_pad: [0; 14],
+            offset: Vector4::ZERO,
+            // C++ ctor leaves the strength tensors uninitialized.
+            yield_strength_diag: Vector4::ZERO,
+            yield_strength_off_diag: Vector4::ZERO,
+            ultimate_strength_diag: Vector4::ZERO,
+            ultimate_strength_off_diag: Vector4::ZERO,
+        }
+    }
+}
+
+impl ConstraintAtom for DeformableLinAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeDeformable3dLin
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::DeformableLinear3D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::DeformableLinear3D>();
+    }
+}
+
+/// `hknpDeformableAngConstraintAtom` (26).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeformableAngAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub offset: Quaternion,
+    pub yield_strength_diag: Vector4,
+    pub yield_strength_off_diag: Vector4,
+    pub ultimate_strength_diag: Vector4,
+    pub ultimate_strength_off_diag: Vector4,
+}
+
+impl Default for DeformableAngAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeDeformable3dAng,
+            _base_pad: [0; 14],
+            offset: Quaternion::IDENTITY,
+            // C++ ctor leaves the strength tensors uninitialized.
+            yield_strength_diag: Vector4::ZERO,
+            yield_strength_off_diag: Vector4::ZERO,
+            ultimate_strength_diag: Vector4::ZERO,
+            ultimate_strength_off_diag: Vector4::ZERO,
+        }
+    }
+}
+
+impl ConstraintAtom for DeformableAngAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeDeformable3dAng
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::DeformableAngular3D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::DeformableAngular3D>();
+    }
+}
+
+/// `hknpBallSocketConstraintAtom` (5).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BallSocketAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    /// `hkUFloat8` raw byte; the SDK ctor initializes it to `1.0f`. The exact
+    /// byte encoding is deferred to P2 (needs the `hkUFloat8` helper).
+    pub velocity_stabilization_factor: u8,
+    /// `hkBool`.
+    pub enable_linear_impulse_limit: u8,
+    pub _pad0: [u8; 2],
+    pub tau_factor: f32,
+    pub damping_factor: f32,
+    pub inertia_stabilization_factor: f32,
+}
+
+impl Default for BallSocketAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeBallSocket,
+            _base_pad: [0; 14],
+            velocity_stabilization_factor: 0,
+            enable_linear_impulse_limit: 0,
+            _pad0: [0; 2],
+            tau_factor: 1.0,
+            damping_factor: 1.0,
+            inertia_stabilization_factor: 0.0,
+        }
+    }
+}
+
+impl ConstraintAtom for BallSocketAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeBallSocket
+    }
+    fn num_solver_results(&self) -> i32 {
+        (3 * schema::Bilateral1D::RESULTS).max(schema::StableBallSocket::RESULTS)
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        let schema_size = (3 * schema::Bilateral1D::SIZEOF).max(schema::StableBallSocket::SIZEOF);
+        let temps = (3 * schema::Bilateral1D::TEMPS).max(schema::StableBallSocket::TEMPS);
+        info.add(schema_size, self.num_solver_results(), temps);
+    }
+}
+
+/// `hknpStiffSpringConstraintAtom` (6).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StiffSpringAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub length: f32,
+    pub max_length: f32,
+    pub spring_constant: f32,
+    pub spring_damping: f32,
+    pub tau_factor: f32,
+    pub damping_factor: f32,
+    /// `hkFlags<ProjectionAxis, hkUint8>` — the raw bit-mask.
+    pub projection_axes: u8,
+    pub is_enabled: u8,
+    pub _pad0: [u8; 2],
+}
+
+impl Default for StiffSpringAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeStiffSpring,
+            _base_pad: [0; 14],
+            // C++ ctor leaves `m_length`/`m_maxLength` uninitialized.
+            length: 0.0,
+            max_length: 0.0,
+            spring_constant: -1.0,
+            spring_damping: -1.0,
+            tau_factor: 1.0,
+            damping_factor: 1.0,
+            projection_axes: 0,
+            is_enabled: 1,
+            _pad0: [0; 2],
+        }
+    }
+}
+
+impl ConstraintAtom for StiffSpringAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeStiffSpring
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::StableStiffSpring::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::StableStiffSpring>();
+    }
+}
+
+/// `hknpSetLocalTransformsConstraintAtom` (2).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SetLocalTransformsAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub transform_a: Transform,
+    pub transform_b: Transform,
+}
+
+impl Default for SetLocalTransformsAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeSetLocalTransforms,
+            _base_pad: [0; 14],
+            transform_a: Transform {
+                rotation: RotationMatrix3 {
+                    col0: Vector4::ZERO,
+                    col1: Vector4::ZERO,
+                    col2: Vector4::ZERO,
+                },
+                translation: Vector4::ZERO,
+            },
+            transform_b: Transform {
+                rotation: RotationMatrix3 {
+                    col0: Vector4::ZERO,
+                    col1: Vector4::ZERO,
+                    col2: Vector4::ZERO,
+                },
+                translation: Vector4::ZERO,
+            },
+        }
+    }
+}
+
+impl ConstraintAtom for SetLocalTransformsAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeSetLocalTransforms
+    }
+    fn num_solver_results(&self) -> i32 {
+        0
+    }
+    fn add_to_constraint_info(&self, _info: &mut ConstraintInfo) {}
+}
+
+/// `hknpSetLocalTranslationsConstraintAtom` (3).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SetLocalTranslationsAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub translation_a: Vector4,
+    pub translation_b: Vector4,
+}
+
+impl Default for SetLocalTranslationsAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeSetLocalTranslations,
+            _base_pad: [0; 14],
+            translation_a: Vector4::ZERO,
+            translation_b: Vector4::ZERO,
+        }
+    }
+}
+
+impl ConstraintAtom for SetLocalTranslationsAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeSetLocalTranslations
+    }
+    fn num_solver_results(&self) -> i32 {
+        0
+    }
+    fn add_to_constraint_info(&self, _info: &mut ConstraintInfo) {}
+}
+
+/// `hknpSetLocalRotationsConstraintAtom` (4).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SetLocalRotationsAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub rotation_a: RotationMatrix3,
+    pub rotation_b: RotationMatrix3,
+}
+
+impl Default for SetLocalRotationsAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeSetLocalRotations,
+            _base_pad: [0; 14],
+            rotation_a: RotationMatrix3 {
+                col0: Vector4::ZERO,
+                col1: Vector4::ZERO,
+                col2: Vector4::ZERO,
+            },
+            rotation_b: RotationMatrix3 {
+                col0: Vector4::ZERO,
+                col1: Vector4::ZERO,
+                col2: Vector4::ZERO,
+            },
+        }
+    }
+}
+
+impl ConstraintAtom for SetLocalRotationsAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeSetLocalRotations
+    }
+    fn num_solver_results(&self) -> i32 {
+        0
+    }
+    fn add_to_constraint_info(&self, _info: &mut ConstraintInfo) {}
+}
+
+/// `hknpLinConstraintAtom` (7).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub axis_index: u8,
+    pub body_space_index: BodySpaceIndex,
+    pub _pad0: [u8; 2],
+    pub tau_factor: f32,
+    pub damping_factor: f32,
+}
+
+impl Default for LinAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeLin,
+            _base_pad: [0; 14],
+            axis_index: 0,
+            body_space_index: BodySpaceIndex::BodyB,
+            _pad0: [0; 2],
+            tau_factor: 1.0,
+            damping_factor: 1.0,
+        }
+    }
+}
+
+impl ConstraintAtom for LinAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeLin
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::Bilateral1D::RESULTS.max(schema::BilateralUserTau1D::RESULTS)
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        let schema_size = schema::Bilateral1D::SIZEOF.max(schema::BilateralUserTau1D::SIZEOF);
+        let temps = schema::Bilateral1D::TEMPS.max(schema::BilateralUserTau1D::TEMPS);
+        info.add(schema_size, self.num_solver_results(), temps);
+    }
+}
+
+/// `hknpAngConstraintAtom` (13).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub constrained_axes: [u8; 3],
+    pub num_constrained_axes: u8,
+    pub tau_factor: f32,
+    pub damping_factor: f32,
+}
+
+impl Default for AngAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeAng,
+            _base_pad: [0; 14],
+            constrained_axes: [0; 3],
+            num_constrained_axes: 0,
+            tau_factor: 1.0,
+            damping_factor: 1.0,
+        }
+    }
+}
+
+impl ConstraintAtom for AngAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeAng
+    }
+    fn num_solver_results(&self) -> i32 {
+        self.num_constrained_axes as i32
+            * schema::Angular1D::RESULTS.max(schema::AngularUserTau1D::RESULTS)
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        let n = self.num_constrained_axes as i32;
+        let schema_size = n * schema::Angular1D::SIZEOF.max(schema::AngularUserTau1D::SIZEOF);
+        let temps = n * schema::Angular1D::TEMPS.max(schema::AngularUserTau1D::TEMPS);
+        info.add(schema_size, self.num_solver_results(), temps);
+    }
+}
+
+/// `hknp2dAngConstraintAtom` (12).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TwoDAngularAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub free_rotation_axis: u8,
+    pub body_space_index: BodySpaceIndex,
+    pub _pad0: [u8; 2],
+    pub tau_factor: f32,
+    pub damping_factor: f32,
+}
+
+impl Default for TwoDAngularAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::Type2dAng,
+            _base_pad: [0; 14],
+            free_rotation_axis: 0,
+            body_space_index: BodySpaceIndex::BodyB,
+            _pad0: [0; 2],
+            tau_factor: 1.0,
+            damping_factor: 1.0,
+        }
+    }
+}
+
+impl ConstraintAtom for TwoDAngularAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::Type2dAng
+    }
+    fn num_solver_results(&self) -> i32 {
+        (2 * schema::Angular1D::RESULTS).max(2 * schema::AngularUserTau1D::RESULTS)
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        let schema_size = (2 * schema::Angular1D::SIZEOF).max(2 * schema::AngularUserTau1D::SIZEOF);
+        let temps = (2 * schema::Angular1D::TEMPS).max(2 * schema::AngularUserTau1D::TEMPS);
+        info.add(schema_size, self.num_solver_results(), temps);
+    }
+}
+
+/// `hknpLinLimitConstraintAtom` (9).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinLimitAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub axis_index: u8,
+    pub body_space_index: BodySpaceIndex,
+    pub _pad0: [u8; 2],
+    pub min: f32,
+    pub max: f32,
+    pub stiffness: AtomStiffness,
+}
+
+impl Default for LinLimitAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeLinLimit,
+            _base_pad: [0; 14],
+            axis_index: 0,
+            body_space_index: BodySpaceIndex::BodyB,
+            _pad0: [0; 2],
+            min: 0.0,
+            max: 0.0,
+            stiffness: AtomStiffness::default(),
+        }
+    }
+}
+
+impl ConstraintAtom for LinLimitAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeLinLimit
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::LinearLimits1D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::LinearLimits1D>();
+    }
+}
+
+/// `hknpAngLimitConstraintAtom` (14).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngLimitAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub is_enabled: u8,
+    pub limit_axis: u8,
+    pub cosine_axis: u8,
+    pub body_space_index: BodySpaceIndex,
+    pub min_angle: f32,
+    pub max_angle: f32,
+    pub stiffness: AtomStiffness,
+}
+
+impl Default for AngLimitAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeAngLimit,
+            _base_pad: [0; 14],
+            is_enabled: 1,
+            limit_axis: 0,
+            cosine_axis: 1,
+            body_space_index: BodySpaceIndex::BodyB,
+            min_angle: 0.0,
+            max_angle: 0.0,
+            stiffness: AtomStiffness::default(),
+        }
+    }
+}
+
+impl ConstraintAtom for AngLimitAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeAngLimit
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::AngularLimits1D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::AngularLimits1D>();
+    }
+}
+
+/// `hknpTwistLimitConstraintAtom` (15).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TwistLimitAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub is_enabled: u8,
+    pub twist_axis: u8,
+    pub ref_axis: u8,
+    pub _pad0: u8,
+    pub min_angle: f32,
+    pub max_angle: f32,
+    pub stiffness: AtomStiffness,
+}
+
+impl Default for TwistLimitAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeTwistLimit,
+            _base_pad: [0; 14],
+            is_enabled: 1,
+            twist_axis: 0,
+            ref_axis: 1,
+            _pad0: 0,
+            min_angle: -REAL_HIGH,
+            max_angle: REAL_HIGH,
+            stiffness: AtomStiffness::default(),
+        }
+    }
+}
+
+impl ConstraintAtom for TwistLimitAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeTwistLimit
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::AngularLimits1D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::AngularLimits1D>();
+    }
+}
+
+/// `hknpConeLimitConstraintAtom` (16).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConeLimitAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub is_enabled: u8,
+    pub twist_axis_in_a: u8,
+    pub ref_axis_in_b: u8,
+    pub _pad0: u8,
+    pub stiffness: AtomStiffness,
+    pub min_angle: f32,
+    pub max_angle: f32,
+    pub inv_cos_min_angle: f32,
+    pub inv_cos_max_angle: f32,
+    pub tan_min_angle: f32,
+    pub tan_max_angle: f32,
+}
+
+impl Default for ConeLimitAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeConeLimit,
+            _base_pad: [0; 14],
+            is_enabled: 1,
+            twist_axis_in_a: 0,
+            ref_axis_in_b: 1,
+            _pad0: 0,
+            stiffness: AtomStiffness::default(),
+            min_angle: 0.0,
+            max_angle: 0.0,
+            inv_cos_min_angle: 0.0,
+            inv_cos_max_angle: 0.0,
+            tan_min_angle: 0.0,
+            tan_max_angle: 0.0,
+        }
+    }
+}
+
+impl ConstraintAtom for ConeLimitAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeConeLimit
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::ConeLimit::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::ConeLimit>();
+    }
+}
+
+/// `hknpEllipticalLimitConstraintAtom` (29).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EllipticalLimitAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub is_enabled: u8,
+    /// `hkBool`.
+    pub elliptical_limit_enabled: u8,
+    /// `hkBool`.
+    pub cone_limit_enabled: u8,
+    pub _pad0: u8,
+    pub angle0: f32,
+    pub angle1: f32,
+    pub cone_angle: f32,
+    pub angle_corrected0: f32,
+    pub angle_corrected1: f32,
+    pub cone_angle_corrected: f32,
+    pub angle_corrected0_inv: f32,
+    pub angle_corrected1_inv: f32,
+    pub angular_limits_tau_factor: f32,
+    pub angular_limits_damp_factor: f32,
+}
+
+impl Default for EllipticalLimitAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeEllipticalLimit,
+            _base_pad: [0; 14],
+            is_enabled: 1,
+            elliptical_limit_enabled: 0,
+            cone_limit_enabled: 0,
+            _pad0: 0,
+            angle0: 0.0,
+            angle1: 0.0,
+            cone_angle: 0.0,
+            angle_corrected0: 0.0,
+            angle_corrected1: 0.0,
+            cone_angle_corrected: 0.0,
+            angle_corrected0_inv: 0.0,
+            angle_corrected1_inv: 0.0,
+            angular_limits_tau_factor: 1.0,
+            angular_limits_damp_factor: 1.0,
+        }
+    }
+}
+
+impl ConstraintAtom for EllipticalLimitAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeEllipticalLimit
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::EllipticalLimit::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::EllipticalLimit>();
+    }
+}
+
+/// `hknpAngFrictionConstraintAtom` (17).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngFrictionAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub is_enabled: u8,
+    pub first_friction_axis: u8,
+    pub num_friction_axes: u8,
+    pub _pad0: u8,
+    pub max_friction_torque: f32,
+}
+
+impl Default for AngFrictionAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeAngFriction,
+            _base_pad: [0; 14],
+            is_enabled: 1,
+            first_friction_axis: 0,
+            num_friction_axes: 1,
+            _pad0: 0,
+            max_friction_torque: 0.0,
+        }
+    }
+}
+
+impl ConstraintAtom for AngFrictionAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeAngFriction
+    }
+    fn num_solver_results(&self) -> i32 {
+        self.num_friction_axes as i32 * schema::AngularFriction1D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_multiple::<schema::AngularFriction1D>(self.num_friction_axes as i32);
+    }
+}
+
+/// `hknpAngMotorConstraintAtom` (18).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngMotorAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    /// `hkBool`.
+    pub is_enabled: u8,
+    pub motor_axis: u8,
+    pub initialized_offset: i16,
+    pub previous_target_angle_offset: i16,
+    pub _pad0: [u8; 2],
+    pub motor: PtrSlot,
+    pub target_angle: f32,
+    pub corresponding_ang_limit_solver_result_offset: i16,
+}
+
+impl Default for AngMotorAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeAngMotor,
+            _base_pad: [0; 14],
+            is_enabled: 1,
+            motor_axis: 0,
+            initialized_offset: -1,
+            previous_target_angle_offset: -1,
+            _pad0: [0; 2],
+            motor: PtrSlot::default(),
+            target_angle: 0.0,
+            corresponding_ang_limit_solver_result_offset: -1,
+        }
+    }
+}
+
+impl ConstraintAtom for AngMotorAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeAngMotor
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::AngularMotor1D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::AngularMotor1D>();
+    }
+}
+
+/// `hknpRagdollMotorConstraintAtom` (19).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RagdollMotorAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    /// `hkBool`.
+    pub is_enabled: u8,
+    pub ragdoll_motor_mode: RagdollMotorMode,
+    pub initialized_offset: i16,
+    pub previous_target_angles_offset: i16,
+    pub _pad0: [u8; 10],
+    pub target_b_rca: RotationMatrix3,
+    pub motors: [PtrSlot; 3],
+}
+
+impl Default for RagdollMotorAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeRagdollMotor,
+            _base_pad: [0; 14],
+            is_enabled: 1,
+            ragdoll_motor_mode: RagdollMotorMode::Orthogonal3d,
+            initialized_offset: -1,
+            previous_target_angles_offset: -1,
+            _pad0: [0; 10],
+            target_b_rca: RotationMatrix3 {
+                col0: Vector4::ZERO,
+                col1: Vector4::ZERO,
+                col2: Vector4::ZERO,
+            },
+            motors: [PtrSlot::default(); 3],
+        }
+    }
+}
+
+impl ConstraintAtom for RagdollMotorAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeRagdollMotor
+    }
+    fn num_solver_results(&self) -> i32 {
+        3 * schema::AngularMotor1D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_multiple::<schema::AngularMotor1D>(3);
+    }
+}
+
+/// `hknpLinFrictionConstraintAtom` (10).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinFrictionAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub is_enabled: u8,
+    pub friction_axis: u8,
+    pub _pad0: [u8; 2],
+    pub max_friction_force: f32,
+}
+
+impl Default for LinFrictionAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeLinFriction,
+            _base_pad: [0; 14],
+            is_enabled: 1,
+            friction_axis: 0,
+            _pad0: [0; 2],
+            max_friction_force: 0.0,
+        }
+    }
+}
+
+impl ConstraintAtom for LinFrictionAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeLinFriction
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::Friction1D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::Friction1D>();
+    }
+}
+
+/// `hknpWheelFrictionConstraintAtom` (28).
+///
+/// The `Axle` struct itself and the wheel-friction caller-exports-results
+/// semantics are deferred to P2/P4; P0 keeps the layout and the `hkRelPtr<Axle>`
+/// slot only (see the module docs).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WheelFrictionAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub is_enabled: u8,
+    pub forward_axis: u8,
+    pub side_axis: u8,
+    pub _pad0: u8,
+    pub radius: f32,
+    pub axle: PtrSlot,
+    pub max_friction_force: f32,
+    pub torque: f32,
+    pub friction_impulse: [f32; 2],
+    pub slip_impulse: [f32; 2],
+}
+
+impl Default for WheelFrictionAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeWheelFriction,
+            _base_pad: [0; 14],
+            is_enabled: 1,
+            forward_axis: 0,
+            side_axis: 0,
+            _pad0: 0,
+            radius: 0.0,
+            axle: PtrSlot::default(),
+            max_friction_force: 0.0,
+            torque: 0.0,
+            friction_impulse: [0.0; 2],
+            slip_impulse: [0.0; 2],
+        }
+    }
+}
+
+impl ConstraintAtom for WheelFrictionAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeWheelFriction
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::WheelFriction::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::WheelFriction>();
+    }
+}
+
+/// `hknpLinMotorConstraintAtom` (11).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinMotorAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    /// `hkBool`.
+    pub is_enabled: u8,
+    pub motor_axis: u8,
+    pub initialized_offset: i16,
+    pub previous_target_position_offset: i16,
+    pub _pad0: [u8; 2],
+    pub motor: PtrSlot,
+    pub target_position: f32,
+}
+
+impl Default for LinMotorAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeLinMotor,
+            _base_pad: [0; 14],
+            is_enabled: 1,
+            motor_axis: 0,
+            initialized_offset: -1,
+            previous_target_position_offset: -1,
+            _pad0: [0; 2],
+            motor: PtrSlot::default(),
+            target_position: 0.0,
+        }
+    }
+}
+
+impl ConstraintAtom for LinMotorAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeLinMotor
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::LinearMotor1D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::LinearMotor1D>();
+    }
+}
+
+/// `hknpPulleyConstraintAtom` (20).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PulleyAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub fixed_pivot_a_in_world: Vector4,
+    pub fixed_pivot_b_in_world: Vector4,
+    pub rope_length: f32,
+    pub leverage_on_body_b: f32,
+    pub tau_factor: f32,
+    pub damping_factor: f32,
+}
+
+impl Default for PulleyAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypePulley,
+            _base_pad: [0; 14],
+            fixed_pivot_a_in_world: Vector4::ZERO,
+            fixed_pivot_b_in_world: Vector4::ZERO,
+            rope_length: 0.0,
+            leverage_on_body_b: 1.0,
+            tau_factor: 1.0,
+            damping_factor: 1.0,
+        }
+    }
+}
+
+impl ConstraintAtom for PulleyAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypePulley
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::Pulley1D::RESULTS.max(schema::StablePulley::RESULTS)
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        // The extra `hknpJacobianSchemaInfo::StablePulley` size is added by
+        // `hknpConstraintData::getConstraintInfoUtil`; the atom only reports
+        // `Pulley1D` (see the C++ comment in the header).
+        info.add_one::<schema::Pulley1D>();
+    }
+}
+
+/// `hknpRackAndPinionConstraintAtom` (21).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RackAndPinionAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub pinion_radius_or_screw_pitch: f32,
+    pub tau_factor: f32,
+    pub damping_factor: f32,
+    /// `hkBool`.
+    pub is_screw: u8,
+    pub mem_offset_to_initial_angle_offset: i8,
+    pub mem_offset_to_prev_angle: i8,
+    pub mem_offset_to_revolution_counter: i8,
+}
+
+impl Default for RackAndPinionAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeRackAndPinion,
+            _base_pad: [0; 14],
+            pinion_radius_or_screw_pitch: 0.0,
+            tau_factor: 1.0,
+            damping_factor: 1.0,
+            is_screw: 0,
+            mem_offset_to_initial_angle_offset: 0,
+            mem_offset_to_prev_angle: 0,
+            mem_offset_to_revolution_counter: 0,
+        }
+    }
+}
+
+impl ConstraintAtom for RackAndPinionAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeRackAndPinion
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::BilateralUserTau1D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::BilateralUserTau1D>();
+    }
+}
+
+/// `hknpCogWheelConstraintAtom` (22).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CogWheelAtom {
+    pub atom_type: AtomType,
+    pub _base_pad: [u8; 14],
+    pub cog_wheel_radius_a: f32,
+    pub cog_wheel_radius_b: f32,
+    pub tau_factor: f32,
+    pub damping_factor: f32,
+    /// `hkBool` (unused in the SDK).
+    pub is_screw: u8,
+    pub mem_offset_to_initial_angle_offset: i8,
+    pub mem_offset_to_prev_angle: i8,
+    pub mem_offset_to_revolution_counter: i8,
+}
+
+impl Default for CogWheelAtom {
+    fn default() -> Self {
+        Self {
+            atom_type: AtomType::TypeCogWheel,
+            _base_pad: [0; 14],
+            cog_wheel_radius_a: 0.0,
+            cog_wheel_radius_b: 0.0,
+            tau_factor: 1.0,
+            damping_factor: 1.0,
+            is_screw: 0,
+            mem_offset_to_initial_angle_offset: 0,
+            mem_offset_to_prev_angle: 0,
+            mem_offset_to_revolution_counter: 0,
+        }
+    }
+}
+
+impl ConstraintAtom for CogWheelAtom {
+    fn atom_type(&self) -> AtomType {
+        AtomType::TypeCogWheel
+    }
+    fn num_solver_results(&self) -> i32 {
+        schema::BilateralUserTau1D::RESULTS
+    }
+    fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        info.add_one::<schema::BilateralUserTau1D>();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::{align_of, size_of};
+
+    #[test]
+    fn next_multiple_of_16_rounds_up() {
+        assert_eq!(next_multiple_of_16(0), 0);
+        assert_eq!(next_multiple_of_16(1), 16);
+        assert_eq!(next_multiple_of_16(16), 16);
+        assert_eq!(next_multiple_of_16(17), 32);
+    }
+
+    #[test]
+    fn atom_type_discriminants_match_sdk() {
+        assert_eq!(AtomType::TypeInvalid as u16, 0);
+        assert_eq!(AtomType::TypeBridge as u16, 1);
+        assert_eq!(AtomType::TypeLin as u16, 7);
+        assert_eq!(AtomType::TypeLinSoftDeleted as u16, 8);
+        assert_eq!(AtomType::TypeOverwritePivot as u16, 27);
+        assert_eq!(AtomType::TypeWheelFriction as u16, 28);
+        assert_eq!(AtomType::TypeEllipticalLimit as u16, 29);
+        assert_eq!(AtomType::TypeMax as u16, 30);
+    }
+
+    fn assert_layout<T>() -> (usize, usize) {
+        (size_of::<T>(), align_of::<T>())
+    }
+
+    #[test]
+    fn atom_layouts_match_sdk() {
+        // (size, align) in bytes; align is `HK_REAL_ALIGNMENT` = 16 for every atom.
+        assert_eq!(assert_layout::<SetupStabilizationAtom>(), (32, 16));
+        assert_eq!(assert_layout::<ThreeDAngularAtom>(), (32, 16));
+        assert_eq!(assert_layout::<DeformableLinAtom>(), (96, 16));
+        assert_eq!(assert_layout::<DeformableAngAtom>(), (96, 16));
+        assert_eq!(assert_layout::<BallSocketAtom>(), (32, 16));
+        assert_eq!(assert_layout::<StiffSpringAtom>(), (48, 16));
+        assert_eq!(assert_layout::<SetLocalTransformsAtom>(), (144, 16));
+        assert_eq!(assert_layout::<SetLocalTranslationsAtom>(), (48, 16));
+        assert_eq!(assert_layout::<SetLocalRotationsAtom>(), (112, 16));
+        assert_eq!(assert_layout::<LinAtom>(), (32, 16));
+        assert_eq!(assert_layout::<LinLimitAtom>(), (48, 16));
+        assert_eq!(assert_layout::<TwoDAngularAtom>(), (32, 16));
+        assert_eq!(assert_layout::<AngAtom>(), (32, 16));
+        assert_eq!(assert_layout::<AngLimitAtom>(), (48, 16));
+        assert_eq!(assert_layout::<TwistLimitAtom>(), (48, 16));
+        assert_eq!(assert_layout::<ConeLimitAtom>(), (64, 16));
+        assert_eq!(assert_layout::<EllipticalLimitAtom>(), (64, 16));
+        assert_eq!(assert_layout::<AngFrictionAtom>(), (32, 16));
+        assert_eq!(assert_layout::<AngMotorAtom>(), (48, 16));
+        assert_eq!(assert_layout::<RagdollMotorAtom>(), (112, 16));
+        assert_eq!(assert_layout::<LinFrictionAtom>(), (32, 16));
+        assert_eq!(assert_layout::<WheelFrictionAtom>(), (64, 16));
+        assert_eq!(assert_layout::<LinMotorAtom>(), (48, 16));
+        assert_eq!(assert_layout::<PulleyAtom>(), (64, 16));
+        assert_eq!(assert_layout::<RackAndPinionAtom>(), (32, 16));
+        assert_eq!(assert_layout::<CogWheelAtom>(), (48, 16));
+    }
+
+    #[test]
+    fn every_atom_next_offset_equals_size() {
+        // `next()` is `HK_NEXT_MULTIPLE_OF(16, sizeof)`; because every atom is
+        // 16-aligned its rounded size already is its sizeof (>0).
+        assert_eq!(
+            SetupStabilizationAtom::next_offset(),
+            size_of::<SetupStabilizationAtom>()
+        );
+        assert_eq!(<DeformableLinAtom as ConstraintAtom>::next_offset(), 96);
+        assert_eq!(
+            <SetLocalTransformsAtom as ConstraintAtom>::next_offset(),
+            144
+        );
+    }
+
+    #[test]
+    fn num_solver_results_match_sdk() {
+        assert_eq!(SetupStabilizationAtom::default().num_solver_results(), 0);
+        assert_eq!(BallSocketAtom::default().num_solver_results(), 3);
+        assert_eq!(StiffSpringAtom::default().num_solver_results(), 1);
+        assert_eq!(LinAtom::default().num_solver_results(), 1);
+        assert_eq!(TwoDAngularAtom::default().num_solver_results(), 2);
+        assert_eq!(RagdollMotorAtom::default().num_solver_results(), 6);
+        assert_eq!(WheelFrictionAtom::default().num_solver_results(), 0);
+
+        let ang = AngAtom {
+            num_constrained_axes: 3,
+            ..Default::default()
+        };
+        assert_eq!(ang.num_solver_results(), 3);
+
+        let friction = AngFrictionAtom {
+            num_friction_axes: 3,
+            ..Default::default()
+        };
+        assert_eq!(friction.num_solver_results(), 6);
+    }
+
+    #[test]
+    fn add_to_constraint_info_matches_sdk() {
+        let mut info = ConstraintInfo::default();
+        BallSocketAtom::default().add_to_constraint_info(&mut info);
+        // schema size = max(3*48, 128) = 144; results = 3; temps = 3.
+        assert_eq!(info.size_of_schemas, 144);
+        assert_eq!(info.num_solver_results, 3);
+        assert_eq!(info.num_solver_elem_temps, 3);
+
+        let mut info = ConstraintInfo::default();
+        let friction = AngFrictionAtom {
+            num_friction_axes: 2,
+            ..Default::default()
+        };
+        friction.add_to_constraint_info(&mut info);
+        assert_eq!(info.size_of_schemas, 2 * 48);
+        assert_eq!(info.num_solver_results, 4);
+        assert_eq!(info.num_solver_elem_temps, 4);
+    }
+}
