@@ -24,6 +24,7 @@
 pub mod atom;
 pub mod bridge;
 pub mod info;
+pub mod schema;
 pub mod solver;
 pub mod solver_info;
 
@@ -37,4 +38,4 @@ pub use atom::{
     TwistLimitAtom, TwoDAngularAtom, Vector4, WheelFrictionAtom,
 };
 pub use bridge::{BRIDGE_SENTINEL_RESULTS, BridgeAtom, BridgeAtomBase};
-pub use info::{ConstraintInfo, HEADER_SIZE, SchemaTotals, schema};
+pub use info::{ConstraintInfo, HEADER_SIZE, SchemaTotals};

@@ -94,12 +94,42 @@ pub struct RotationMatrix3 {
     pub col2: Vector4,
 }
 
+impl RotationMatrix3 {
+    pub const IDENTITY: Self = Self {
+        col0: Vector4 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0,
+        },
+        col1: Vector4 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+            w: 0.0,
+        },
+        col2: Vector4 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+            w: 0.0,
+        },
+    };
+}
+
 /// `hkTransform` layout: rotation matrix plus translation, 64 bytes.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
     pub rotation: RotationMatrix3,
     pub translation: Vector4,
+}
+
+impl Transform {
+    pub const IDENTITY: Self = Self {
+        rotation: RotationMatrix3::IDENTITY,
+        translation: Vector4::ZERO,
+    };
 }
 
 /// Eight-byte opaque slot matching the in-memory representation of `hkRelPtr`
@@ -152,7 +182,7 @@ pub enum AtomType {
     Type3dAng = 24,
     TypeDeformable3dLin = 25,
     TypeDeformable3dAng = 26,
-    /// Sentinel: patch/enum values are added from here [inclusive] onward.
+    /// Sentinel: patch/enum values are added from here (inclusive) onward.
     TypeOverwritePivot = 27,
     TypeWheelFriction = 28,
     TypeEllipticalLimit = 29,

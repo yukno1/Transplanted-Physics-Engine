@@ -57,6 +57,7 @@ pub mod schema {
     schema!(AngularLimits1D, 1, 1, 48);
     schema!(AngularFriction1D, 2, 2, 48);
     schema!(AngularMotor1D, 2, 2, 64);
+    schema!(AngularMotor3D, 6, 6, 128);
     schema!(WheelFriction, 2, 0, 112);
     schema!(StableStiffSpring, 1, 1, 128);
     schema!(StablePulley, 1, 1, 128);
