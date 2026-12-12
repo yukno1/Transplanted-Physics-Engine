@@ -318,6 +318,11 @@ CI 未配置，全部本地执行；失败先在主干复跑归因。
 3. **P5 暴露节奏**：按 5a/5b/5c 分批。
 4. **Breakable 事件**：P6 做最小 force-exceeded sink；不做 manager 命令队列。
 
+已拍板（2026-12-12，P1 开工前）：
+
+5. **P1 分片**：两片切——P1a（`solver_info.rs` + `solver/body.rs` 累加器与 shifted coords）先行独立验收；P1b（32 schema 框架 = 26 实现 + 6 stub）随后。
+6. **README 同步时机**：随 P1 顺手同步 `README.md:326`、`:386` 为「默认行求解器 + opt-in atom 管线」，不再推迟到 P5。
+
 ---
 
 ## 10. 需同步的文档

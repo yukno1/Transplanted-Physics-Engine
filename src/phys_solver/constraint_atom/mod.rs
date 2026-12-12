@@ -24,6 +24,8 @@
 pub mod atom;
 pub mod bridge;
 pub mod info;
+pub mod solver;
+pub mod solver_info;
 
 pub use atom::{
     AngAtom, AngFrictionAtom, AngLimitAtom, AngMotorAtom, AtomStiffness, AtomType, BallSocketAtom,

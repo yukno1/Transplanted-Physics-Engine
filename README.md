@@ -323,7 +323,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 
 决策与偏差：
 - 接触仍是**单点**（Phase 7 限制）；材质库未接入，摩擦系数固定 0.5、restitution 0，`WorldCinfo.solverTau/solverDamp` 暂时只保留字段，稳定化使用固定 Baumgarte 0.2
-- 未移植 `Solver/ConstraintAtom` 的约束原子/Jacobian 系统、warm starting、island 分区、deactivation；当前是“每对单点约束 + 4 次顺序脉冲”的简化求解器
+- 约束原子/Jacobian 系统（`Solver/ConstraintAtom`，27 种 atom + 32 schema）已启动 opt-in 移植（见 `docs/constraint-atom-plan.md`）；默认路径仍是“每对单点约束 + 4 次顺序脉冲”的简化行求解器，warm starting、island 分区、deactivation 为有限子集
 - Phase 8 时质量 `< 0` 仍按无限质量处理（沿用 Phase 6 决策），动态 body 需显式 `with_mass`；该限制已在后续「Ragdoll 深度补齐」子集解除：默认负质量现在从形状派生质量/COM/完整惯量，显式正质量仍保持旧的零惯量兼容语义
 - `step` 的宽相使用上一步缓存的 AABB，积分后刷新；确定性依赖 body slot 顺序、宽相 `(a,b)` 顺序与求解器插入顺序
 - 验证：`fmt` / `clippy -D warnings` / `test` / `doc -D warnings` / release build 全绿
@@ -383,7 +383,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 
 决策与偏差：
 
-- **不做 1:1 constraint-atom 直译**：SDK 的 `hknpConstraintAtom`（49 文件）、constraint group、connectivity graph 未移植；本阶段以“世界空间关节行 + 顺序脉冲”覆盖 Ragdoll/Vehicle/CharacterControl 所需的主要约束族，pivot/axis、limits、motor、碰撞屏蔽语义与 SDK 对齐
+- **constraint-atom 走 opt-in 移植**（默认行求解器 + 可选 atom 管线，见 `docs/constraint-atom-plan.md`）：SDK 的 `hknpConstraintAtom`（27 种 atom + 32 schema）分阶段移植、默认关闭；constraint group 直接求解与 connectivity graph 仍未移植；默认路径继续以“世界空间关节行 + 顺序脉冲”覆盖 Ragdoll/Vehicle/CharacterControl 所需的主要约束族，pivot/axis、limits、motor、碰撞屏蔽语义与 SDK 对齐
 - **Ragdoll**：实现 cone（swing）与 twist 限制，SDK 的 plane-angle limits 未移植（cone 是 ragdoll 主限制）；twist 参考轴由 `plane_axis_a/b` 投影得到
 - **Prismatic**：锁住两个平移方向与全部转动（相对朝向误差用四元数误差向量），沿轴行程用单边限制；`±inf` 表示无行程限制
 - **Wheel/Vehicle**：wheel 约束（悬挂 + 转向/驱动）未移植，依赖后续 vehicle 阶段；查询系统已提供 vehicle 悬挂 raycast 所需 API

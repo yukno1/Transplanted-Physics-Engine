@@ -1,0 +1,8 @@
+model = "deepseek-v4.1-flash"
+model_provider = "qianfan"
+model_reasoning_effort = "low"
+
+[model_providers.qianfan]
+name = "qianfan"
+base_url = "https://qianfan.baidubce.com/anthropic/tokenplan/personal"
+env_key = "OPENAI_API_KEY"
