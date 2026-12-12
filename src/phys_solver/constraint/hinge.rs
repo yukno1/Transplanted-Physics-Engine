@@ -8,7 +8,7 @@ use super::math::{
     wrap_angle,
 };
 use super::rows::{
-    solve_angular_rows, solve_linear_rows, solve_unilateral_angular_row, LINEAR_AXES,
+    LINEAR_AXES, solve_angular_rows, solve_linear_rows, solve_unilateral_angular_row,
 };
 use super::types::{HingeJoint, HingeMotor};
 

@@ -5,8 +5,8 @@ use crate::phys_solver::solver::SolverBody;
 
 use super::math::{body_index, normalized, perpendicular_axes};
 use super::rows::{
-    warm_start_angular_rows, warm_start_linear_rows, warm_start_unilateral_angular_row,
-    warm_start_unilateral_linear_row, LINEAR_AXES,
+    LINEAR_AXES, warm_start_angular_rows, warm_start_linear_rows,
+    warm_start_unilateral_angular_row, warm_start_unilateral_linear_row,
 };
 use super::types::JointConstraint;
 

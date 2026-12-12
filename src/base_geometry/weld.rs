@@ -248,7 +248,11 @@ mod tests {
     #[test]
     fn rejects_non_finite_and_bad_indices() {
         assert_eq!(
-            weld_vertices(&[Vec4::from_xyz(f32::NAN, 0.0, 0.0)], &[], WeldOptions::default()),
+            weld_vertices(
+                &[Vec4::from_xyz(f32::NAN, 0.0, 0.0)],
+                &[],
+                WeldOptions::default()
+            ),
             Err(WeldError::NonFinitePoint)
         );
         assert_eq!(

@@ -4,15 +4,11 @@
 
 use crate::base_math::{Vec4, Vec4Ext};
 use crate::phys_solver::solver::{
-    angular_impulse_vector, angular_mass, inertia_scalar, SolverBody,
+    SolverBody, angular_impulse_vector, angular_mass, inertia_scalar,
 };
 
 pub(super) fn body_index(length: usize, index: usize) -> Result<usize, ()> {
-    if index < length {
-        Ok(index)
-    } else {
-        Err(())
-    }
+    if index < length { Ok(index) } else { Err(()) }
 }
 
 pub(super) fn normalized(direction: Vec4) -> Vec4 {

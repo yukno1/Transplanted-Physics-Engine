@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use proton::body::BodyCinfo;
 use glam::Vec3;
+use proton::body::BodyCinfo;
 use proton::math::{Quat, Vec4, Vec4Ext};
 use proton::np_types::MotionType;
 use proton::shape::{BoxShape, Shape, SphereShape};

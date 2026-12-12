@@ -171,10 +171,10 @@ impl core::fmt::Debug for BodyManager {
 mod tests {
     use super::*;
     use crate::base_math::Transform;
-    use glam::Vec4;
     use crate::phys_body::Body;
     use crate::phys_shape::{Shape, SphereShape};
     use crate::phys_types::MotionId;
+    use glam::Vec4;
     use std::sync::Arc;
 
     fn make_body() -> Body {

@@ -5,7 +5,7 @@ use crate::phys_solver::solver::SolverBody;
 
 use super::math::{body_index, linear_effective_mass, normalized, perpendicular_axes};
 use super::rows::{
-    solve_angular_rows, solve_linear_rows, solve_unilateral_linear_row, LINEAR_AXES,
+    LINEAR_AXES, solve_angular_rows, solve_linear_rows, solve_unilateral_linear_row,
 };
 use super::types::{PrismaticJoint, PrismaticMotor};
 

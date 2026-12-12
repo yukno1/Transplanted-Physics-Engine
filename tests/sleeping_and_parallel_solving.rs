@@ -187,8 +187,7 @@ fn many_bodies_scene_with(cinfo: WorldCinfo) -> World {
         let x = (index % 6) as f32 * 1.2 - 3.0;
         let z = (index / 6) as f32 * 1.2 - 3.0;
         world.create_body(
-            &dynamic(BodyCinfo::new(Arc::clone(&sphere)))
-                .with_position(Vec4::from_xyz(x, 4.0, z)),
+            &dynamic(BodyCinfo::new(Arc::clone(&sphere))).with_position(Vec4::from_xyz(x, 4.0, z)),
         );
     }
     world

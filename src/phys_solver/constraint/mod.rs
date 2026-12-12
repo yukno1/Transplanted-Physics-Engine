@@ -99,7 +99,7 @@ mod tests;
 
 pub use self::types::{
     BallAndSocketJoint, FixedJoint, HingeJoint, HingeLimits, HingeMotor, JointConstraint,
-    JointImpulse, JointSolverStats, PointToPlaneJoint, PrismaticJoint, PrismaticMotor,
-    RagdollJoint, SixDofJoint, SpringJoint, WheelDrive, WheelJoint, WheelSuspension,
-    MAX_JOINT_ROWS,
+    JointImpulse, JointSolverStats, MAX_JOINT_ROWS, PointToPlaneJoint, PrismaticJoint,
+    PrismaticMotor, RagdollJoint, SixDofJoint, SpringJoint, WheelDrive, WheelJoint,
+    WheelSuspension,
 };

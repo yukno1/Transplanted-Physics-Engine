@@ -2,7 +2,7 @@
 
 use crate::phys_solver::solver::SolverBody;
 
-use super::rows::{solve_linear_rows, LINEAR_AXES};
+use super::rows::{LINEAR_AXES, solve_linear_rows};
 use super::types::BallAndSocketJoint;
 
 /// Ball-and-socket: three bilateral linear rows along the world axes.

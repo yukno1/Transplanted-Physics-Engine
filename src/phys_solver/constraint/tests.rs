@@ -1,5 +1,5 @@
 use super::*;
-use crate::base_math::{quat_mul, Quat, QuatExt, Vec4, Vec4Ext};
+use crate::base_math::{Quat, QuatExt, Vec4, Vec4Ext, quat_mul};
 use crate::phys_solver::solver::{Solver, SolverBody, SolverSettings};
 
 fn dynamic_body(position: Vec4, velocity: Vec4) -> SolverBody {

@@ -126,7 +126,11 @@ impl VelocityAccumulator {
     ///
     /// `integrate_velocity_factor` is `hknpSolverInfo::m_integrateVelocityFactor`
     /// (per-component, usually a broadcast scalar).
-    pub fn simple_last_integrate(&mut self, integrate_velocity_factor: Vec4, last_integr_factor: f32) {
+    pub fn simple_last_integrate(
+        &mut self,
+        integrate_velocity_factor: Vec4,
+        last_integr_factor: f32,
+    ) {
         let lvi = self.linear_vel - self.sum_linear_vel;
         let avi = self.angular_vel - self.sum_angular_vel;
 

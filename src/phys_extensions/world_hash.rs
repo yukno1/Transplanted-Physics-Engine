@@ -91,10 +91,7 @@ mod tests {
     fn snapshot() -> WorldSnapshot {
         WorldSnapshot {
             step_count: 7,
-            bodies: vec![
-                body(1, Vec4::ZERO),
-                body(2, Vec4::from_xyz(1.0, 2.0, 3.0)),
-            ],
+            bodies: vec![body(1, Vec4::ZERO), body(2, Vec4::from_xyz(1.0, 2.0, 3.0))],
         }
     }
 

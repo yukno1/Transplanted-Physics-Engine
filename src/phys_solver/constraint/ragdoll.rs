@@ -4,7 +4,7 @@ use crate::base_math::Vec4Ext;
 use crate::phys_solver::solver::SolverBody;
 
 use super::math::{angular_effective_mass, apply_angular_impulse, body_index, normalized};
-use super::rows::{solve_linear_rows, solve_unilateral_angular_row, LINEAR_AXES};
+use super::rows::{LINEAR_AXES, solve_linear_rows, solve_unilateral_angular_row};
 use super::types::RagdollJoint;
 
 /// Ragdoll joint: three linear rows, the cone row and the twist row.

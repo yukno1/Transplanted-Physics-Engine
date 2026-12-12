@@ -2,7 +2,7 @@
 
 use crate::phys_solver::solver::SolverBody;
 
-use super::rows::{solve_angular_rows, solve_linear_rows, LINEAR_AXES};
+use super::rows::{LINEAR_AXES, solve_angular_rows, solve_linear_rows};
 use super::types::FixedJoint;
 
 /// Fixed joint: three linear rows plus the angular lock rows.

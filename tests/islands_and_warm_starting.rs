@@ -39,8 +39,11 @@ fn stack_world(warm_starting: bool) -> World {
     ground(&mut world, Vec4::from_xyz(4.0, 0.5, 4.0));
     for index in 0..5 {
         world.create_body(
-            &dynamic(BodyCinfo::new(box_shape(Vec4::splat(0.5))))
-                .with_position(Vec4::from_xyz(0.0, 1.0 + index as f32 * 1.1, 0.0)),
+            &dynamic(BodyCinfo::new(box_shape(Vec4::splat(0.5)))).with_position(Vec4::from_xyz(
+                0.0,
+                1.0 + index as f32 * 1.1,
+                0.0,
+            )),
         );
     }
     world

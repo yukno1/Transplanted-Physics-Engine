@@ -154,7 +154,10 @@ mod tests {
         s.scale_strength(2.0);
         assert_eq!(s.damping, 1.8);
         assert_eq!(s.tau, 1.6);
-        assert_eq!(s.rhs_factor, rhs_before, "rhs is tau/(damping·dt), not scaled");
+        assert_eq!(
+            s.rhs_factor, rhs_before,
+            "rhs is tau/(damping·dt), not scaled"
+        );
 
         let original = AtomSolverSettings::from_solver_info(&si, 1.0 / 60.0, 60.0);
         s.restore_strength(&original);

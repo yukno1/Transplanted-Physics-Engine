@@ -61,8 +61,7 @@ fn welding_remaps_triangles_and_removes_degenerate_faces() {
 
 #[test]
 fn lower_dimensional_cloud_stays_queryable() {
-    let hull =
-        ConvexHullShape::from_points(vec![Vec4::ZERO, Vec4::from_xyz(2.0, 0.0, 0.0)], 0.0);
+    let hull = ConvexHullShape::from_points(vec![Vec4::ZERO, Vec4::from_xyz(2.0, 0.0, 0.0)], 0.0);
     assert_eq!(hull.volume(), None);
     assert_eq!(hull.support(Vec4::new(1.0, 0.0, 0.0, 0.0)).unwrap().x, 2.0);
 }
