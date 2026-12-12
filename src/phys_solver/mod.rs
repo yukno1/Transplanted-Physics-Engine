@@ -5,9 +5,11 @@
 //! Phase 8, README §4).
 //!
 //! This phase ports the sequential-impulse contact solver and the integrator
-//! wiring used by [`crate::phys_solver::Solver`]. The full constraint-atom system, friction
-//! caching, restitution modifiers and deactivation are not part of this
-//! iteration (see the crate-level table below and README §4).
+//! wiring used by [`crate::phys_solver::Solver`]. The SDK constraint-atom
+//! pipeline is being ported opt-in (see
+//! [`crate::phys_solver::constraint_atom`]); friction caching, restitution
+//! modifiers and deactivation are not part of this iteration (see the
+//! crate-level table below and README §4).
 //!
 //! | Module | Contents |
 //! |---|---|

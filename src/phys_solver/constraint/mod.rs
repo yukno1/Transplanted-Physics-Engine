@@ -42,8 +42,10 @@
 //!   alignment rows pull the wheel onto it.
 //!
 //! Rotation about a hinge axis and free spinning of a ball-and-socket remain
-//! unconstrained; constraint islands and the SDK's constraint-atom system are
-//! not ported.
+//! unconstrained. Constraint islands are not ported; the SDK's constraint-atom
+//! pipeline is a separate opt-in path (see
+//! [`crate::phys_solver::constraint_atom`]), where this module stays the
+//! default direct row solver.
 //!
 //! # Joint warm starting
 //!

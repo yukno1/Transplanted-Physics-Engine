@@ -39,8 +39,9 @@
 //!
 //! # Not ported in this phase
 //!
-//! The full constraint-atom system (`Solver/ConstraintAtom`, 49 files),
-//! mass modifiers, packed `hknpHalf` inertia storage,
+//! The SDK constraint-atom pipeline (ported opt-in, see
+//! `crate::phys_solver::constraint_atom`), mass modifiers,
+//! packed `hknpHalf` inertia storage,
 //! deactivation, and the SDK's determinism-check instrumentation. The
 //! restitution velocity offset ([`ContactConstraint::restitution_velocity`])
 //! and the friction effective-mass scale arrive from the world's material

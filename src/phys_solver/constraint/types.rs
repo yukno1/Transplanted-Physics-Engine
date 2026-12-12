@@ -192,7 +192,8 @@ pub struct RagdollJoint {
 /// Body pivots are linked by a single maximum-distance row and the relative
 /// orientation is limited by twist and two swing bounds. Three optional
 /// per-axis translation rows mirror the SDK's `UNLIMITED`/`LIMITED`/`FIXED`
-/// axis modes; constraint atoms are not ported.
+/// axis modes. This joint is solved directly (the SDK constraint-atom pipeline
+/// is opt-in; see `crate::phys_solver::constraint_atom`).
 ///
 /// Row order: row 0 distance, row 1 twist, rows 2/3 swing0/swing1,
 /// rows 4/5/6 translations along the twist axis and its two perpendiculars

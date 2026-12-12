@@ -599,7 +599,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 
 决策与偏差：
 
-- **powered 用速度驱动代替位置电机**：本仓库 `RagdollJoint` 是 limits-only 行集，未移植 constraint atom / 位置电机；blender 仍按原版公式计算 SDK 电机参数并暴露 `last_motor()` 供校验，实际位姿驱动走已移植的 `Ragdoll::drive_to_pose` 速度插值（根骨按 `keyframeRoot` 精确设姿）。
+- **powered 用速度驱动代替位置电机**：本仓库 `RagdollJoint` 是 limits-only 行集，默认不经 constraint atom 管线（atom 正按 opt-in 移植，见 `docs/constraint-atom-plan.md`）；位置电机未移植；blender 仍按原版公式计算 SDK 电机参数并暴露 `last_motor()` 供校验，实际位姿驱动走已移植的 `Ragdoll::drive_to_pose` 速度插值（根骨按 `keyframeRoot` 精确设姿）。
 - **状态切换仅 Dynamic ↔ Keyframed**：`setBodyMotionType(STATIC)` 需要重新分配 motion slot，本子集拒绝静态转换（状态机三种基本状态不依赖静态切换）；timed transition 采用"淡出后切换终态"，未移植 `AutoTransitionAtRest`、约束松弛 action 与 motion sharing（penetration utility 见下一小节）。
 - **淡出时序照抄原版**：先按 `elapsed/duration` 计算强度并执行 via 状态，再累加 `elapsed`；`elapsed + dt >= duration` 时强度置 0、执行最后一次后切到终态。
 - **验证**：Keyframed 重力下 60 步保持精确位姿、Powered 逐步注入驱动速度并产出正确 `sqrt` 混合参数、timed transition 强度单调淡出并进入 Dynamic、混合场景两次运行 `hvk-trace v1` 逐位一致；`fmt` / `clippy -D warnings` / `test` / `doc -D warnings` / release build 全绿。
@@ -983,7 +983,7 @@ havok/                             # 本仓库根目录（唯一 crate：proton-
 | 多线程/序列化 | 窄相按确定性 chunk 并行，结果按 pair 序回排，接触顺序与单线程一致；HFF/Tagfile 解析容器，Phase 16 重建 generic `Value` 树、Phase 17 由门面 `convert` 按 type name 分发为 shape/body（不做反向依赖）；`TCM0` compendium 用 `TCID` 签名校验 `TCRF` 引用后合并类型表，bundle 本地 `TYPE` 最后覆盖；2014 legacy tagfile 为独立变长 tag 流（符号-幅度整数 + 字符串表 + 元数据 + 对象位图 + 前向引用），不套 HFF 段树；WorldHash 按 snapshot 的 f32 位值做 FNV-1a |
 | hkx 格式/版本 patching | 格式嗅探覆盖 2014 packfile 16 字节头、TAG0/TCM0/TAGF/TCMP、NT6、2014 tagfile 双端序 magic 与 XML；2021.2 的 patch 是编译期 `PatchInfo` 常量而非文件数据，Rust 侧用 `PatchSet` 按 `TypeMeta.name`/`version` 选择并递归改写 `Value` 树（rename/remove/add/default-set），SDKV 字符串保留在 `Bundle.sdk_version`；真 packfile 转换仍需外部 DLL |
 | hkx packfile 适配与扩展 patching | `PackfileHeader` 校验 16 字节头并按可选 `PackfilePolicy` 检查 user tag/version，`PackfileConverter` 只负责把 packfile 转成现有 TAG0/2014 tagfile reader 可消费的字节；`load_hkx` 统一分流 TAG0/TCM0/legacy/packfile 并在加载后应用补丁；`PatchComponent` 增加 data-object/field 函数回调与 type-change 转换，函数指针 + 显式 helper 保证确定性；`apply_chain` 推进类型元数据并报告重复、循环、超长链 |
-| limited-hinge / 6DOF 关节 | limited-hinge 复用 hinge 行集、忽略电机；6DOF 为距离单边 + twist + swing0/1 + 三轴平移的固定行序，warm-start 按行回放；constraint atom 仍未移植，但 plane-angle limits 与 per-axis 平移限位已按 SDK 约束框架轴实现 |
+| limited-hinge / 6DOF 关节 | limited-hinge 复用 hinge 行集、忽略电机；6DOF 为距离单边 + twist + swing0/1 + 三轴平移的固定行序，warm-start 按行回放；constraint atom 正按 opt-in 移植（P0 原子基座 + P1 schema 框架已落地，见 `docs/constraint-atom-plan.md`），但 plane-angle limits 与 per-axis 平移限位已按 SDK 约束框架轴实现 |
 | hkx 之外的新 easing 族 | `LimitSnapshot` 按关节族分派，Ragdoll/LimitedHinge 按当前姿态放宽、6DOF 显式保守放宽（SDK 此版本无 6DOF loosen 实现）；回弹权重 `dt/(duration−elapsed)` 保持跨族一致 |
 | 用户自定义 ragdoll 状态 | 10 个固定 user-state 槽按注册序存储，trait 对象显式 `clone_state` 支持控制器 Clone；SDK 无虚拟 getNextState/createAction，后继状态通过 `queue_state_change` 在 step 末切换，easing 模式由状态自身声明 |
 | 共享运动 | 成员表按 `BodyId` 与插入序维护（规避 `MotionId` 无 serial 的陈旧风险）；`set_body_transform` 同步整组、共享 motion 每步只积分一次、组解散时最后一个成员保留 motion slot；质量属性在 `Rebuild`/`Update` 时按成员姿态完整合并 |

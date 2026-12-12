@@ -97,7 +97,8 @@
 //! Body addition queues, command queue/determinism checking, deactivation
 //! manager, events/modifiers, user body buffers,
 //! `hknpWorldReader`/`hknpWorldWriter` traits, the SDK constraint-atom/
-//! constraint-group system, the vehicle extension layer (suspension raycast /
+//! constraint-group pipeline (the atom side is being ported opt-in, see
+//! `phys_solver::constraint_atom`), the vehicle extension layer (suspension raycast /
 //! engine / friction solver), and `hkx` asset loading. Shared motions do
 //! rebuild full mass properties from their members, and shape/config changes
 //! invalidate caches and emit post-rebuild notifications. The portable 15-bit
