@@ -1384,6 +1384,137 @@ impl ConstraintAtom for CogWheelAtom {
 }
 
 // ---------------------------------------------------------------------------
+// Unified atom stream
+// ---------------------------------------------------------------------------
+
+/// A heterogeneous, ordered view of one constraint's atoms.
+///
+/// The C++ packs the atoms contiguously inside each `hknpConstraintData` and
+/// walks them by discriminator + `next()`; Rust keeps each atom at its own
+/// concrete type and enumerates the stream as this enum. The data layer
+/// (`crate::phys_solver::constraint_atom::data::get_constraint_info_util`)
+/// walks it to reproduce `hknpConstraintData::getConstraintInfoUtil`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Atom {
+    Bridge(super::bridge::BridgeAtom),
+    SetLocalTransforms(SetLocalTransformsAtom),
+    SetLocalTranslations(SetLocalTranslationsAtom),
+    SetLocalRotations(SetLocalRotationsAtom),
+    BallSocket(BallSocketAtom),
+    StiffSpring(StiffSpringAtom),
+    Lin(LinAtom),
+    LinLimit(LinLimitAtom),
+    LinFriction(LinFrictionAtom),
+    LinMotor(LinMotorAtom),
+    TwoDAngular(TwoDAngularAtom),
+    Ang(AngAtom),
+    AngLimit(AngLimitAtom),
+    TwistLimit(TwistLimitAtom),
+    ConeLimit(ConeLimitAtom),
+    AngFriction(AngFrictionAtom),
+    AngMotor(AngMotorAtom),
+    RagdollMotor(RagdollMotorAtom),
+    Pulley(PulleyAtom),
+    RackAndPinion(RackAndPinionAtom),
+    CogWheel(CogWheelAtom),
+    SetupStabilization(SetupStabilizationAtom),
+    ThreeDAngular(ThreeDAngularAtom),
+    DeformableLin(DeformableLinAtom),
+    DeformableAng(DeformableAngAtom),
+    WheelFriction(WheelFrictionAtom),
+    EllipticalLimit(EllipticalLimitAtom),
+}
+
+/// Dispatches an interior method call to whichever concrete atom a variant
+/// holds. Used to expose the `ConstraintAtom` methods uniformly on [`Atom`]
+/// without an extra layer of trait objects.
+macro_rules! atom_dispatch {
+    ($this:expr, $method:ident $(, $arg:expr)*) => {
+        match $this {
+            Atom::Bridge(a) => a.$method($($arg)*),
+            Atom::SetLocalTransforms(a) => a.$method($($arg)*),
+            Atom::SetLocalTranslations(a) => a.$method($($arg)*),
+            Atom::SetLocalRotations(a) => a.$method($($arg)*),
+            Atom::BallSocket(a) => a.$method($($arg)*),
+            Atom::StiffSpring(a) => a.$method($($arg)*),
+            Atom::Lin(a) => a.$method($($arg)*),
+            Atom::LinLimit(a) => a.$method($($arg)*),
+            Atom::LinFriction(a) => a.$method($($arg)*),
+            Atom::LinMotor(a) => a.$method($($arg)*),
+            Atom::TwoDAngular(a) => a.$method($($arg)*),
+            Atom::Ang(a) => a.$method($($arg)*),
+            Atom::AngLimit(a) => a.$method($($arg)*),
+            Atom::TwistLimit(a) => a.$method($($arg)*),
+            Atom::ConeLimit(a) => a.$method($($arg)*),
+            Atom::AngFriction(a) => a.$method($($arg)*),
+            Atom::AngMotor(a) => a.$method($($arg)*),
+            Atom::RagdollMotor(a) => a.$method($($arg)*),
+            Atom::Pulley(a) => a.$method($($arg)*),
+            Atom::RackAndPinion(a) => a.$method($($arg)*),
+            Atom::CogWheel(a) => a.$method($($arg)*),
+            Atom::SetupStabilization(a) => a.$method($($arg)*),
+            Atom::ThreeDAngular(a) => a.$method($($arg)*),
+            Atom::DeformableLin(a) => a.$method($($arg)*),
+            Atom::DeformableAng(a) => a.$method($($arg)*),
+            Atom::WheelFriction(a) => a.$method($($arg)*),
+            Atom::EllipticalLimit(a) => a.$method($($arg)*),
+        }
+    };
+}
+
+impl Atom {
+    /// `getType()` — the 2-byte discriminator of the held atom.
+    pub fn atom_type(&self) -> AtomType {
+        atom_dispatch!(self, atom_type)
+    }
+
+    /// `numSolverResults()` — solver-result slots the held atom requires.
+    pub fn num_solver_results(&self) -> i32 {
+        atom_dispatch!(self, num_solver_results)
+    }
+
+    /// `addToConstraintInfo()` — reports the held atom's schema/result/temp memory.
+    pub fn add_to_constraint_info(&self, info: &mut ConstraintInfo) {
+        atom_dispatch!(self, add_to_constraint_info, info)
+    }
+
+    /// `next()` — the held atom's byte stride in a packed stream. Every atom is
+    /// 16-aligned and its rounded size equals its `sizeof` (see the layout tests),
+    /// so this is the size of one slot in the logical `Atoms` array.
+    pub fn next_offset(&self) -> usize {
+        match self {
+            Atom::Bridge(_) => super::bridge::BridgeAtom::next_offset(),
+            Atom::SetLocalTransforms(_) => SetLocalTransformsAtom::next_offset(),
+            Atom::SetLocalTranslations(_) => SetLocalTranslationsAtom::next_offset(),
+            Atom::SetLocalRotations(_) => SetLocalRotationsAtom::next_offset(),
+            Atom::BallSocket(_) => BallSocketAtom::next_offset(),
+            Atom::StiffSpring(_) => StiffSpringAtom::next_offset(),
+            Atom::Lin(_) => LinAtom::next_offset(),
+            Atom::LinLimit(_) => LinLimitAtom::next_offset(),
+            Atom::LinFriction(_) => LinFrictionAtom::next_offset(),
+            Atom::LinMotor(_) => LinMotorAtom::next_offset(),
+            Atom::TwoDAngular(_) => TwoDAngularAtom::next_offset(),
+            Atom::Ang(_) => AngAtom::next_offset(),
+            Atom::AngLimit(_) => AngLimitAtom::next_offset(),
+            Atom::TwistLimit(_) => TwistLimitAtom::next_offset(),
+            Atom::ConeLimit(_) => ConeLimitAtom::next_offset(),
+            Atom::AngFriction(_) => AngFrictionAtom::next_offset(),
+            Atom::AngMotor(_) => AngMotorAtom::next_offset(),
+            Atom::RagdollMotor(_) => RagdollMotorAtom::next_offset(),
+            Atom::Pulley(_) => PulleyAtom::next_offset(),
+            Atom::RackAndPinion(_) => RackAndPinionAtom::next_offset(),
+            Atom::CogWheel(_) => CogWheelAtom::next_offset(),
+            Atom::SetupStabilization(_) => SetupStabilizationAtom::next_offset(),
+            Atom::ThreeDAngular(_) => ThreeDAngularAtom::next_offset(),
+            Atom::DeformableLin(_) => DeformableLinAtom::next_offset(),
+            Atom::DeformableAng(_) => DeformableAngAtom::next_offset(),
+            Atom::WheelFriction(_) => WheelFrictionAtom::next_offset(),
+            Atom::EllipticalLimit(_) => EllipticalLimitAtom::next_offset(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

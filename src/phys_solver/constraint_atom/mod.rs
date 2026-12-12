@@ -23,14 +23,15 @@
 
 pub mod atom;
 pub mod bridge;
+pub mod data;
 pub mod info;
 pub mod schema;
 pub mod solver;
 pub mod solver_info;
 
 pub use atom::{
-    AngAtom, AngFrictionAtom, AngLimitAtom, AngMotorAtom, AtomStiffness, AtomType, BallSocketAtom,
-    BodySpaceIndex, CogWheelAtom, ConeLimitAtom, ConstraintAtom, DeformableAngAtom,
+    AngAtom, AngFrictionAtom, AngLimitAtom, AngMotorAtom, Atom, AtomStiffness, AtomType,
+    BallSocketAtom, BodySpaceIndex, CogWheelAtom, ConeLimitAtom, ConstraintAtom, DeformableAngAtom,
     DeformableLinAtom, EllipticalLimitAtom, LinAtom, LinFrictionAtom, LinLimitAtom, LinMotorAtom,
     PtrSlot, PulleyAtom, Quaternion, RackAndPinionAtom, RagdollMotorAtom, RagdollMotorMode,
     RotationMatrix3, SetLocalRotationsAtom, SetLocalTransformsAtom, SetLocalTranslationsAtom,
@@ -38,4 +39,8 @@ pub use atom::{
     TwistLimitAtom, TwoDAngularAtom, Vector4, WheelFrictionAtom,
 };
 pub use bridge::{BRIDGE_SENTINEL_RESULTS, BridgeAtom, BridgeAtomBase};
+pub use data::{
+    AppliedImpulses, CloneMode, ClonedObjectMap, ConstraintData, ConstraintType, Impulse,
+    RuntimeInfo, SolverResults, UpdateAtomsResult,
+};
 pub use info::{ConstraintInfo, HEADER_SIZE, SchemaTotals};

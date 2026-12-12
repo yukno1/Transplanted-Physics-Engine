@@ -1,0 +1,133 @@
+//! `hknpPointToPlaneConstraintData` — constrains a body point to a plane of the
+//! other body.
+//!
+//! Ports `original/.../Data/PointToPlane/hknpPointToPlaneConstraintData.{h,cpp}`.
+//! Atom order: SetLocalTransforms → Lin.
+
+use std::sync::Arc;
+
+use super::{
+    CloneMode, ClonedObjectMap, ConstraintData, ConstraintInfo, ConstraintType, RuntimeInfo,
+    SolverResults, get_constraint_info_util, make_value_clone,
+};
+use crate::phys_solver::constraint_atom::atom::{Atom, LinAtom, SetLocalTransformsAtom};
+
+/// A single linear constraint row.
+pub const SOLVER_RESULT_LIN_0: usize = 0;
+/// Total solver-result slots.
+pub const SOLVER_RESULT_MAX: usize = 1;
+
+/// `hknpPointToPlaneConstraintData::Atoms` — the two packed atoms.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Atoms {
+    pub transforms: SetLocalTransformsAtom,
+    pub lin: LinAtom,
+}
+
+/// `hknpPointToPlaneConstraintData::Runtime` — one solver result (8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Runtime {
+    pub solver_results: [SolverResults; SOLVER_RESULT_MAX],
+}
+
+/// The point-to-plane constraint data.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PointToPlaneConstraintData {
+    pub atoms: Atoms,
+}
+
+impl ConstraintData for PointToPlaneConstraintData {
+    fn constraint_type(&self) -> ConstraintType {
+        ConstraintType::PointToPlane
+    }
+
+    fn get_constraint_info(&self, out: &mut ConstraintInfo) {
+        let atoms = [
+            Atom::SetLocalTransforms(self.atoms.transforms),
+            Atom::Lin(self.atoms.lin),
+        ];
+        get_constraint_info_util(&atoms, self.num_non_directly_solved_atoms(), out);
+    }
+
+    fn make_clone(
+        &self,
+        _mode: CloneMode,
+        map: Option<&mut ClonedObjectMap>,
+    ) -> Arc<dyn ConstraintData> {
+        make_value_clone(self, map)
+    }
+
+    // NOTE(P5): the C++ `isValid` checks both rotations are orthonormal; that
+    // check lands with `base_math` when the world/body-space setters arrive.
+    fn is_valid(&self) -> bool {
+        true
+    }
+
+    fn get_runtime_info(&self, want_runtime: bool, out: &mut RuntimeInfo) {
+        if want_runtime {
+            out.num_solver_results = SOLVER_RESULT_MAX as i32;
+            out.size_of_external_runtime = core::mem::size_of::<Runtime>() as i32;
+        } else {
+            *out = RuntimeInfo::default();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::size_of;
+
+    #[test]
+    fn runtime_is_one_solver_result() {
+        assert_eq!(size_of::<Runtime>(), size_of::<SolverResults>());
+        assert_eq!(size_of::<Runtime>(), 8);
+    }
+
+    #[test]
+    fn constraint_info_matches_sdk() {
+        let data = PointToPlaneConstraintData::default();
+        assert_eq!(data.constraint_type(), ConstraintType::PointToPlane);
+
+        let mut info = ConstraintInfo::default();
+        data.get_constraint_info(&mut info);
+
+        // Header (32) + Lin (max(48,64)=64).
+        assert_eq!(info.info.size_of_schemas, 32 + 64);
+        assert_eq!(info.info.num_solver_results, 1);
+        assert_eq!(info.info.num_solver_elem_temps, 1);
+        // SetLocalTransforms (144) + Lin (32) == 176.
+        assert_eq!(info.size_of_all_atoms, 176);
+        // Lin reports 64 but Bilateral1D is 48; extra is the +16 delta.
+        assert_eq!(info.extra_schema_size, 16);
+    }
+
+    #[test]
+    fn runtime_info_matches_sdk() {
+        let data = PointToPlaneConstraintData::default();
+        let mut want = RuntimeInfo::default();
+        data.get_runtime_info(true, &mut want);
+        assert_eq!(want.num_solver_results, 1);
+        assert_eq!(want.size_of_external_runtime, 8);
+    }
+
+    #[test]
+    fn no_impulse_limit_or_stabilization() {
+        let mut data = PointToPlaneConstraintData::default();
+        // Defaults: unbounded impulse, unsupported stabilization.
+        assert_eq!(
+            data.get_maximum_linear_impulse(),
+            crate::phys_solver::constraint_atom::atom::REAL_MAX
+        );
+        assert!(data.get_inertia_stabilization_factor().is_none());
+        assert!(data.set_inertia_stabilization_factor(0.5).is_err());
+    }
+
+    #[test]
+    fn clone_is_independent_value_copy() {
+        let data = PointToPlaneConstraintData::default();
+        let clone = data.make_clone(CloneMode::ShallowCopyMotors, None);
+        assert_eq!(clone.constraint_type(), ConstraintType::PointToPlane);
+    }
+}

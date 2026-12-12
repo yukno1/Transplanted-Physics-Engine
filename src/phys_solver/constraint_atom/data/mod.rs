@@ -1,0 +1,418 @@
+//! The 21 constraint-data families and the `hknpConstraintData` base.
+//!
+//! Ports `original/Physics/Source/Physics/Physics/Dynamics/Constraint/Data/`.
+//! P2a ships the base type system — [`ConstraintType`], the [`ConstraintData`]
+//! trait, [`ConstraintInfo`] / [`RuntimeInfo`] / [`CloneMode`] / [`ClonedObjectMap`] —
+//! the shared [`get_constraint_info_util`] atom walk, and the two smallest
+//! families (ball-and-socket, point-to-plane) as a vertical slice proving the
+//! trait contract. The remaining 19 families land in P2b–P2g.
+//!
+//! # Design mapping (plan §2.2 / §4.5)
+//!
+//! * The C++ `hknpConstraintData` base + `hknpConstraintDataFunctions` pointer
+//!   table map to a Rust [`ConstraintData`] trait (the `dyn` vtable *is* the
+//!   function set); `makeClone` returns [`Arc`]`<dyn ConstraintData>`, matching
+//!   the `hkRefPtr` shared-ownership semantics.
+//! * The packed atom stream is [`super::atom::Atom`]; [`get_constraint_info_util`]
+//!   reproduces `hknpConstraintData::getConstraintInfoUtil` including the
+//!   chain/ball-socket/pulley `extraSchemaSize` adjustments.
+//! * `buildJacobian` (P3), `enableDirectSolver`/applied-impulse accessors
+//!   (P4/P7), and the `object_map` motor-dedup half of the clone map (P2d) are
+//!   deliberately not present yet; they slot into the trait in their phase.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::base_types::HkResult;
+
+use super::atom::{Atom, ConstraintAtom, REAL_MAX, Vector4};
+use super::info::SchemaTotals;
+use super::info::{self as info_base};
+use super::schema::{SchemaType, schema_num_solver_elem_temps, schema_size};
+
+/// `hknpConstraintData::ConstraintType` — 21 built-in types, 16 user-defined
+/// slots, and the count.
+///
+/// Serialized into assets, so values must never be renumbered.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConstraintType {
+    BallAndSocket = 0,
+    Hinge = 1,
+    LimitedHinge = 2,
+    SixDof = 3,
+    Ragdoll = 4,
+    Fixed = 5,
+    StiffSpring = 6,
+    Prismatic = 7,
+    Pulley = 8,
+    RackAndPinion = 9,
+    Rotational = 10,
+    PointToPath = 11,
+    PointToPlane = 12,
+    AngularFriction = 13,
+    CogWheel = 14,
+    Wheel = 15,
+    WheelFriction = 16,
+    LinearSlack = 17,
+    DeformableFixed = 18,
+    Breakable = 19,
+    Malleable = 20,
+    User0 = 21,
+    User1 = 22,
+    User2 = 23,
+    User3 = 24,
+    User4 = 25,
+    User5 = 26,
+    User6 = 27,
+    User7 = 28,
+    User8 = 29,
+    User9 = 30,
+    User10 = 31,
+    User11 = 32,
+    User12 = 33,
+    User13 = 34,
+    User14 = 35,
+    User15 = 36,
+    NumConstraintTypes = 37,
+}
+
+/// `hknpConstraintData::ConstraintInfo` — the per-constraint memory totals plus
+/// the atom-stream byte extent and the extra schema size added by the stable /
+/// chain / pulley special cases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConstraintInfo {
+    /// The base accumulator (`hknpConstraintInfo`): max/Σ schema bytes,
+    /// solver-results and solver-element-temps.
+    pub info: info_base::ConstraintInfo,
+    /// Byte extent of the packed atom stream (`m_sizeOfAllAtoms`).
+    pub size_of_all_atoms: u32,
+    /// Extra schema bytes beyond what `addToConstraintInfo` reports
+    /// (`m_extraSchemaSize`); negative for ball-socket, positive for the
+    /// chain/lin/pulley schemas that can resize upstream.
+    pub extra_schema_size: i32,
+}
+
+/// `hknpConstraintData::RuntimeInfo` — the externally allocated runtime size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeInfo {
+    /// `m_sizeOfExternalRuntime`.
+    pub size_of_external_runtime: i32,
+    /// `m_numSolverResults`.
+    pub num_solver_results: i32,
+}
+
+/// `hknpConstraintData::UpdateAtomsResult` — what changed when dirty atoms are
+/// rebuilt (only the 6DOF dynamic compiler rebuilds on the fly).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateAtomsResult {
+    #[default]
+    RuntimeUnchanged,
+    RuntimeChanged,
+    RuntimeSizeChanged,
+}
+
+/// `hknpConstraintData::AppliedImpulses::Impulse` — a linear/angular impulse pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Impulse {
+    pub linear: Vector4,
+    pub angular: Vector4,
+}
+
+/// `hknpConstraintData::AppliedImpulses` — solver impulses split by role.
+/// (`getSumLinear`/`getSumAngular` arithmetic lands with `base_math` in P4.)
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AppliedImpulses {
+    pub holonomic: Impulse,
+    pub friction: Impulse,
+    pub motor: Impulse,
+    pub limit: Impulse,
+}
+
+/// `hknpConstraintData::CloneMode` — how `makeClone` treats referenced motors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloneMode {
+    /// Deep-copy the motors.
+    DeepCopyMotors,
+    /// Share the motors.
+    #[default]
+    ShallowCopyMotors,
+}
+
+/// `hknpConstraintDataClonedObjectMap` — dedup across one clone operation.
+///
+/// The constraint-data half is implemented now; the `object_map` half (motors
+/// and other `hkReferencedObject`s, keyed by `Arc::as_ptr`) is added in P2d
+/// together with the motor module.
+#[derive(Default)]
+pub struct ClonedObjectMap {
+    constraint_data_map: HashMap<usize, Arc<dyn ConstraintData>>,
+}
+
+/// `hknpSolverResults` — one scalar impulse result slot (8 bytes, align 4).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SolverResults {
+    /// `m_impulseApplied`.
+    pub impulse_applied: f32,
+    /// `m_internalSolverData`.
+    pub internal_solver_data: f32,
+}
+
+/// The interface shared by all 21 families (`hknpConstraintData`).
+///
+/// Defaults reproduce the C++ `hknpConstraintData` base / `NullFunctions`
+/// semantics; families override the methods that have real behaviour. The
+/// C++-registerable functions that do not exist yet below (`buildJacobian`,
+/// `enableDirectSolver`, applied-impulse accessors) are added in P3/P4/P7.
+pub trait ConstraintData {
+    /// `getType()`.
+    fn constraint_type(&self) -> ConstraintType;
+
+    /// `getConstraintInfo()` — accumulate schema/results/temps via the shared
+    /// atom walk. Must be implemented by every family.
+    fn get_constraint_info(&self, out: &mut ConstraintInfo);
+
+    /// `isValid()` — empty (trivially valid) for most families.
+    fn is_valid(&self) -> bool {
+        true
+    }
+
+    /// `makeClone()` — a shared-ownership clone, deduplicated through `map`.
+    fn make_clone(
+        &self,
+        mode: CloneMode,
+        map: Option<&mut ClonedObjectMap>,
+    ) -> Arc<dyn ConstraintData>;
+
+    /// `setMaximumLinearImpulse()` — default no-op.
+    fn set_maximum_linear_impulse(&mut self, _max: f32) {}
+
+    /// `setMaximumAngularImpulse()` — default no-op.
+    fn set_maximum_angular_impulse(&mut self, _max: f32) {}
+
+    /// `getMaximumLinearImpulse()` — default `HK_REAL_MAX` (documented base
+    /// contract; the `NullFunctions` debug stub returns 0 but is never the
+    /// registered default).
+    fn get_maximum_linear_impulse(&self) -> f32 {
+        REAL_MAX
+    }
+
+    /// `getMaximumAngularImpulse()` — default `HK_REAL_MAX`.
+    fn get_maximum_angular_impulse(&self) -> f32 {
+        REAL_MAX
+    }
+
+    /// `setInertiaStabilizationFactor()` — failure when unsupported.
+    fn set_inertia_stabilization_factor(&mut self, _factor: f32) -> Result<(), HkResult> {
+        Err(HkResult::FAILURE)
+    }
+
+    /// `getInertiaStabilizationFactor()` — `None` when unsupported.
+    fn get_inertia_stabilization_factor(&self) -> Option<f32> {
+        None
+    }
+
+    /// `getRuntimeInfo()` — default: no external runtime.
+    fn get_runtime_info(&self, _want_runtime: bool, out: &mut RuntimeInfo) {
+        *out = RuntimeInfo::default();
+    }
+
+    /// `updateDirtyAtoms()` — default: nothing dirty.
+    fn update_dirty_atoms(&mut self) -> UpdateAtomsResult {
+        UpdateAtomsResult::RuntimeUnchanged
+    }
+
+    /// `getNumNonDirectlySolvedAtoms()` — 0 unless the direct solver is enabled.
+    fn num_non_directly_solved_atoms(&self) -> i32 {
+        0
+    }
+
+    /// `isDirectSolverEnabled()`.
+    fn is_direct_solver_enabled(&self) -> bool {
+        self.num_non_directly_solved_atoms() != 0
+    }
+}
+
+/// `hknpConstraintData::getConstraintInfoUtil` — walk the ordered atom stream
+/// and accumulate the schema/result/temp totals (plus the `extraSchemaSize`
+/// adjustments), mirroring the C++ switch.
+pub fn get_constraint_info_util(
+    atoms: &[Atom],
+    num_non_direct_solved_atoms: i32,
+    out: &mut ConstraintInfo,
+) {
+    use info_base::schema as s;
+
+    out.info.clear();
+    out.extra_schema_size = 0;
+    out.size_of_all_atoms = atoms.iter().map(|a| a.next_offset() as u32).sum();
+    out.info.add_header();
+
+    let direct_enabled = num_non_direct_solved_atoms > 0;
+    // In the C++ a large sentinel stands in for "no early stop" when the direct
+    // solver is off.
+    let limit = if direct_enabled {
+        num_non_direct_solved_atoms as usize
+    } else {
+        usize::MAX
+    };
+
+    let mut count = 0usize;
+    for atom in atoms {
+        if count >= limit {
+            break;
+        }
+
+        match atom {
+            // The atom reports the larger of the simple/stable schema; the
+            // `extraSchemaSize` records the delta so upstream can reserve the
+            // stable size.
+            Atom::BallSocket(bs) => {
+                bs.add_to_constraint_info(&mut out.info);
+                out.extra_schema_size += s::StableBallSocket::SIZEOF
+                    - (3 * s::Bilateral1D::SIZEOF).max(s::StableBallSocket::SIZEOF);
+            }
+            Atom::Lin(lin) => {
+                lin.add_to_constraint_info(&mut out.info);
+                out.extra_schema_size += s::BilateralUserTau1D::SIZEOF - s::Bilateral1D::SIZEOF;
+            }
+            Atom::TwoDAngular(two) => {
+                two.add_to_constraint_info(&mut out.info);
+                out.extra_schema_size += 2 * s::AngularUserTau1D::SIZEOF - 2 * s::Angular1D::SIZEOF;
+            }
+            Atom::Ang(ang) => {
+                ang.add_to_constraint_info(&mut out.info);
+                out.extra_schema_size += ang.num_constrained_axes as i32
+                    * (s::AngularUserTau1D::SIZEOF - s::Angular1D::SIZEOF);
+            }
+            Atom::Pulley(pulley) => {
+                pulley.add_to_constraint_info(&mut out.info);
+                out.extra_schema_size += s::StablePulley::SIZEOF - s::Pulley1D::SIZEOF;
+            }
+            // Pivot/transform/stabilization atoms are modifiers: they carry no
+            // schema of their own (`HK_SKIP_ATOM_BY_TYPE`).
+            Atom::SetLocalTransforms(_)
+            | Atom::SetLocalTranslations(_)
+            | Atom::SetLocalRotations(_)
+            | Atom::SetupStabilization(_) => {}
+            // The bridge is always last and terminates the walk (its 100000
+            // result sentinel must never be aggregated).
+            Atom::Bridge(_) => {
+                count = usize::MAX;
+                continue;
+            }
+            // Every remaining atom reports its totals directly (the 3D-angular,
+            // deformable and stiff-spring extra terms are `X - X == 0` and are
+            // therefore elided here, matching their no-op C++ cases).
+            other => other.add_to_constraint_info(&mut out.info),
+        }
+        count += 1;
+    }
+
+    // If the direct solver covers the tail atoms, reserve its schema on top.
+    if direct_enabled && count < atoms.len() {
+        out.info.size_of_schemas += schema_size(SchemaType::SingleConstraintDirectSolver) as i32;
+        out.info.num_solver_elem_temps +=
+            schema_num_solver_elem_temps(SchemaType::SingleConstraintDirectSolver).unwrap_or(0)
+                as i32;
+    }
+}
+
+/// Shared `makeClone` for pure-value families: return the already-registered
+/// clone when `map` carries one, otherwise clone by value and register it.
+pub fn make_value_clone<C>(cd: &C, mut map: Option<&mut ClonedObjectMap>) -> Arc<dyn ConstraintData>
+where
+    C: ConstraintData + Clone + 'static,
+{
+    let key = cd as *const C as *const () as usize;
+    if let Some(existing) = map.as_ref().and_then(|m| m.constraint_data_map.get(&key)) {
+        return Arc::clone(existing);
+    }
+    let fresh: Arc<dyn ConstraintData> = Arc::new(cd.clone());
+    if let Some(m) = map.as_mut() {
+        m.constraint_data_map.insert(key, Arc::clone(&fresh));
+    }
+    fresh
+}
+
+pub mod ball_and_socket;
+pub mod point_to_plane;
+
+#[cfg(test)]
+mod tests {
+    use super::super::atom::{
+        BallSocketAtom, LinAtom, SetLocalTranslationsAtom, SetupStabilizationAtom,
+    };
+    use super::*;
+    use core::mem::{align_of, size_of};
+
+    #[test]
+    fn constraint_type_discriminants_match_sdk() {
+        assert_eq!(ConstraintType::BallAndSocket as u8, 0);
+        assert_eq!(ConstraintType::Hinge as u8, 1);
+        assert_eq!(ConstraintType::LimitedHinge as u8, 2);
+        assert_eq!(ConstraintType::SixDof as u8, 3);
+        assert_eq!(ConstraintType::Ragdoll as u8, 4);
+        assert_eq!(ConstraintType::Fixed as u8, 5);
+        assert_eq!(ConstraintType::StiffSpring as u8, 6);
+        assert_eq!(ConstraintType::Prismatic as u8, 7);
+        assert_eq!(ConstraintType::Pulley as u8, 8);
+        assert_eq!(ConstraintType::RackAndPinion as u8, 9);
+        assert_eq!(ConstraintType::Rotational as u8, 10);
+        assert_eq!(ConstraintType::PointToPath as u8, 11);
+        assert_eq!(ConstraintType::PointToPlane as u8, 12);
+        assert_eq!(ConstraintType::AngularFriction as u8, 13);
+        assert_eq!(ConstraintType::CogWheel as u8, 14);
+        assert_eq!(ConstraintType::Wheel as u8, 15);
+        assert_eq!(ConstraintType::WheelFriction as u8, 16);
+        assert_eq!(ConstraintType::LinearSlack as u8, 17);
+        assert_eq!(ConstraintType::DeformableFixed as u8, 18);
+        assert_eq!(ConstraintType::Breakable as u8, 19);
+        assert_eq!(ConstraintType::Malleable as u8, 20);
+        assert_eq!(ConstraintType::User0 as u8, 21);
+        assert_eq!(ConstraintType::User15 as u8, 36);
+        assert_eq!(ConstraintType::NumConstraintTypes as u8, 37);
+    }
+
+    #[test]
+    fn solver_results_layout_matches_sdk() {
+        assert_eq!(
+            (size_of::<SolverResults>(), align_of::<SolverResults>()),
+            (8, 4)
+        );
+    }
+
+    #[test]
+    fn util_accumulates_basic_stream() {
+        // Ball-and-socket minimal stream: pivots + stabilization + ball socket.
+        let atoms = [
+            Atom::SetLocalTranslations(SetLocalTranslationsAtom::default()),
+            Atom::SetupStabilization(SetupStabilizationAtom::default()),
+            Atom::BallSocket(BallSocketAtom::default()),
+        ];
+        let mut info = ConstraintInfo::default();
+        get_constraint_info_util(&atoms, 0, &mut info);
+
+        // Header (32) + ball-socket schema (max(3*48,128)=144).
+        assert_eq!(info.info.size_of_schemas, 32 + 144);
+        assert_eq!(info.info.num_solver_results, 3);
+        assert_eq!(info.info.num_solver_elem_temps, 3);
+        // 48 + 32 + 32 == 112 bytes of atoms.
+        assert_eq!(info.size_of_all_atoms, 112);
+        // Stable(128) is smaller than the simple chain it reports; extra is negative.
+        assert_eq!(info.extra_schema_size, 128 - 144);
+    }
+
+    #[test]
+    fn util_applies_lin_extra_schema_size() {
+        let atoms = [Atom::Lin(LinAtom::default())];
+        let mut info = ConstraintInfo::default();
+        get_constraint_info_util(&atoms, 0, &mut info);
+
+        // Header (32) + Lin schema (max(48,64)=64).
+        assert_eq!(info.info.size_of_schemas, 32 + 64);
+        // BilateralUserTau1D(64) exceeds Bilateral1D(48) by 16.
+        assert_eq!(info.extra_schema_size, 64 - 48);
+    }
+}
