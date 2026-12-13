@@ -191,14 +191,18 @@ pub trait ConstraintData {
     /// `setMaximumAngularImpulse()` — default no-op.
     fn set_maximum_angular_impulse(&mut self, _max: f32) {}
 
-    /// `getMaximumLinearImpulse()` — default `HK_REAL_MAX` (documented base
-    /// contract; the `NullFunctions` debug stub returns 0 but is never the
-    /// registered default).
+    /// `getMaximumLinearImpulse()` — default `HK_REAL_MAX`. The SDK docs name
+    /// this as the default contract, but families that don't override the
+    /// function actually inherit the `NullFunctions` release stub (0.0);
+    /// returning `HK_REAL_MAX` is an intentional, documented divergence from
+    /// that stub.
     fn get_maximum_linear_impulse(&self) -> f32 {
         REAL_MAX
     }
 
-    /// `getMaximumAngularImpulse()` — default `HK_REAL_MAX`.
+    /// `getMaximumAngularImpulse()` — default `HK_REAL_MAX` (same
+    /// intentional divergence from the `NullFunctions` 0.0 stub as the
+    /// linear variant above).
     fn get_maximum_angular_impulse(&self) -> f32 {
         REAL_MAX
     }
@@ -414,5 +418,27 @@ mod tests {
         assert_eq!(info.info.size_of_schemas, 32 + 64);
         // BilateralUserTau1D(64) exceeds Bilateral1D(48) by 16.
         assert_eq!(info.extra_schema_size, 64 - 48);
+    }
+
+    #[test]
+    fn util_direct_solver_tail_replaces_skipped_atoms() {
+        let atoms = [
+            Atom::SetLocalTranslations(SetLocalTranslationsAtom::default()),
+            Atom::SetupStabilization(SetupStabilizationAtom::default()),
+            Atom::BallSocket(BallSocketAtom::default()),
+        ];
+        let mut info = ConstraintInfo::default();
+        // The first 2 atoms are solved non-directly; the ball socket is
+        // direct-solved, so its schema is replaced by the direct-solver tail.
+        get_constraint_info_util(&atoms, 2, &mut info);
+
+        // Header (32) + SingleConstraintDirectSolver (320); no ball-socket
+        // schema, results or temps; no ball-socket extra delta either.
+        assert_eq!(info.info.size_of_schemas, 32 + 320);
+        assert_eq!(info.info.num_solver_results, 0);
+        assert_eq!(info.info.num_solver_elem_temps, 6);
+        assert_eq!(info.extra_schema_size, 0);
+        // The atom-stream extent still covers all atoms.
+        assert_eq!(info.size_of_all_atoms, 112);
     }
 }

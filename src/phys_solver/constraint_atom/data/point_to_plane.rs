@@ -10,7 +10,7 @@ use super::{
     CloneMode, ClonedObjectMap, ConstraintData, ConstraintInfo, ConstraintType, RuntimeInfo,
     SolverResults, get_constraint_info_util, make_value_clone,
 };
-use crate::phys_solver::constraint_atom::atom::{Atom, LinAtom, SetLocalTransformsAtom};
+use crate::phys_solver::constraint_atom::atom::{Atom, LinAtom, SetLocalTransformsAtom, Transform};
 
 /// A single linear constraint row.
 pub const SOLVER_RESULT_LIN_0: usize = 0;
@@ -32,9 +32,37 @@ pub struct Runtime {
 }
 
 /// The point-to-plane constraint data.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PointToPlaneConstraintData {
     pub atoms: Atoms,
+}
+
+impl Default for PointToPlaneConstraintData {
+    /// Mirrors the C++ constructor: both local transforms start as identity
+    /// (the atom's own default leaves them zeroed).
+    fn default() -> Self {
+        let transforms = SetLocalTransformsAtom {
+            transform_a: Transform::IDENTITY,
+            transform_b: Transform::IDENTITY,
+            ..SetLocalTransformsAtom::default()
+        };
+        Self {
+            atoms: Atoms {
+                transforms,
+                lin: LinAtom::default(),
+            },
+        }
+    }
+}
+
+impl PointToPlaneConstraintData {
+    /// The ordered atom stream (`getAtoms()`): transforms → lin.
+    fn atom_stream(&self) -> [Atom; 2] {
+        [
+            Atom::SetLocalTransforms(self.atoms.transforms),
+            Atom::Lin(self.atoms.lin),
+        ]
+    }
 }
 
 impl ConstraintData for PointToPlaneConstraintData {
@@ -43,10 +71,7 @@ impl ConstraintData for PointToPlaneConstraintData {
     }
 
     fn get_constraint_info(&self, out: &mut ConstraintInfo) {
-        let atoms = [
-            Atom::SetLocalTransforms(self.atoms.transforms),
-            Atom::Lin(self.atoms.lin),
-        ];
+        let atoms = self.atom_stream();
         get_constraint_info_util(&atoms, self.num_non_directly_solved_atoms(), out);
     }
 
@@ -77,7 +102,26 @@ impl ConstraintData for PointToPlaneConstraintData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phys_solver::constraint_atom::atom::AtomType;
     use core::mem::size_of;
+
+    #[test]
+    fn atom_stream_order_matches_sdk() {
+        let data = PointToPlaneConstraintData::default();
+        // C++ `hknpPointToPlaneConstraintData::Atoms` field order:
+        // transforms → lin.
+        assert_eq!(
+            data.atom_stream().map(|a| a.atom_type()),
+            [AtomType::TypeSetLocalTransforms, AtomType::TypeLin]
+        );
+    }
+
+    #[test]
+    fn default_transforms_are_identity() {
+        let data = PointToPlaneConstraintData::default();
+        assert_eq!(data.atoms.transforms.transform_a, Transform::IDENTITY);
+        assert_eq!(data.atoms.transforms.transform_b, Transform::IDENTITY);
+    }
 
     #[test]
     fn runtime_is_one_solver_result() {

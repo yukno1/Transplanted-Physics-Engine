@@ -59,6 +59,16 @@ impl BallAndSocketConstraintData {
         self.atoms.pivots.translation_a = pivot_a;
         self.atoms.pivots.translation_b = pivot_b;
     }
+
+    /// The ordered atom stream (`getAtoms()`): pivots → stabilization →
+    /// ball socket.
+    fn atom_stream(&self) -> [Atom; 3] {
+        [
+            Atom::SetLocalTranslations(self.atoms.pivots),
+            Atom::SetupStabilization(self.atoms.setup_stabilization),
+            Atom::BallSocket(self.atoms.ball_socket),
+        ]
+    }
 }
 
 impl ConstraintData for BallAndSocketConstraintData {
@@ -67,11 +77,7 @@ impl ConstraintData for BallAndSocketConstraintData {
     }
 
     fn get_constraint_info(&self, out: &mut ConstraintInfo) {
-        let atoms = [
-            Atom::SetLocalTranslations(self.atoms.pivots),
-            Atom::SetupStabilization(self.atoms.setup_stabilization),
-            Atom::BallSocket(self.atoms.ball_socket),
-        ];
+        let atoms = self.atom_stream();
         get_constraint_info_util(&atoms, self.num_non_directly_solved_atoms(), out);
     }
 
@@ -105,7 +111,9 @@ impl ConstraintData for BallAndSocketConstraintData {
     }
 
     fn set_inertia_stabilization_factor(&mut self, factor: f32) -> Result<(), HkResult> {
-        self.atoms.ball_socket.inertia_stabilization_factor = factor;
+        // The C++ atom setter (`hknpBallSocketConstraintAtom::
+        // setInertiaStabilizationFactor`) clamps to [0, 1] before storing.
+        self.atoms.ball_socket.inertia_stabilization_factor = factor.clamp(0.0, 1.0);
         Ok(())
     }
 
@@ -126,7 +134,36 @@ impl ConstraintData for BallAndSocketConstraintData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phys_solver::constraint_atom::atom::AtomType;
     use core::mem::size_of;
+
+    #[test]
+    fn atom_stream_order_matches_sdk() {
+        let data = BallAndSocketConstraintData::default();
+        // C++ `hknpBallAndSocketConstraintData::Atoms` field order:
+        // pivots → setupStabilization → ballSocket.
+        assert_eq!(
+            data.atom_stream().map(|a| a.atom_type()),
+            [
+                AtomType::TypeSetLocalTranslations,
+                AtomType::TypeSetupStabilization,
+                AtomType::TypeBallSocket
+            ]
+        );
+    }
+
+    #[test]
+    fn inertia_stabilization_factor_is_clamped() {
+        let mut data = BallAndSocketConstraintData::default();
+        // The C++ atom setter clamps to [0, 1].
+        data.set_inertia_stabilization_factor(2.5)
+            .expect("ball-and-socket supports stabilization");
+        assert_eq!(data.get_inertia_stabilization_factor(), Some(1.0));
+        data.set_inertia_stabilization_factor(-1.0).unwrap();
+        assert_eq!(data.get_inertia_stabilization_factor(), Some(0.0));
+        data.set_inertia_stabilization_factor(0.25).unwrap();
+        assert_eq!(data.get_inertia_stabilization_factor(), Some(0.25));
+    }
 
     #[test]
     fn runtime_is_three_solver_results() {
