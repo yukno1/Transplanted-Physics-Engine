@@ -16,9 +16,9 @@
 //! * The packed atom stream is [`super::atom::Atom`]; [`get_constraint_info_util`]
 //!   reproduces `hknpConstraintData::getConstraintInfoUtil` including the
 //!   chain/ball-socket/pulley `extraSchemaSize` adjustments.
-//! * `buildJacobian` (P3), `enableDirectSolver`/applied-impulse accessors
-//!   (P4/P7), and the `object_map` motor-dedup half of the clone map (P2d) are
-//!   deliberately not present yet; they slot into the trait in their phase.
+//! * `buildJacobian` (P3) and the `enableDirectSolver`/applied-impulse
+//!   accessors (P4/P7) are deliberately not present yet; they slot into the
+//!   trait in their phase.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,6 +28,7 @@ use crate::base_types::HkResult;
 use super::atom::{Atom, ConstraintAtom, REAL_MAX, Vector4};
 use super::info::SchemaTotals;
 use super::info::{self as info_base};
+use super::motor::ConstraintMotor;
 use super::schema::{SchemaType, schema_num_solver_elem_temps, schema_size};
 
 /// `hknpConstraintData::ConstraintType` — 21 built-in types, 16 user-defined
@@ -141,12 +142,46 @@ pub enum CloneMode {
 
 /// `hknpConstraintDataClonedObjectMap` — dedup across one clone operation.
 ///
-/// The constraint-data half is implemented now; the `object_map` half (motors
-/// and other `hkReferencedObject`s, keyed by `Arc::as_ptr`) is added in P2d
-/// together with the motor module.
+/// `constraint_data_map` mirrors `m_constraintDataMap`; `object_map` mirrors
+/// `m_objectMap` (the referenced objects pointed to by constraint data or
+/// atoms — motors today, the PointToPath curve joins as an additional
+/// object-map variant in P2e). Both are keyed by object address, as the C++
+/// pointer maps are.
 #[derive(Default)]
 pub struct ClonedObjectMap {
     constraint_data_map: HashMap<usize, Arc<dyn ConstraintData>>,
+    object_map: HashMap<usize, ClonedObject>,
+}
+
+/// One entry of the C++ `m_objectMap`: the `hkReferencedObject` kinds the port
+/// needs to dedup. Motors are the only kind so far.
+enum ClonedObject {
+    Motor(Arc<dyn ConstraintMotor>),
+}
+
+impl ClonedObjectMap {
+    /// `m_objectMap` lookup for a motor, keyed by object address.
+    pub fn motor_clone(&self, src: &Arc<dyn ConstraintMotor>) -> Option<Arc<dyn ConstraintMotor>> {
+        match self.object_map.get(&motor_key(src)) {
+            Some(ClonedObject::Motor(motor)) => Some(Arc::clone(motor)),
+            None => None,
+        }
+    }
+
+    /// Register a motor clone in `m_objectMap`.
+    pub fn insert_motor_clone(
+        &mut self,
+        src: &Arc<dyn ConstraintMotor>,
+        clone: Arc<dyn ConstraintMotor>,
+    ) {
+        self.object_map
+            .insert(motor_key(src), ClonedObject::Motor(clone));
+    }
+}
+
+/// Address identity of a motor, matching the C++ `&src` map key.
+fn motor_key(src: &Arc<dyn ConstraintMotor>) -> usize {
+    Arc::as_ptr(src) as *const () as usize
 }
 
 /// `hknpSolverResults` — one scalar impulse result slot (8 bytes, align 4).
