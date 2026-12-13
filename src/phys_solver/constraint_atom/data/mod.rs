@@ -340,8 +340,15 @@ where
     fresh
 }
 
+pub mod angular_friction;
 pub mod ball_and_socket;
+pub mod cog_wheel;
+pub mod deformable_fixed;
+pub mod fixed;
+pub mod hinge;
 pub mod point_to_plane;
+pub mod rotational;
+pub mod stiff_spring;
 
 #[cfg(test)]
 mod tests {

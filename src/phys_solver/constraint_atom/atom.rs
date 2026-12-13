@@ -115,6 +115,45 @@ impl RotationMatrix3 {
             w: 0.0,
         },
     };
+
+    /// `hkRotation::isOrthonormal(epsilon)` — deviation < epsilon, where the
+    /// deviation is the max of `|col·col − 1| / 2` over the three columns and
+    /// the largest abs component of `col0 × col1 − col2` and
+    /// `col1 × col2 − col0`. Only the xyz lanes participate.
+    pub fn is_orthonormal(&self, epsilon: f32) -> bool {
+        let dev_col = |v: &Vector4| {
+            let len_sq = v.x * v.x + v.y * v.y + v.z * v.z;
+            (len_sq - 1.0).abs() * 0.5
+        };
+        let mut dev = dev_col(&self.col0)
+            .max(dev_col(&self.col1))
+            .max(dev_col(&self.col2));
+
+        let cross = |a: &Vector4, b: &Vector4| Vector4 {
+            x: a.y * b.z - a.z * b.y,
+            y: a.z * b.x - a.x * b.z,
+            z: a.x * b.y - a.y * b.x,
+            w: 0.0,
+        };
+        let c01 = cross(&self.col0, &self.col1);
+        let d01 = Vector4 {
+            x: (c01.x - self.col2.x).abs(),
+            y: (c01.y - self.col2.y).abs(),
+            z: (c01.z - self.col2.z).abs(),
+            w: 0.0,
+        };
+        let c12 = cross(&self.col1, &self.col2);
+        let d12 = Vector4 {
+            x: (c12.x - self.col0.x).abs(),
+            y: (c12.y - self.col0.y).abs(),
+            z: (c12.z - self.col0.z).abs(),
+            w: 0.0,
+        };
+        dev = dev
+            .max(d01.x.max(d01.y).max(d01.z))
+            .max(d12.x.max(d12.y).max(d12.z));
+        dev < epsilon
+    }
 }
 
 /// `hkTransform` layout: rotation matrix plus translation, 64 bytes.
@@ -1529,6 +1568,35 @@ mod tests {
         assert_eq!(next_multiple_of_16(1), 16);
         assert_eq!(next_multiple_of_16(16), 16);
         assert_eq!(next_multiple_of_16(17), 32);
+    }
+
+    #[test]
+    fn rotation_is_orthonormal_matches_sdk() {
+        // The SDK default epsilon is 1e-5.
+        assert!(RotationMatrix3::IDENTITY.is_orthonormal(1e-5));
+
+        // Zeroed columns: |0 − 1|/2 = 0.5 ≥ epsilon.
+        let zeroed = RotationMatrix3 {
+            col0: Vector4::ZERO,
+            col1: Vector4::ZERO,
+            col2: Vector4::ZERO,
+        };
+        assert!(!zeroed.is_orthonormal(1e-5));
+
+        // Scaled column: |4 − 1|/2 = 1.5.
+        let mut scaled = RotationMatrix3::IDENTITY;
+        scaled.col0.x = 2.0;
+        assert!(!scaled.is_orthonormal(1e-5));
+
+        // Non-orthogonal columns: col1 tilted into col0's direction.
+        let mut skewed = RotationMatrix3::IDENTITY;
+        skewed.col1.x = 0.5;
+        assert!(!skewed.is_orthonormal(1e-5));
+
+        // The w lanes do not participate.
+        let mut w_perturbed = RotationMatrix3::IDENTITY;
+        w_perturbed.col0.w = 5.0;
+        assert!(w_perturbed.is_orthonormal(1e-5));
     }
 
     #[test]
