@@ -308,6 +308,34 @@ pub trait ConstraintAtom: Sized {
     }
 }
 
+/// `hkVector4UtilImpl<hkFloat32>::toRange(v, radius, diameter, diameterReciprocal, k)`
+/// — reduce `v` into `[-radius, radius]` by whole `diameter` steps,
+/// accumulating the step count in `k` (the C++ takes `k` by reference and
+/// zeroes it on entry).
+fn to_range(v: f32, radius: f32, k: &mut f32) -> f32 {
+    *k = 0.0;
+    let diameter = radius + radius;
+    let inv_diameter = 1.0 / diameter;
+    let mut cv = v;
+    loop {
+        // The C++ debug-builds assert `cvc.isOk() && cv.isOk()` here
+        // ("NaN detected, this will cause an infinite loop"); release builds
+        // hang on NaN/inf, and so does this port.
+        debug_assert!(
+            cv.is_finite(),
+            "NaN detected, this will cause an infinite loop"
+        );
+        let kf = ((cv + radius) * inv_diameter).floor();
+        cv -= kf * diameter;
+        *k += kf;
+        // The C++ clamps into a temporary and loops until `cv` already is
+        // clamped; the clamp is never written back.
+        if cv.clamp(-radius, radius) == cv {
+            return cv;
+        }
+    }
+}
+
 // Common 16-byte atom preamble, reproduced verbatim in every struct below:
 // `hknpConstraintAtom` is `HK_CLASSALIGN(struct, HK_REAL_ALIGNMENT)` with only
 // `m_type`, so the base sub-object occupies 16 bytes and each derived member
@@ -916,6 +944,49 @@ impl Default for TwistLimitAtom {
     }
 }
 
+impl TwistLimitAtom {
+    /// `setLimits(minAngleIn, maxAngleIn)` — normalises the range so that
+    /// `min <= max` and `[min, max]` intersects `[-pi, pi]`, shifting both
+    /// bounds by whole turns when needed. Returns whether the stored values
+    /// changed (the C++ returns the same flag).
+    pub fn set_limits(&mut self, min_angle_in: f32, max_angle_in: f32) -> bool {
+        let mut min_angle = min_angle_in;
+        let mut max_angle = max_angle_in;
+        if min_angle > max_angle {
+            core::mem::swap(&mut min_angle, &mut max_angle);
+        }
+
+        // `toRange` only fires when a bound sits outside [-pi, pi]; the C++ discards
+        // its return value and only keeps the whole-turn count `k`, which is
+        // then subtracted from both original bounds.
+        let mut k = 0.0_f32;
+        if min_angle > REAL_PI {
+            to_range(min_angle, REAL_PI, &mut k);
+        } else if max_angle < -REAL_PI {
+            to_range(max_angle, REAL_PI, &mut k);
+        }
+
+        let shift = (REAL_PI + REAL_PI) * k;
+        min_angle -= shift;
+        max_angle -= shift;
+
+        let changed = min_angle != self.min_angle || max_angle != self.max_angle;
+        self.min_angle = min_angle;
+        self.max_angle = max_angle;
+        changed
+    }
+
+    /// `getMinLimit()`.
+    pub fn get_min_limit(&self) -> f32 {
+        self.min_angle
+    }
+
+    /// `getMaxLimit()`.
+    pub fn get_max_limit(&self) -> f32 {
+        self.max_angle
+    }
+}
+
 impl ConstraintAtom for TwistLimitAtom {
     fn atom_type(&self) -> AtomType {
         AtomType::TypeTwistLimit
@@ -964,6 +1035,67 @@ impl Default for ConeLimitAtom {
             tan_min_angle: 0.0,
             tan_max_angle: 0.0,
         }
+    }
+}
+
+impl ConeLimitAtom {
+    /// `getInvCosAngleThreshold()` — the reciprocal-cosine cutoff above which
+    /// `hknpJacobianConeLimitSchema::calculateError()` switches to the
+    /// square-root estimate.
+    pub const INV_COS_ANGLE_THRESHOLD: f32 = 1.0 / 0.9;
+
+    /// `setMinAngle(minAngle)` — also refreshes the estimate coefficients.
+    /// A non-positive minimum disables the limit (large negative error).
+    pub fn set_min_angle(&mut self, min_angle: f32) {
+        self.min_angle = min_angle;
+        if min_angle > 0.0 {
+            let (inv_cos, tan) = Self::calculate_estimate_coefficients(min_angle);
+            self.inv_cos_min_angle = inv_cos;
+            self.tan_min_angle = tan;
+        } else {
+            self.inv_cos_min_angle = Self::INV_COS_ANGLE_THRESHOLD + 1.0;
+            self.tan_min_angle = -REAL_HIGH;
+        }
+    }
+
+    /// `setMaxAngle(maxAngle)` — also refreshes the estimate coefficients.
+    /// An angle of at least pi disables the limit.
+    pub fn set_max_angle(&mut self, max_angle: f32) {
+        self.max_angle = max_angle;
+        if max_angle < REAL_PI {
+            let (inv_cos, tan) = Self::calculate_estimate_coefficients(max_angle);
+            self.inv_cos_max_angle = inv_cos;
+            self.tan_max_angle = tan;
+        } else {
+            self.inv_cos_max_angle = Self::INV_COS_ANGLE_THRESHOLD + 1.0;
+            self.tan_max_angle = REAL_HIGH;
+        }
+    }
+
+    /// `getMinAngle()`.
+    pub fn get_min_angle(&self) -> f32 {
+        self.min_angle
+    }
+
+    /// `getMaxAngle()`.
+    pub fn get_max_angle(&self) -> f32 {
+        self.max_angle
+    }
+
+    /// `calculateEstimateCoefficients(limit, invCosOut, tanOut)` — nudges the
+    /// limit away from pi/2 (where `acos'` blows up) before deriving
+    /// `1/cos(limit)` and `tan(limit)`.
+    fn calculate_estimate_coefficients(limit: f32) -> (f32, f32) {
+        const MARGIN: f32 = 3e-2;
+        let half_pi = REAL_PI / 2.0;
+        let mut diff = (limit - half_pi).abs();
+        diff = diff.max(MARGIN);
+        diff = if limit > half_pi { diff } else { -diff };
+        let limit = half_pi + diff;
+
+        let inv_cos = 1.0 / limit.cos();
+        let tan = limit.sin() * inv_cos;
+        (inv_cos, tan)
     }
 }
 
@@ -1156,6 +1288,22 @@ impl Default for RagdollMotorAtom {
             },
             motors: [PtrSlot::default(); 3],
         }
+    }
+}
+
+impl RagdollMotorAtom {
+    /// `enableSLERPMode(enable = true)`.
+    pub fn enable_slerp_mode(&mut self, enable: bool) {
+        self.ragdoll_motor_mode = if enable {
+            RagdollMotorMode::Slerp3d
+        } else {
+            RagdollMotorMode::Orthogonal3d
+        };
+    }
+
+    /// `isSLERPModeEnabled()`.
+    pub fn is_slerp_mode_enabled(&self) -> bool {
+        self.ragdoll_motor_mode == RagdollMotorMode::Slerp3d
     }
 }
 

@@ -438,6 +438,7 @@ pub mod point_to_plane;
 pub mod prismatic;
 pub mod pulley;
 pub mod rack_and_pinion;
+pub mod ragdoll;
 pub mod rotational;
 pub mod stiff_spring;
 pub mod wheel;
