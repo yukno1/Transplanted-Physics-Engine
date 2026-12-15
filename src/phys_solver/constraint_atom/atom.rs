@@ -273,6 +273,23 @@ impl Default for AtomStiffness {
     }
 }
 
+impl AtomStiffness {
+    /// `setTauAndDampingFactors(tauFactor, dampingFactor)` — also selects the
+    /// tau/damping interpretation (the C++ debug-warns outside [−0.001, 1.001]).
+    pub fn set_tau_and_damping_factors(&mut self, tau_factor: f32, damping_factor: f32) {
+        self.kind = StiffnessKind::TauDampingFactors;
+        self.strength = tau_factor;
+        self.damping = damping_factor;
+    }
+
+    /// `getTauAndDampingFactors(tauFactorOut, dampingFactorOut)` — returns
+    /// `(tau, damping)`. The C++ only debug-warns when the kind is not
+    /// tau/damping; it still returns the two fields, as this does.
+    pub fn tau_and_damping_factors(&self) -> (f32, f32) {
+        (self.strength, self.damping)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Common atom interface (`hknpConstraintAtom` base methods)
 // ---------------------------------------------------------------------------

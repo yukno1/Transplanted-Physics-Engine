@@ -194,6 +194,13 @@ pub struct SolverResults {
     pub internal_solver_data: f32,
 }
 
+impl SolverResults {
+    /// `hknpSolverResults::init()` — zero both fields.
+    pub fn init(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// The interface shared by all 21 families (`hknpConstraintData`).
 ///
 /// Defaults reproduce the C++ `hknpConstraintData` base / `NullFunctions`
@@ -375,15 +382,66 @@ where
     fresh
 }
 
+/// Shared `makeClone` scaffolding for families whose clone needs a fix-up
+/// (motor rebinding, shallow-vs-deep copying and the like): dedup by source
+/// address, clone by value, let `adjust` rewrite the clone, then register it.
+///
+/// The C++ registers the clone in `m_constraintDataMap` *before* fixing up the
+/// motor pointer; here the registration happens after `adjust` (the clone is
+/// only wrapped in an `Arc` once it is final). The difference is observable
+/// only if `adjust` re-enters constraint-data cloning for the same source, so
+/// `adjust` must not do that.
+pub fn make_clone_adjusted<C, F>(
+    cd: &C,
+    mut map: Option<&mut ClonedObjectMap>,
+    adjust: F,
+) -> Arc<dyn ConstraintData>
+where
+    C: ConstraintData + Clone + 'static,
+    F: FnOnce(&mut C, Option<&mut ClonedObjectMap>),
+{
+    let key = cd as *const C as *const () as usize;
+    if let Some(existing) = map.as_ref().and_then(|m| m.constraint_data_map.get(&key)) {
+        return Arc::clone(existing);
+    }
+    let mut fresh = cd.clone();
+    adjust(&mut fresh, map.as_deref_mut());
+    let fresh: Arc<dyn ConstraintData> = Arc::new(fresh);
+    if let Some(m) = map {
+        m.constraint_data_map.insert(key, Arc::clone(&fresh));
+    }
+    fresh
+}
+
+/// Pointer-identity comparison for optional motor handles — the C++ compares
+/// the raw pointers (`getMotor() == other.getMotor()`).
+pub fn motors_eq(
+    a: &Option<Arc<dyn ConstraintMotor>>,
+    b: &Option<Arc<dyn ConstraintMotor>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
 pub mod angular_friction;
 pub mod ball_and_socket;
+pub mod clearance;
 pub mod cog_wheel;
 pub mod deformable_fixed;
 pub mod fixed;
 pub mod hinge;
+pub mod limited_hinge;
 pub mod point_to_plane;
+pub mod prismatic;
+pub mod pulley;
+pub mod rack_and_pinion;
 pub mod rotational;
 pub mod stiff_spring;
+pub mod wheel;
+pub mod wheel_friction;
 
 #[cfg(test)]
 mod tests {
