@@ -31,6 +31,8 @@ use super::info::{self as info_base};
 use super::motor::ConstraintMotor;
 use super::schema::{SchemaType, schema_num_solver_elem_temps, schema_size};
 
+use self::parametric_curve::ParametricCurve;
+
 /// `hknpConstraintData::ConstraintType` — 21 built-in types, 16 user-defined
 /// slots, and the count.
 ///
@@ -143,10 +145,9 @@ pub enum CloneMode {
 /// `hknpConstraintDataClonedObjectMap` — dedup across one clone operation.
 ///
 /// `constraint_data_map` mirrors `m_constraintDataMap`; `object_map` mirrors
-/// `m_objectMap` (the referenced objects pointed to by constraint data or
-/// atoms — motors today, the PointToPath curve joins as an additional
-/// object-map variant in P2e). Both are keyed by object address, as the C++
-/// pointer maps are.
+/// `m_objectMap` (the `hkReferencedObject`s a constraint data points to —
+/// motors, plus the PointToPath curve). Both are keyed by object address, as
+/// the C++ pointer maps are.
 #[derive(Default)]
 pub struct ClonedObjectMap {
     constraint_data_map: HashMap<usize, Arc<dyn ConstraintData>>,
@@ -154,9 +155,10 @@ pub struct ClonedObjectMap {
 }
 
 /// One entry of the C++ `m_objectMap`: the `hkReferencedObject` kinds the port
-/// needs to dedup. Motors are the only kind so far.
+/// needs to dedup.
 enum ClonedObject {
     Motor(Arc<dyn ConstraintMotor>),
+    Curve(Arc<dyn ParametricCurve>),
 }
 
 impl ClonedObjectMap {
@@ -164,7 +166,7 @@ impl ClonedObjectMap {
     pub fn motor_clone(&self, src: &Arc<dyn ConstraintMotor>) -> Option<Arc<dyn ConstraintMotor>> {
         match self.object_map.get(&motor_key(src)) {
             Some(ClonedObject::Motor(motor)) => Some(Arc::clone(motor)),
-            None => None,
+            _ => None,
         }
     }
 
@@ -177,10 +179,39 @@ impl ClonedObjectMap {
         self.object_map
             .insert(motor_key(src), ClonedObject::Motor(clone));
     }
+
+    /// `m_objectMap` lookup for a parametric curve, keyed by object address.
+    pub fn curve_clone(&self, src: &Arc<dyn ParametricCurve>) -> Option<Arc<dyn ParametricCurve>> {
+        match self.object_map.get(&curve_key(src)) {
+            Some(ClonedObject::Curve(curve)) => Some(Arc::clone(curve)),
+            _ => None,
+        }
+    }
+
+    /// Register a curve clone in `m_objectMap`.
+    pub fn insert_curve_clone(
+        &mut self,
+        src: &Arc<dyn ParametricCurve>,
+        clone: Arc<dyn ParametricCurve>,
+    ) {
+        self.object_map
+            .insert(curve_key(src), ClonedObject::Curve(clone));
+    }
+
+    /// Number of `m_objectMap` entries — test support for dedup assertions.
+    #[cfg(test)]
+    pub(crate) fn object_map_len(&self) -> usize {
+        self.object_map.len()
+    }
 }
 
 /// Address identity of a motor, matching the C++ `&src` map key.
 fn motor_key(src: &Arc<dyn ConstraintMotor>) -> usize {
+    Arc::as_ptr(src) as *const () as usize
+}
+
+/// Address identity of a curve, matching the C++ `&src` map key.
+fn curve_key(src: &Arc<dyn ParametricCurve>) -> usize {
     Arc::as_ptr(src) as *const () as usize
 }
 
@@ -434,6 +465,8 @@ pub mod deformable_fixed;
 pub mod fixed;
 pub mod hinge;
 pub mod limited_hinge;
+pub mod parametric_curve;
+pub mod point_to_path;
 pub mod point_to_plane;
 pub mod prismatic;
 pub mod pulley;
