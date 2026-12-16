@@ -234,11 +234,14 @@ impl SolverResults {
 
 /// The interface shared by all 21 families (`hknpConstraintData`).
 ///
+/// `Debug` is a supertrait (as on [`ConstraintMotor`]) so owned
+/// `Arc<dyn ConstraintData>` handles can be formatted by the wrapper families.
+///
 /// Defaults reproduce the C++ `hknpConstraintData` base / `NullFunctions`
 /// semantics; families override the methods that have real behaviour. The
 /// C++-registerable functions that do not exist yet below (`buildJacobian`,
 /// `enableDirectSolver`, applied-impulse accessors) are added in P3/P4/P7.
-pub trait ConstraintData {
+pub trait ConstraintData: core::fmt::Debug {
     /// `getType()`.
     fn constraint_type(&self) -> ConstraintType;
 
@@ -476,6 +479,7 @@ pub mod rotational;
 pub mod stiff_spring;
 pub mod wheel;
 pub mod wheel_friction;
+pub mod wrapper;
 
 #[cfg(test)]
 mod tests {
