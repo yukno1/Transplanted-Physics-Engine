@@ -1,12 +1,42 @@
 //! "Stable" (in-place solver) schemas and the deformable/elliptical schemas.
 //!
-//! Ports the struct layouts from `hknpStableSchemas.h`. The `.inl` init/solve
-//! math (matrix products, quaternion pivots, error estimates) belongs to **P3**
-//! (`atom → schema` build); this phase ships layout, type encoding and the
-//! trivial field setters. See [`crate::phys_solver::constraint_atom::schema`].
+//! Ports the struct layouts from `hknpStableSchemas.h` and the arm/error
+//! helpers from `hknpStableSchemas.inl`. The per-family `build…` entry points
+//! that fill these live in [`crate::phys_solver::constraint_atom::build`];
+//! the deformable/elliptical *solve* math (matrix products, error estimates)
+//! still belongs to P4. See [`crate::phys_solver::constraint_atom::schema`].
 
 use super::{JacobianSchema, SchemaType};
 use crate::phys_solver::constraint_atom::atom::{Quaternion, Vector4};
+
+/// `HK_QUADREAL_EPS` (2⁻²³).
+const EPS: f32 = f32::EPSILON;
+/// `HK_QUADREAL_EPS_SQRD` (2⁻⁴⁶).
+const EPS_SQRD: f32 = f32::EPSILON * f32::EPSILON;
+/// `HK_QUADREAL_1000` — the fallback direction for a zero-length arm.
+const BACKUP: f32 = 1000.0;
+
+/// `setArms` shared tail: `v / |v|` with the length in `w`, or `BACKUP` (and a
+/// zero length) when the squared length is not `> eps_sqrd`.
+fn normalized_arm(v: Vector4, eps_sqrd: f32) -> Vector4 {
+    let len_sq = v.x * v.x + v.y * v.y + v.z * v.z;
+    if len_sq > eps_sqrd {
+        let inv_len = 1.0 / len_sq.sqrt();
+        Vector4 {
+            x: v.x * inv_len,
+            y: v.y * inv_len,
+            z: v.z * inv_len,
+            w: len_sq * inv_len,
+        }
+    } else {
+        Vector4 {
+            x: BACKUP,
+            y: BACKUP,
+            z: BACKUP,
+            w: 0.0,
+        }
+    }
+}
 
 /// `hknpStableBallSocketSchema` — in-place ball-and-socket, 128 bytes.
 #[repr(C, align(16))]
@@ -52,10 +82,34 @@ impl StableBallSocketSchema {
         self.max_linear_impulse = max_lin_impulse;
     }
 
-    /// `setArms(vArmA, vArmB)`.
+    /// `setArms(vArmA, vArmB)` — normalizes both arms and keeps their lengths
+    /// in the `w` lane. An arm whose squared length is not `> EPS_SQRD` falls
+    /// back to `(1000, 1000, 1000)` with a zero length.
     pub fn set_arms(&mut self, arm_a: Vector4, arm_b: Vector4) {
-        self.arm_vec_a = arm_a;
-        self.arm_vec_b = arm_b;
+        self.arm_vec_a = normalized_arm(arm_a, EPS_SQRD);
+        self.arm_vec_b = normalized_arm(arm_b, EPS_SQRD);
+    }
+
+    /// `getArmLengthA()` — the `w` lane of the normalized arm.
+    pub fn arm_length_a(&self) -> f32 {
+        self.arm_vec_a.w
+    }
+
+    /// `getArmLengthB()`.
+    pub fn arm_length_b(&self) -> f32 {
+        self.arm_vec_b.w
+    }
+
+    /// `setCurrentError(newError)` — xyz only; the `w` lane keeps the damping.
+    pub fn set_current_error(&mut self, new_error: Vector4) {
+        self.current_error.x = new_error.x;
+        self.current_error.y = new_error.y;
+        self.current_error.z = new_error.z;
+    }
+
+    /// `setDamping(damping)` — the `w` lane of `current_error`.
+    pub fn set_damping(&mut self, damping: f32) {
+        self.current_error.w = damping;
     }
 }
 
@@ -151,14 +205,72 @@ impl StableStiffSpringSchema {
         self.set_type(SchemaType::StableStiffSpring);
     }
 
+    /// `setArms(vArmA, vArmB)` — as the ball-socket variant, but the length
+    /// (not its square) is the `w` lane and the zero test uses `EPS`.
     pub fn set_arms(&mut self, arm_a: Vector4, arm_b: Vector4) {
-        self.arm_vec_a = arm_a;
-        self.arm_vec_b = arm_b;
+        self.arm_vec_a = normalized_arm(arm_a, EPS * EPS);
+        self.arm_vec_b = normalized_arm(arm_b, EPS * EPS);
+    }
+
+    /// `getArmLengthA()` — the `w` lane of the normalized arm.
+    pub fn arm_length_a(&self) -> f32 {
+        self.arm_vec_a.w
+    }
+
+    /// `getArmLengthB()`.
+    pub fn arm_length_b(&self) -> f32 {
+        self.arm_vec_b.w
     }
 
     /// `setErp(erp)` — stored in `data0.w`.
     pub fn set_erp(&mut self, erp: f32) {
         self.data0.w = erp;
+    }
+
+    /// `setRestLenghts(minLength, maxLength)` — `data0.yz`.
+    pub fn set_rest_lengths(&mut self, min_length: f32, max_length: f32) {
+        self.data0.y = min_length;
+        self.data0.z = max_length;
+    }
+
+    /// `computeNewPivotAandVectorIfAxisGiven` — projects `future_pivot_a` onto
+    /// the plane through the origin normal to the cylinder axis, then returns
+    /// the corrected `(distance_vec_ab, future_arm_a_in_w)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_new_pivot_a_and_vector_if_axis_given(
+        &self,
+        core_q_world_a: Quaternion,
+        com_a: Vector4,
+        future_pivot_a: Vector4,
+        future_pivot_b: Vector4,
+        pivot_axis_in_a_for_cylinder_limit: Vector4,
+        distance_vec_ab: Vector4,
+    ) -> (Vector4, Vector4) {
+        let axis_in_world =
+            super::builder::rotate_quat(core_q_world_a, pivot_axis_in_a_for_cylinder_limit);
+        let length_bpa = distance_vec_ab.x * axis_in_world.x
+            + distance_vec_ab.y * axis_in_world.y
+            + distance_vec_ab.z * axis_in_world.z;
+
+        let new_pivot_a = Vector4 {
+            x: future_pivot_a.x - length_bpa * axis_in_world.x,
+            y: future_pivot_a.y - length_bpa * axis_in_world.y,
+            z: future_pivot_a.z - length_bpa * axis_in_world.z,
+            w: future_pivot_a.w,
+        };
+        let arm_a_in_w = Vector4 {
+            x: new_pivot_a.x - com_a.x,
+            y: new_pivot_a.y - com_a.y,
+            z: new_pivot_a.z - com_a.z,
+            w: new_pivot_a.w,
+        };
+        let new_distance = Vector4 {
+            x: new_pivot_a.x - future_pivot_b.x,
+            y: new_pivot_a.y - future_pivot_b.y,
+            z: new_pivot_a.z - future_pivot_b.z,
+            w: distance_vec_ab.w,
+        };
+        (new_distance, arm_a_in_w)
     }
 }
 
@@ -489,5 +601,95 @@ mod tests {
         assert_eq!(p.fixed_pivot_b_diff_a_in_world.w, 0.9);
         assert_eq!(p.local_arm_a.w, 3.0);
         assert_eq!(p.local_arm_b.w, -0.1);
+    }
+
+    #[test]
+    fn ball_socket_arms_normalize_and_keep_their_lengths() {
+        let mut s = StableBallSocketSchema::default();
+        s.set_arms(
+            Vector4 {
+                x: 0.0,
+                y: 3.0,
+                z: 0.0,
+                w: 9.0,
+            },
+            Vector4 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 0.0,
+            },
+        );
+        assert_eq!(s.arm_length_a(), 3.0);
+        assert_eq!(s.arm_vec_a.y, 1.0);
+        // A zero arm falls back to (1000,1000,1000) with a zero length.
+        assert_eq!(s.arm_length_b(), 0.0);
+        assert_eq!(s.arm_vec_b.x, BACKUP);
+
+        // The error setter keeps the damping in `w`.
+        s.set_current_error(Vector4 {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+            w: 7.0,
+        });
+        s.set_damping(0.5);
+        assert_eq!(s.current_error.w, 0.5);
+        assert_eq!(
+            (s.current_error.x, s.current_error.y, s.current_error.z),
+            (1.0, 2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn cylinder_axis_projection_flattens_the_pivot() {
+        let mut s = StableStiffSpringSchema::default();
+        s.set_rest_lengths(1.0, 4.0);
+        assert_eq!((s.data0.y, s.data0.z), (1.0, 4.0));
+        s.set_erp(0.25);
+        assert_eq!(s.data0.w, 0.25);
+
+        // A 90° rotation about Z maps the local +x axis to world +y.
+        let q = Quaternion {
+            x: 0.0,
+            y: 0.0,
+            z: core::f32::consts::FRAC_1_SQRT_2,
+            w: core::f32::consts::FRAC_1_SQRT_2,
+        };
+        let axis_in_a = Vector4 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0,
+        };
+        let pivot_b = Vector4 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0,
+        };
+        let pivot_a = Vector4 {
+            x: 1.0,
+            y: 1.0,
+            z: 0.0,
+            w: 0.0,
+        };
+        let (distance, arm_a) = s.compute_new_pivot_a_and_vector_if_axis_given(
+            q,
+            Vector4::ZERO,
+            pivot_a,
+            pivot_b,
+            axis_in_a,
+            Vector4 {
+                x: 1.0,
+                y: 1.0,
+                z: 0.0,
+                w: 0.0,
+            },
+        );
+        // The axis is world +y, so one unit of y is removed: pivot (1,1,0)
+        // becomes (1,0,0), and the arm (comA = 0) is the same vector.
+        assert!((distance.x - 1.0).abs() < 1e-6 && distance.y.abs() < 1e-6);
+        assert!((arm_a.x - 1.0).abs() < 1e-6 && arm_a.y.abs() < 1e-6);
     }
 }

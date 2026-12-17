@@ -298,6 +298,34 @@ impl AtomStiffness {
     pub fn tau_and_damping_factors(&self) -> (f32, f32) {
         (self.strength, self.damping)
     }
+
+    /// `getConvertedTauDampingValues(solverTau, solverDamping, effectiveMass,
+    /// subStepDeltaTime)` — the `(tau, damping)` the solver actually uses.
+    ///
+    /// A spring/damper pair is converted through the effective mass (with
+    /// `HK_DIV_SET_ZERO`, so a zero mass gives a zero inverse) and clamped to
+    /// `[0, 1]`; tau/damping factors are just scaled by the solver values.
+    pub fn converted_tau_damping_values(
+        &self,
+        solver_tau: f32,
+        solver_damping: f32,
+        effective_mass: f32,
+        sub_step_delta_time: f32,
+    ) -> (f32, f32) {
+        if self.kind == StiffnessKind::SpringDamper {
+            let inv_eff_mass = if effective_mass == 0.0 {
+                0.0
+            } else {
+                1.0 / effective_mass
+            };
+            let dt = sub_step_delta_time;
+            let tau = (inv_eff_mass * (self.strength * dt * dt)).clamp(0.0, 1.0);
+            let damping = (inv_eff_mass * (self.damping * dt)).clamp(0.0, 1.0);
+            (tau, damping)
+        } else {
+            (solver_tau * self.strength, solver_damping * self.damping)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1863,6 +1891,36 @@ mod tests {
         assert_eq!(next_multiple_of_16(1), 16);
         assert_eq!(next_multiple_of_16(16), 16);
         assert_eq!(next_multiple_of_16(17), 32);
+    }
+
+    #[test]
+    fn converted_tau_damping_scales_factors() {
+        let s = AtomStiffness::default();
+        assert_eq!(
+            s.converted_tau_damping_values(0.8, 0.9, 4.0, 1.0 / 60.0),
+            (0.8, 0.9)
+        );
+    }
+
+    #[test]
+    fn converted_tau_damping_clamps_spring_damper() {
+        let s = AtomStiffness {
+            kind: StiffnessKind::SpringDamper,
+            strength: 1.0e6,
+            damping: 1.0e6,
+            ..AtomStiffness::default()
+        };
+        // invEffMass = 1/4, dt = 1/60 => both far above 1, so both clamp.
+        assert_eq!(
+            s.converted_tau_damping_values(0.8, 0.9, 4.0, 1.0 / 60.0),
+            (1.0, 1.0)
+        );
+
+        // A zero effective mass gives a zero inverse (HK_DIV_SET_ZERO).
+        assert_eq!(
+            s.converted_tau_damping_values(0.8, 0.9, 0.0, 1.0 / 60.0),
+            (0.0, 0.0)
+        );
     }
 
     #[test]

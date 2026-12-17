@@ -395,6 +395,7 @@ mod tests {
             angular_velocity: Vec4::ZERO,
             com: Vec4::ZERO,
             core_from_world: Mat3::IDENTITY,
+            core_q_world: crate::phys_solver::constraint_atom::atom::Quaternion::IDENTITY,
         }
     }
 

@@ -261,7 +261,7 @@ pub use angular::{
 pub use bilateral::{Bilateral1DSchema, BilateralUserTau1DSchema};
 pub use builder::{
     build_angular_jacobian, build_linear_and_rhs, build_linear_and_rhs_for_screw,
-    build_linear_jacobian, build_linear_jacobian_two_pivots, get_inv_jac01,
+    build_linear_jacobian, build_linear_jacobian_two_pivots, get_inv_jac01, rotate_quat,
 };
 pub use element::{
     Double2BilJacobian, OneLinTwoAngJacobian, Triple2Bil1AngJacobian, TwoAngJacobian,

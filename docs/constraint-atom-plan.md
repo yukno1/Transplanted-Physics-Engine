@@ -225,7 +225,7 @@ P3 分 7 片独立交付；每片 = 一个 `build/*` 文件 + 它需要的 `sche
 | 片 | schema 类别 | 解锁的家族级构建 |
 |---|---|---|
 | P3a 基座 ✅ | `element.rs` diag/non-diag 与 SDK 加序；共享 builder（`buildLinearJacobianTwoPivots`/`buildAngularJacobian`/screw）；atom↔`base_math` 转换；schema 流容器 | 无（后续片地基） |
-| P3b linear + 稳定基础 | 4/5/6/7/8 + 17 StableBallSocket + 18 StableStiffSpring；同时补 `build/mod.rs` 顶层分派 + `build/dispatch.rs` 原子遍历（P3a 未做，第一个能构建的家族在 P3b） | PointToPlane、StiffSpring、BallSocket |
+| P3b linear + 稳定基础 ✅ | `build/dispatch.rs` 原子遍历 + `build/lin.rs`（4/5/6） + `build/stable.rs`（17/18）；schema 7 LinearLimits1D / 8 Friction1D 的 *builder* 待 P3c/P3f 随家族落地（schema 本体已在 P1b） | PointToPlane、StiffSpring、BallSocket |
 | P3c angular | 11/12/13/14/23 | Hinge（无 limit/motor）、Fixed、Rotational、AngularFriction |
 | P3d limits + deformable | 30 ConeLimit（补 `stubs.rs` 的 `initConeLimit`）、26 EllipticalLimit、24/25 Deformable*3D | DeformableFixed |
 | P3e motors | 9/15/16 + RagdollMotor SLERP 分支 + 补 `hknp3dAngularMotorSolverInfo`（P2 漏项） | LimitedHinge、Prismatic、powered Ragdoll |
@@ -347,6 +347,7 @@ CI 未配置，全部本地执行；失败先在主干复跑归因。
 已落地（2026-12-17）：
 
 10. **P3a 完成**：`schema/element.rs` 的 diag/non-diag 乘积、`schema/builder.rs` 共享 builder、`schema/stream.rs` 16 对齐流容器，照抄 `hknpJacobianElement.inl` / `hknpJacobianBuilder.h`；`build/` 顶层分派随 P3b 落地（P3a 没有可构建的家族）。`cargo test -j 1 constraint_atom` 299 绿，`cargo test -j 1` 全绿，`GOLDEN_TRACE_30` 与既有轨迹不变。
+11. **P3b 完成**：`build/mod.rs`（`BuildInput` + 顶层入口）、`build/dispatch.rs`（27 atom 分派 + 三个 pivot atom + 稳定态）、`build/lin.rs`（PointToPlane）、`build/stable.rs`（BallSocket / StiffSpring + `computeInertiaScaleFactors`）；补齐 `StableBallSocketSchema`/`StableStiffSpringSchema` 的 `setArms`/`setRestLenghts`/`setCurrentError`/`setDamping`/`computeNewPivotAandVectorIfAxisGiven`、`AtomStiffness::convertedTauDampingValues`、`AtomSolverBody::coreQworld`、`rotateQuat`；`ConstraintData` 新增 `buildJacobian`（默认 `unimplemented!`，3 族已覆写）。原子级断言：PointToPlane → `[BilateralUserTau1D]` 64B、BallSocket → `[StableBallSocket]` 128B、StiffSpring → `[StableStiffSpring]` 128B、disabled → `[ShiftSolverResultsPointer]` 16B，均满足 `实际 ≤ ConstraintInfo 预测`（BallSocket 128 ≤ 144）。`cargo test -j 1` 1073 绿，五道门禁全绿。
 
 ---
 

@@ -10,7 +10,7 @@
 //! a direction is ignored, matching the SDK's `hkVector4Parameter` xyz usage.
 
 use crate::base_math::{Mat3, Vec3, Vec4};
-use crate::phys_solver::constraint_atom::atom::Vector4;
+use crate::phys_solver::constraint_atom::atom::{Quaternion, Vector4};
 use crate::phys_solver::constraint_atom::solver::body::AtomSolverBody;
 
 use super::element::{OneLinTwoAngJacobian, TwoAngJacobian};
@@ -38,6 +38,16 @@ fn from_vec3(v: Vec3, w: f32) -> Vector4 {
 /// read xyz (the `w` lane is overwritten by the effective mass).
 fn rotated(core_from_world: &Mat3, v: Vec3) -> Vector4 {
     from_vec3(core_from_world * v, 0.0)
+}
+
+/// `hkVector4::_setRotatedDir(quat, v)` — rotate `v` by `quat` (`q·v·q⁻¹`),
+/// written out in the SDK's `2·(q²−½)·v + 2·(q·v)·q + 2q·(q×v)` form.
+pub fn rotate_quat(quat: Quaternion, v: Vector4) -> Vector4 {
+    let imag = Vec3::new(quat.x, quat.y, quat.z);
+    let dir = to_vec3(&v);
+    let q2_minus_1 = quat.w * quat.w - 0.5;
+    let out = dir * q2_minus_1 + imag * imag.dot(dir) + imag.cross(dir) * quat.w;
+    from_vec3(out + out, v.w)
 }
 
 /// `hknpJacobianBuilder::buildLinearJacobianTwoPivots`.
@@ -209,6 +219,7 @@ mod tests {
             angular_velocity: Vec4::ZERO,
             com: Vec4::new(com[0], com[1], com[2], 0.0),
             core_from_world: Mat3::IDENTITY,
+            core_q_world: Quaternion::IDENTITY,
         }
     }
 
@@ -345,6 +356,20 @@ mod tests {
         assert!((off + 6.0 / 36.0).abs() < 1e-6);
         assert!((jac[0].user_value() - 12.0 / 36.0).abs() < 1e-6);
         assert!((jac[1].user_value() - 6.0 / 36.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rotate_quat_matches_a_90_degree_z_rotation() {
+        use crate::phys_solver::constraint_atom::atom::Quaternion;
+        let q = Quaternion {
+            x: 0.0,
+            y: 0.0,
+            z: core::f32::consts::FRAC_1_SQRT_2,
+            w: core::f32::consts::FRAC_1_SQRT_2,
+        };
+        let got = rotate_quat(q, v(1.0, 0.0, 0.0, 0.0));
+        assert!((xyz(&got)[0] - 0.0).abs() < 1e-6);
+        assert!((xyz(&got)[1] - 1.0).abs() < 1e-6);
     }
 
     #[test]

@@ -12,6 +12,7 @@
 //! in later phases via `PreciseTransform`.
 
 use crate::base_math::{Mat3, Vec4};
+use crate::phys_solver::constraint_atom::atom::Quaternion;
 
 /// The body type as seen by the constraint solver (`hknpAccumulatorType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -45,6 +46,9 @@ pub struct AtomSolverBody {
     pub com: Vec4,
     /// World → principle-axis rotation (`m_scratch0` in build mode).
     pub core_from_world: Mat3,
+    /// The same rotation as `core_from_world`, in the quaternion form the
+    /// stable schemas store (`m_coreQworld`). The SDK keeps both.
+    pub core_q_world: Quaternion,
 }
 
 impl AtomSolverBody {
@@ -74,6 +78,7 @@ impl AtomSolverBody {
         self.angular_velocity = Vec4::ZERO;
         self.com = Vec4::ZERO;
         self.core_from_world = Mat3::IDENTITY;
+        self.core_q_world = Quaternion::IDENTITY;
     }
 }
 
@@ -164,6 +169,7 @@ mod tests {
                 glam::Vec3::new(1.0, 0.0, 0.0),
                 glam::Vec3::new(0.0, 0.0, 1.0),
             ),
+            core_q_world: Quaternion::IDENTITY,
         };
         b.set_fixed();
         assert_eq!(b.body_type, AtomSolverBodyType::KeyframedRigidBody);
@@ -173,6 +179,7 @@ mod tests {
         assert_eq!(b.angular_velocity, Vec4::ZERO);
         assert_eq!(b.com, Vec4::ZERO);
         assert_eq!(b.core_from_world, Mat3::IDENTITY);
+        assert_eq!(b.core_q_world, Quaternion::IDENTITY);
     }
 
     #[test]

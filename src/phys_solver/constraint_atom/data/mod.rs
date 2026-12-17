@@ -26,10 +26,11 @@ use std::sync::Arc;
 use crate::base_types::HkResult;
 
 use super::atom::{Atom, ConstraintAtom, REAL_MAX, Vector4};
+use super::build::{BuildInput, build_jacobian_from_atoms};
 use super::info::SchemaTotals;
 use super::info::{self as info_base};
 use super::motor::ConstraintMotor;
-use super::schema::{SchemaType, schema_num_solver_elem_temps, schema_size};
+use super::schema::{SchemaStream, SchemaType, schema_num_solver_elem_temps, schema_size};
 
 use self::parametric_curve::ParametricCurve;
 
@@ -306,6 +307,18 @@ pub trait ConstraintData: core::fmt::Debug {
     /// `getNumNonDirectlySolvedAtoms()` — 0 unless the direct solver is enabled.
     fn num_non_directly_solved_atoms(&self) -> i32 {
         0
+    }
+
+    /// `buildJacobian()` — append this constraint's Jacobian schemas to `out`.
+    ///
+    /// Every family overrides this from P3b onward; the default is a stub so a
+    /// family that has not been ported yet fails loudly instead of silently
+    /// emitting an empty stream. Nothing calls it until the world switch (P5).
+    fn build_jacobian(&self, _input: &BuildInput, _out: &mut SchemaStream) {
+        unimplemented!(
+            "{} has no Jacobian build path yet (P3c–P3f)",
+            core::any::type_name::<Self>()
+        )
     }
 
     /// `isDirectSolverEnabled()`.

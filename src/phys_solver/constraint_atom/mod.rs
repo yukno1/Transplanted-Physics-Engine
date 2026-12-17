@@ -23,6 +23,7 @@
 
 pub mod atom;
 pub mod bridge;
+pub mod build;
 pub mod data;
 pub mod info;
 pub mod motor;
@@ -40,6 +41,7 @@ pub use atom::{
     ThreeDAngularAtom, Transform, TwistLimitAtom, TwoDAngularAtom, Vector4, WheelFrictionAtom,
 };
 pub use bridge::{BRIDGE_SENTINEL_RESULTS, BridgeAtom, BridgeAtomBase};
+pub use build::{BuildInput, build_jacobian_from_atoms};
 pub use data::{
     AppliedImpulses, CloneMode, ClonedObjectMap, ConstraintData, ConstraintType, Impulse,
     RuntimeInfo, SolverResults, UpdateAtomsResult,
