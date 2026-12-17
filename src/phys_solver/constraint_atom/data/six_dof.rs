@@ -934,7 +934,7 @@ impl SixDofConstraintData {
     /// `setLinearLimit(distance)` — clamps distance to `>= 0` and patches the
     /// stiff-spring atom (or marks dirty when no such compiled atom exists).
     pub fn set_linear_limit(&mut self, distance: f32) {
-        let new_value = 0.0_f32.max(distance);
+        let new_value = if 0.0 > distance { 0.0 } else { distance };
         if self.blueprints.stiff_spring.max_length != new_value {
             self.blueprints.stiff_spring.max_length = new_value;
             let atom = Atom::StiffSpring(self.blueprints.stiff_spring);

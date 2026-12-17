@@ -1933,6 +1933,9 @@ fn linear_limit_strength_projection_and_limit_patches() {
     }
     // The compiled stream is not re-evaluated until a full recompile.
     assert!(compiled_types(&data).contains(&AtomType::TypeStiffSpring));
+    // C++ hkMath::max2 keeps the second operand when it is NaN.
+    data.set_linear_limit(f32::NAN);
+    assert!(data.get_linear_limit().is_nan());
     data.set_linear_limit(2.5);
     assert_eq!(data.get_linear_limit(), 2.5);
 
