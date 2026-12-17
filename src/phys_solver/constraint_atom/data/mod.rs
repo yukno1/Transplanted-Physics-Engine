@@ -476,6 +476,7 @@ pub mod pulley;
 pub mod rack_and_pinion;
 pub mod ragdoll;
 pub mod rotational;
+pub mod six_dof;
 pub mod stiff_spring;
 pub mod wheel;
 pub mod wheel_friction;

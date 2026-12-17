@@ -236,6 +236,16 @@ pub enum BodySpaceIndex {
     BodyB = 1,
 }
 
+/// `hknpStiffSpringConstraintAtom::ProjectionAxis` — the projection-axis bit
+/// flags for the stiff-spring atom.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionAxis {
+    AxisX = 1 << 0,
+    AxisY = 1 << 1,
+    AxisZ = 1 << 2,
+}
+
 /// `hknpConstraintAtomStiffness::Type`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,6 +586,50 @@ impl Default for StiffSpringAtom {
             is_enabled: 1,
             _pad0: [0; 2],
         }
+    }
+}
+
+impl StiffSpringAtom {
+    /// `setProjectionAxis(axisIndex, value)` — sets or clears a projection-axis
+    /// bit in `m_projectionAxes`.
+    pub fn set_projection_axis(&mut self, axis_index: ProjectionAxis, value: bool) {
+        let bit = axis_index as u8;
+        if value {
+            self.projection_axes |= bit;
+        } else {
+            self.projection_axes &= !bit;
+        }
+    }
+
+    /// `getProjectionAxis()` — returns the projected axis index (`0` = X,
+    /// `1` = Y, `2` = Z) or `-1` when no axis is set / all three are set.
+    ///
+    /// With two bits set, the single non-projected axis is returned instead
+    /// (the pair defines a projection plane).
+    pub fn get_projection_axis(&self) -> i32 {
+        const LIST: [u8; 3] = [
+            ProjectionAxis::AxisX as u8,
+            ProjectionAxis::AxisY as u8,
+            ProjectionAxis::AxisZ as u8,
+        ];
+        let mut num_proj_axis = 0;
+        let mut proj_axis_return: i32 = -1;
+        let mut last_non_projected_axis: i32 = -1;
+        for (counter, &bit) in LIST.iter().enumerate() {
+            let is_axis_projected = (self.projection_axes & bit) != 0;
+            if is_axis_projected {
+                proj_axis_return = counter as i32;
+                num_proj_axis += 1;
+            } else {
+                last_non_projected_axis = counter as i32;
+            }
+        }
+        if num_proj_axis == 2 {
+            proj_axis_return = last_non_projected_axis;
+        } else if num_proj_axis == 3 {
+            proj_axis_return = -1;
+        }
+        proj_axis_return
     }
 }
 
@@ -1155,6 +1209,82 @@ impl Default for EllipticalLimitAtom {
             angular_limits_tau_factor: 1.0,
             angular_limits_damp_factor: 1.0,
         }
+    }
+}
+
+/// `spherePlanarProject(rad)` — Lambert azimuthal equal-area projection with
+/// the SDK's numeric cutoffs.
+pub(super) fn sphere_planar_project(rad: f32) -> f32 {
+    if rad >= REAL_PI - 0.0001 {
+        return REAL_PI * 1.2;
+    }
+    if rad <= 0.01 {
+        return 0.01;
+    }
+    let x = rad.sin();
+    let z = rad.cos();
+    x * (2.0 / (1.0 + z)).sqrt()
+}
+
+impl EllipticalLimitAtom {
+    /// `makeStableByUsingConeAngle(maxSwingAngleDiff = 2.0f)` — clip the
+    /// ellipse by a cone to keep the solver stable, refreshing the corrected
+    /// angles and their reciprocals.
+    pub fn make_stable_by_using_cone_angle(&mut self) {
+        self.make_stable_by_using_cone_angle_with(2.0);
+    }
+
+    /// `makeStableByUsingConeAngle(maxSwingAngleDiff)` with an explicit
+    /// threshold.
+    pub fn make_stable_by_using_cone_angle_with(&mut self, max_swing_angle_diff: f32) {
+        self.cone_limit_enabled = 0;
+        self.elliptical_limit_enabled = 0;
+
+        if self.angle0 == self.angle1 {
+            self.cone_angle = self.angle0;
+            self.cone_angle_corrected = sphere_planar_project(self.cone_angle);
+            self.cone_limit_enabled = 1;
+            self.angle_corrected0 = self.cone_angle_corrected;
+            self.angle_corrected1 = self.cone_angle_corrected;
+            if self.cone_angle_corrected.abs() > f32::EPSILON {
+                self.angle_corrected0_inv = 1.0 / self.angle_corrected0;
+                self.angle_corrected1_inv = 1.0 / self.angle_corrected1;
+            } else {
+                self.angle_corrected0_inv = 1.0;
+                self.angle_corrected1_inv = 1.0;
+            }
+            return;
+        }
+
+        self.elliptical_limit_enabled = 1;
+
+        let mut angles = [self.angle0, self.angle1];
+        let (min_angle, max_angle) = if self.angle0 > self.angle1 {
+            (1, 0)
+        } else {
+            (0, 1)
+        };
+
+        if angles[max_angle] > angles[min_angle] * max_swing_angle_diff {
+            self.cone_angle = angles[max_angle];
+            self.cone_angle_corrected = sphere_planar_project(self.cone_angle);
+            self.cone_limit_enabled = 1;
+
+            let ratio =
+                angles[max_angle] / (angles[min_angle] * max_swing_angle_diff + f32::EPSILON);
+            let ratio = ratio.clamp(1.0, 1.5);
+            // Now map to [0, 1].
+            let ratio = (ratio - 1.0) * 2.0;
+            let a = 1.1 * angles[max_angle];
+            let b = a * 1.2 + if a > 0.0 { 0.2 } else { -0.2 };
+            let c = a + ratio * (b - a); // interpolate
+            angles[max_angle] = c;
+        }
+
+        self.angle_corrected0 = sphere_planar_project(angles[0]);
+        self.angle_corrected1 = sphere_planar_project(angles[1]);
+        self.angle_corrected0_inv = 1.0 / self.angle_corrected0;
+        self.angle_corrected1_inv = 1.0 / self.angle_corrected1;
     }
 }
 
@@ -1886,5 +2016,165 @@ mod tests {
         assert_eq!(info.size_of_schemas, 2 * 48);
         assert_eq!(info.num_solver_results, 4);
         assert_eq!(info.num_solver_elem_temps, 4);
+    }
+
+    fn test_approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn stiff_spring_projection_axis_matches_sdk() {
+        let mut atom = StiffSpringAtom::default();
+        assert_eq!(atom.projection_axes, 0);
+        assert_eq!(atom.get_projection_axis(), -1);
+
+        atom.set_projection_axis(ProjectionAxis::AxisX, true);
+        assert_eq!(atom.projection_axes, 1 << 0);
+        assert_eq!(atom.get_projection_axis(), 0);
+
+        atom.set_projection_axis(ProjectionAxis::AxisY, true);
+        assert_eq!(atom.projection_axes, (1 << 0) | (1 << 1));
+        // Two projected axes return the single non-projected axis.
+        assert_eq!(atom.get_projection_axis(), 2);
+
+        atom.set_projection_axis(ProjectionAxis::AxisZ, true);
+        assert_eq!(atom.projection_axes, 0b111);
+        // All three projected axes are not applicable.
+        assert_eq!(atom.get_projection_axis(), -1);
+
+        atom.set_projection_axis(ProjectionAxis::AxisX, false);
+        assert_eq!(atom.projection_axes, (1 << 1) | (1 << 2));
+        assert_eq!(atom.get_projection_axis(), 0);
+
+        atom.set_projection_axis(ProjectionAxis::AxisY, false);
+        assert_eq!(atom.projection_axes, 1 << 2);
+        assert_eq!(atom.get_projection_axis(), 2);
+
+        atom.set_projection_axis(ProjectionAxis::AxisZ, false);
+        assert_eq!(atom.projection_axes, 0);
+        assert_eq!(atom.get_projection_axis(), -1);
+    }
+
+    #[test]
+    fn elliptical_make_stable_equal_angles_uses_cone() {
+        let mut atom = EllipticalLimitAtom {
+            angle0: 0.5,
+            angle1: 0.5,
+            cone_angle: 9.0,
+            ..EllipticalLimitAtom::default()
+        };
+        atom.make_stable_by_using_cone_angle();
+        assert_eq!(atom.cone_limit_enabled, 1);
+        assert_eq!(atom.elliptical_limit_enabled, 0);
+        assert_eq!(atom.cone_angle, 0.5);
+        // Hand-computed Lambert projection of 0.5 rad, independent of the code.
+        let corrected = 0.4948079_f32;
+        assert!(test_approx(atom.cone_angle_corrected, corrected));
+        assert!(test_approx(atom.angle_corrected0, corrected));
+        assert!(test_approx(atom.angle_corrected1, corrected));
+        assert!(test_approx(atom.angle_corrected0_inv, 1.0 / corrected));
+        assert!(test_approx(atom.angle_corrected1_inv, 1.0 / corrected));
+
+        // angle == 0: spherePlanarProject clamps to 0.01; reciprocals defined.
+        let mut atom = EllipticalLimitAtom {
+            angle0: 0.0,
+            angle1: 0.0,
+            ..EllipticalLimitAtom::default()
+        };
+        atom.make_stable_by_using_cone_angle();
+        assert_eq!(atom.cone_limit_enabled, 1);
+        assert_eq!(atom.cone_angle, 0.0);
+        assert_eq!(atom.cone_angle_corrected, 0.01);
+        assert_eq!(atom.angle_corrected0, 0.01);
+        assert_eq!(atom.angle_corrected1, 0.01);
+        assert!(test_approx(atom.angle_corrected0_inv, 100.0));
+        assert!(test_approx(atom.angle_corrected1_inv, 100.0));
+
+        // angle >= PI - 0.0001: projected value is PI * 1.2.
+        let mut atom = EllipticalLimitAtom {
+            angle0: REAL_PI,
+            angle1: REAL_PI,
+            ..EllipticalLimitAtom::default()
+        };
+        atom.make_stable_by_using_cone_angle();
+        assert_eq!(atom.cone_limit_enabled, 1);
+        assert_eq!(atom.cone_angle, REAL_PI);
+        assert!(test_approx(atom.cone_angle_corrected, REAL_PI * 1.2));
+        assert!(test_approx(
+            atom.angle_corrected0_inv,
+            1.0 / (REAL_PI * 1.2)
+        ));
+    }
+
+    #[test]
+    fn elliptical_make_stable_unequal_angles_clamps_cone_ratio() {
+        // Ratio below the stability threshold: ellipse only, cone fields untouched.
+        let mut atom = EllipticalLimitAtom {
+            angle0: 0.4,
+            angle1: 0.5,
+            cone_angle: 7.0,
+            cone_angle_corrected: 8.0,
+            ..EllipticalLimitAtom::default()
+        };
+        atom.make_stable_by_using_cone_angle();
+        assert_eq!(atom.cone_limit_enabled, 0);
+        assert_eq!(atom.elliptical_limit_enabled, 1);
+        assert_eq!(atom.cone_angle, 7.0);
+        assert_eq!(atom.cone_angle_corrected, 8.0);
+        let c0 = sphere_planar_project(0.4);
+        let c1 = sphere_planar_project(0.5);
+        assert!(test_approx(atom.angle_corrected0, c0));
+        assert!(test_approx(atom.angle_corrected1, c1));
+        assert!(test_approx(atom.angle_corrected0_inv, 1.0 / c0));
+        assert!(test_approx(atom.angle_corrected1_inv, 1.0 / c1));
+
+        // Ratio above 1: cone clipped and the larger angle interpolated.
+        let mut atom = EllipticalLimitAtom {
+            angle0: 2.0,
+            angle1: 0.2,
+            ..EllipticalLimitAtom::default()
+        };
+        atom.make_stable_by_using_cone_angle();
+        assert_eq!(atom.cone_limit_enabled, 1);
+        assert_eq!(atom.elliptical_limit_enabled, 1);
+        assert_eq!(atom.cone_angle, 2.0);
+        assert!(test_approx(
+            atom.cone_angle_corrected,
+            sphere_planar_project(2.0)
+        ));
+        // ratio = 2 / (0.2*2 + eps) > 1.5 -> clamped to 1.5 -> mapped ratio 1.0.
+        // Hand-computed: a=2.2, b=2.84, c=b, project(2.84)=1.9773035.
+        let corrected0 = 1.9773035_f32;
+        let corrected1 = sphere_planar_project(0.2);
+        assert!(test_approx(atom.angle_corrected0, corrected0));
+        assert!(test_approx(atom.angle_corrected1, corrected1));
+        assert!(test_approx(atom.angle_corrected0_inv, 1.0 / corrected0));
+        assert!(test_approx(atom.angle_corrected1_inv, 1.0 / corrected1));
+
+        // Intermediate ratio: 1.0 / (0.4*2) = 1.25 -> mapped 0.5 -> c = 1.31.
+        // Hand-computed: project(1.31) = 1.2183185, project(0.4) = 0.3973387.
+        let mut atom = EllipticalLimitAtom {
+            angle0: 1.0,
+            angle1: 0.4,
+            ..EllipticalLimitAtom::default()
+        };
+        atom.make_stable_by_using_cone_angle();
+        assert_eq!(atom.cone_limit_enabled, 1);
+        assert_eq!(atom.elliptical_limit_enabled, 1);
+        assert_eq!(atom.cone_angle, 1.0);
+        assert!(test_approx(atom.angle_corrected0, 1.2183185));
+        assert!(test_approx(atom.angle_corrected1, 0.3973387));
+
+        // Custom threshold is honored (10.0 makes 2.0 vs 0.2 not exceed 0.5).
+        let mut atom = EllipticalLimitAtom {
+            angle0: 2.0,
+            angle1: 0.2,
+            cone_angle: 3.0,
+            ..EllipticalLimitAtom::default()
+        };
+        atom.make_stable_by_using_cone_angle_with(10.0);
+        assert_eq!(atom.cone_limit_enabled, 0);
+        assert_eq!(atom.elliptical_limit_enabled, 1);
+        assert_eq!(atom.cone_angle, 3.0);
     }
 }

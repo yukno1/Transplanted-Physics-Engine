@@ -16,8 +16,10 @@
 //! * The C++ mutating forwarders `enableDirectSolver` and the applied-impulse
 //!   getters are not in the trait yet (P4/P7). `updateDirtyAtoms` is forwarded
 //!   through [`Arc::get_mut`], so it is a documented no-op once the wrapped
-//!   data is shared; P2g's 6DOF rebuild must resolve this before wrapping a
-//!   6DOF data while another handle keeps the inner `Arc` alive.
+//!   data is shared. The P2g 6DOF contract is therefore: compile a 6DOF data
+//!   before wrapping it, or keep the wrapped handle uniquely owned; a shared
+//!   handle returns `RuntimeUnchanged` and its owner must clone/compile
+//!   explicitly.
 //! * Breakable's force-exceeded event lands in P6, and Malleable's
 //!   `buildJacobian` strength scaling lands with the atom builder in P3.
 
@@ -68,11 +70,10 @@ fn wrapped_runtime_info(
 /// The C++ mutates the wrapped data through a raw pointer even when it is
 /// shared. The port can only hand out `&mut` while the `Arc` is uniquely
 /// owned; when the wrapped data is shared the call is skipped and reported as
-/// `RuntimeUnchanged`. Every current family returns `RuntimeUnchanged` anyway,
-/// but once the 6DOF dynamic rebuild (P2g) is the sole non-default
-/// implementation, wrapping a 6DOF data whose `Arc` handle is still held
-/// elsewhere would silently leave stale atoms — P2g must revisit this
-/// forwarder (unique ownership or interior mutability) when it lands.
+/// `RuntimeUnchanged`. This is the settled P2g contract for 6DOF: compile the
+/// 6DOF data before wrapping it, or keep the wrapped handle uniquely owned;
+/// otherwise the caller must clone/compile explicitly (the test
+/// `six_dof_update_dirty_atoms_contract_is_unique_ownership` locks this).
 fn wrapped_update_dirty_atoms(wrapped: &mut Option<Arc<dyn ConstraintData>>) -> UpdateAtomsResult {
     match wrapped.as_mut().and_then(Arc::get_mut) {
         Some(inner) => inner.update_dirty_atoms(),
@@ -297,6 +298,7 @@ mod tests {
     use crate::phys_solver::constraint_atom::atom::{AtomType, Vector4};
     use crate::phys_solver::constraint_atom::data::make_value_clone;
     use crate::phys_solver::constraint_atom::data::point_to_path::PointToPathConstraintData;
+    use crate::phys_solver::constraint_atom::data::six_dof::SixDofConstraintData;
     use crate::phys_solver::constraint_atom::data::stiff_spring::StiffSpringConstraintData;
     use core::mem::size_of;
     use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -830,6 +832,68 @@ mod tests {
             malleable.update_dirty_atoms(),
             UpdateAtomsResult::RuntimeSizeChanged
         );
+    }
+
+    #[test]
+    fn six_dof_update_dirty_atoms_contract_is_unique_ownership() {
+        let six: Arc<SixDofConstraintData> = Arc::new(SixDofConstraintData::default());
+        let inner: Arc<dyn ConstraintData> = six.clone();
+        let mut breakable = BreakableConstraintData::new(Some(inner));
+
+        // Shared inner Arc: the forwarder cannot mutate and reports unchanged.
+        assert_eq!(
+            breakable.update_dirty_atoms(),
+            UpdateAtomsResult::RuntimeUnchanged
+        );
+        assert!(six.is_dirty);
+
+        // Once unique, the wrapped 6DOF compiles.
+        drop(six);
+        assert_eq!(
+            breakable.update_dirty_atoms(),
+            UpdateAtomsResult::RuntimeChanged
+        );
+        assert_eq!(
+            breakable.update_dirty_atoms(),
+            UpdateAtomsResult::RuntimeUnchanged
+        );
+
+        let mut info = ConstraintInfo::default();
+        breakable.get_constraint_info(&mut info);
+        assert_eq!(info.info.size_of_schemas, 32 + 3 * 48 + 0x100);
+        assert_eq!(info.info.num_solver_results, 6);
+        assert_eq!(info.info.num_solver_elem_temps, 10);
+        assert_eq!(info.size_of_all_atoms, 272);
+        assert_eq!(info.extra_schema_size, 0);
+    }
+
+    #[test]
+    fn malleable_wraps_compiled_six_dof_info_and_runtime() {
+        let mut six = SixDofConstraintData::default();
+        assert_eq!(six.update_dirty_atoms(), UpdateAtomsResult::RuntimeChanged);
+        let inner: Arc<dyn ConstraintData> = as_dyn(six);
+        let data = MalleableConstraintData::new(Some(inner), false);
+        assert_eq!(data.atom.num_solver_results, 19);
+
+        let mut info = ConstraintInfo::default();
+        data.get_constraint_info(&mut info);
+        assert_eq!(info.info.size_of_schemas, 32 + 3 * 48 + 0x100);
+        assert_eq!(info.info.num_solver_results, 6);
+        assert_eq!(info.info.num_solver_elem_temps, 10);
+        assert_eq!(info.size_of_all_atoms, 48);
+        assert_eq!(info.extra_schema_size, 0);
+
+        let mut runtime_info = RuntimeInfo::default();
+        data.get_runtime_info(false, &mut runtime_info);
+        assert_eq!(runtime_info.num_solver_results, 19);
+        assert_eq!(runtime_info.size_of_external_runtime, 192);
+
+        // Deep clone re-clones and recompiles the wrapped 6DOF data.
+        let mut map = ClonedObjectMap::default();
+        let cloned = data.make_clone(CloneMode::DeepCopyMotors, Some(&mut map));
+        let mut cloned_info = ConstraintInfo::default();
+        cloned.get_constraint_info(&mut cloned_info);
+        assert_eq!(cloned_info, info);
     }
 
     #[test]

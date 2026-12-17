@@ -34,10 +34,10 @@ pub use atom::{
     AngAtom, AngFrictionAtom, AngLimitAtom, AngMotorAtom, Atom, AtomStiffness, AtomType,
     BallSocketAtom, BodySpaceIndex, CogWheelAtom, ConeLimitAtom, ConstraintAtom, DeformableAngAtom,
     DeformableLinAtom, EllipticalLimitAtom, LinAtom, LinFrictionAtom, LinLimitAtom, LinMotorAtom,
-    PtrSlot, PulleyAtom, Quaternion, RackAndPinionAtom, RagdollMotorAtom, RagdollMotorMode,
-    RotationMatrix3, SetLocalRotationsAtom, SetLocalTransformsAtom, SetLocalTranslationsAtom,
-    SetupStabilizationAtom, StiffSpringAtom, StiffnessKind, ThreeDAngularAtom, Transform,
-    TwistLimitAtom, TwoDAngularAtom, Vector4, WheelFrictionAtom,
+    ProjectionAxis, PtrSlot, PulleyAtom, Quaternion, RackAndPinionAtom, RagdollMotorAtom,
+    RagdollMotorMode, RotationMatrix3, SetLocalRotationsAtom, SetLocalTransformsAtom,
+    SetLocalTranslationsAtom, SetupStabilizationAtom, StiffSpringAtom, StiffnessKind,
+    ThreeDAngularAtom, Transform, TwistLimitAtom, TwoDAngularAtom, Vector4, WheelFrictionAtom,
 };
 pub use bridge::{BRIDGE_SENTINEL_RESULTS, BridgeAtom, BridgeAtomBase};
 pub use data::{
