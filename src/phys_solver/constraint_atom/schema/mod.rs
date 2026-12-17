@@ -19,9 +19,11 @@
 //! [`PtrSlot`](super::atom::PtrSlot) placeholders bound to real handles from
 //! P2/P4 onward).
 //!
-//! The atom → schema *build* math (`hknpJacobianBuilder`, the `init…` matrix
-//! work, and the element diag/non-diag products) lands in P3; this phase ships
-//! the layout, the tables, the type encoding and the trivial init/read-back.
+//! The atom → schema *build* math: the shared `hknpJacobianBuilder` helpers and
+//! the element diag/non-diag products landed in P3a, together with the
+//! [`SchemaStream`] buffer they write into. The per-family `init…` matrix work
+//! (which pivots/directions each family picks) lands from P3b onward; this
+//! module still ships the layout, the tables and the type encoding.
 
 use core::mem;
 
@@ -243,11 +245,13 @@ pub struct Float3 {
 // Submodules (private; re-exported through `crate::phys_solver::constraint_atom`).
 pub(crate) mod angular;
 pub(crate) mod bilateral;
+pub(crate) mod builder;
 pub(crate) mod element;
 pub(crate) mod header;
 pub(crate) mod linear;
 pub(crate) mod motor_solver_info;
 pub(crate) mod stable;
+pub(crate) mod stream;
 pub(crate) mod stubs;
 
 pub use angular::{
@@ -255,6 +259,10 @@ pub use angular::{
     AngularMotor3DSchema, AngularUserTau1DSchema,
 };
 pub use bilateral::{Bilateral1DSchema, BilateralUserTau1DSchema};
+pub use builder::{
+    build_angular_jacobian, build_linear_and_rhs, build_linear_and_rhs_for_screw,
+    build_linear_jacobian, build_linear_jacobian_two_pivots, get_inv_jac01,
+};
 pub use element::{
     Double2BilJacobian, OneLinTwoAngJacobian, Triple2Bil1AngJacobian, TwoAngJacobian,
     TwoLinTwoAngJacobian,
@@ -266,6 +274,7 @@ pub use stable::{
     DeformableAng3DSchema, DeformableLin3DSchema, EllipticalLimitSchema, StableAngular3DSchema,
     StableBallSocketSchema, StablePulleySchema, StableStiffSpringSchema,
 };
+pub use stream::SchemaStream;
 pub use stubs::{
     ConeLimitSchema, Friction2DSchema, Friction3DSchema, SetCenterOfMassSchema, SetMassSchema,
     ShiftSolverResultsPointerSchema, SingleConstraintDirectSolverSchema, TimerVolumeBeginSchema,

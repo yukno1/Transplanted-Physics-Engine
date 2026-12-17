@@ -93,14 +93,13 @@ src/phys_solver/constraint_atom/
 ├── schema/
 │   ├── mod.rs             # SchemaType 0–32、schema 流、header
 │   ├── element.rs         # Jacobian 元素与 diag/non-diag 数学
-│   ├── builder.rs         # buildLinearJacobianTwoPivots / buildAngularJacobian / screw
+│   ├── header.rs          # header / goto / shift 控制 schema
 │   ├── bilateral.rs       # 1D bilateral / user-tau / impulse-limit
-│   ├── angular.rs         # 1D angular / 3D angular
-│   ├── limits.rs          # linear/angular/cone/twist/elliptical
-│   ├── friction.rs        # linear/angular/wheel friction
-│   ├── motors.rs          # linear/angular/3D angular motor
+│   ├── linear.rs          # linear limits / friction / motor / pulley
+│   ├── angular.rs         # 1D angular / 3D angular / ragdoll motor
 │   ├── stable.rs          # stable ball-socket / stiff-spring / pulley
-│   └── stubs.rs           # 6 个兼容/占位 schema
+│   ├── motor_solver_info.rs # 1D/3D motor solver info
+│   └── stubs.rs           # 6 个兼容/占位 schema + cone-limit 占位
 ├── build/
 │   ├── mod.rs             # 顶层分派 switch
 │   ├── dispatch.rs        # atom 遍历 + HANDLE_* 等价宏
@@ -219,6 +218,22 @@ src/phys_solver/constraint_atom/
 - `build/*` 全分派；linear/angular/friction/limits/stable/motor/special/single。
 - 验收：**每个现有 Data 家族至少 1 个构建用例**（补齐 v1 只测 7 类的缺口）；lin/lin-limit/lin-friction/ang-limit/ang-friction/3D angular/elliptical/motor/pulley/rack-pinion/cogwheel/bridge/single 全覆盖；schema 流长度与 ConstraintInfo 预测一致。
 
+#### P3 切片（2026-12-17 拍板，按 schema 类别）
+
+P3 分 7 片独立交付；每片 = 一个 `build/*` 文件 + 它需要的 `schema/*` 数学。片内只跑原子级构建单测与流长度累加，家族级验收（§8.3）集中在 P3g。
+
+| 片 | schema 类别 | 解锁的家族级构建 |
+|---|---|---|
+| P3a 基座 ✅ | `element.rs` diag/non-diag 与 SDK 加序；共享 builder（`buildLinearJacobianTwoPivots`/`buildAngularJacobian`/screw）；atom↔`base_math` 转换；schema 流容器 | 无（后续片地基） |
+| P3b linear + 稳定基础 | 4/5/6/7/8 + 17 StableBallSocket + 18 StableStiffSpring；同时补 `build/mod.rs` 顶层分派 + `build/dispatch.rs` 原子遍历（P3a 未做，第一个能构建的家族在 P3b） | PointToPlane、StiffSpring、BallSocket |
+| P3c angular | 11/12/13/14/23 | Hinge（无 limit/motor）、Fixed、Rotational、AngularFriction |
+| P3d limits + deformable | 30 ConeLimit（补 `stubs.rs` 的 `initConeLimit`）、26 EllipticalLimit、24/25 Deformable*3D | DeformableFixed |
+| P3e motors | 9/15/16 + RagdollMotor SLERP 分支 + 补 `hknp3dAngularMotorSolverInfo`（P2 漏项） | LimitedHinge、Prismatic、powered Ragdoll |
+| P3f pulley + special + bridge | 10/32 + rack/pinion/cog（复用 6 的自定义矩阵）+ PointToPath（自定义 info 公式）+ wrapper | Pulley、RackAndPinion、CogWheel、PointToPath、Breakable/Malleable |
+| P3g 收尾 | 21 族矩阵；SingleConstraintDirectSolver(31) 只定布局 | 全覆盖 |
+
+依赖顺序硬约束：17/18 必须早于 P3c（Hinge/Fixed/Ragdoll/LimitedHinge/6DOF 都含 BallSocket 原子）；Ragdoll 整族跨 P3c–P3f，不单独成片；PointToPath 的长度校验用其自定义 info 公式，不走 `get_constraint_info_util`。
+
 ### P4 Atom Solver + 实例骨架（约 8–12 天）
 
 > 挑刺修正：instance runtime 骨架提前到 P4，不等 P6。
@@ -286,7 +301,7 @@ cargo bench --bench simulation -- --quick
 
 - P0/P1：逐类型 size/align/next 断言；32 schema 表逐项断言（26 实现 + 6 stub）。
 - P2：21 类型表驱动枚举，断言 atoms 顺序与 `ConstraintInfo` 三元组；clone map 去重测试。
-- P3：每家族至少 1 例 schema 构建，断言类型序列、字节长度、results/temps 计数。
+- P3：每片断言原子级类型序列、字节长度、results/temps 计数与流长度累加；P3g 补 21 族矩阵（每族 ≥1 例）。两处例外：WheelFriction 无 build 路径（§4.6），矩阵中标注而非计入；6DOF 断言 `实际流长 ≤ ConstraintInfo 预测`，差额 0x100 字节 / 4 temps 登记为 6DOF 预留（`data/six_dof.rs` 的 `get_constraint_info` 额外项），P4 固定场景再闭环。
 - P4：固定 5 个场景（ball-socket、hinge+limit、prismatic、ragdoll、6DOF），与行求解器比较位置/速度，绝对误差 ≤1e-4、相对误差 ≤1e-3；重复运行逐位一致。
 - P5：开关关闭 `GOLDEN_TRACE_30` 不变；开启按族建立独立基线；Ragdoll 18 / Clearance 14 / motor 10 results 的 runtime 容量断言。
 - P6：#11 等价 runtime 独立性测试转 Partial；motor/bridge/wrapper clone 测试。
@@ -322,6 +337,16 @@ CI 未配置，全部本地执行；失败先在主干复跑归因。
 
 5. **P1 分片**：两片切——P1a（`solver_info.rs` + `solver/body.rs` 累加器与 shifted coords）先行独立验收；P1b（32 schema 框架 = 26 实现 + 6 stub）随后。
 6. **README 同步时机**：随 P1 顺手同步 `README.md:326`、`:386` 为「默认行求解器 + opt-in atom 管线」，不再推迟到 P5。
+
+已拍板（2026-12-17，P3 开工前）：
+
+7. **P3 按 schema 类别切 7 片**：P3a 基座 → P3b linear+稳定 → P3c angular → P3d limits+deformable → P3e motors → P3f pulley/special/bridge → P3g 收尾；片内跑原子级单测，家族级验收集中在 P3g。
+8. **6DOF 流长判据**：`实际 ≤ 预测` + 差额登记，不要求等长。
+9. **SingleConstraintDirectSolver**：P3 只定 schema 布局，判定与 build 归 P4。
+
+已落地（2026-12-17）：
+
+10. **P3a 完成**：`schema/element.rs` 的 diag/non-diag 乘积、`schema/builder.rs` 共享 builder、`schema/stream.rs` 16 对齐流容器，照抄 `hknpJacobianElement.inl` / `hknpJacobianBuilder.h`；`build/` 顶层分派随 P3b 落地（P3a 没有可构建的家族）。`cargo test -j 1 constraint_atom` 299 绿，`cargo test -j 1` 全绿，`GOLDEN_TRACE_30` 与既有轨迹不变。
 
 ---
 

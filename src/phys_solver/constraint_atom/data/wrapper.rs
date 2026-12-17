@@ -835,6 +835,10 @@ mod tests {
     }
 
     #[test]
+    // The atom pipeline models `hkRefPtr` shared ownership, not thread sharing:
+    // `Arc<dyn ConstraintData>` is deliberately not `Send`/`Sync` (see the
+    // trait bounds in `data/mod.rs`), so the `Arc` here never crosses threads.
+    #[allow(clippy::arc_with_non_send_sync)]
     fn six_dof_update_dirty_atoms_contract_is_unique_ownership() {
         let six: Arc<SixDofConstraintData> = Arc::new(SixDofConstraintData::default());
         let inner: Arc<dyn ConstraintData> = six.clone();
