@@ -15,11 +15,10 @@ use crate::phys_solver::constraint_atom::atom::{
     Vector4,
 };
 use crate::phys_solver::constraint_atom::schema::{
-    SchemaStream, ShiftSolverResultsPointerSchema, StableBallSocketSchema, StableStiffSpringSchema,
-    rotate_quat,
+    SchemaStream, StableBallSocketSchema, StableStiffSpringSchema, rotate_quat,
 };
 
-use super::dispatch::BuildInput;
+use super::dispatch::{BuildInput, skip_solver_results};
 
 /// `HK_QUADREAL_EPS` (2⁻²³).
 const EPS: f32 = f32::EPSILON;
@@ -141,9 +140,7 @@ pub(crate) fn build_jacobian_from_stiff_spring_atom(
     out: &mut SchemaStream,
 ) {
     if atom.is_enabled == 0 {
-        let mut skip = ShiftSolverResultsPointerSchema::default();
-        skip.init_shift_solver_results_pointer(1);
-        out.push(&skip);
+        skip_solver_results(1, out);
         return;
     }
 

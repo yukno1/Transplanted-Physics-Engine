@@ -350,7 +350,7 @@ pub trait ConstraintAtom: Sized {
 /// — reduce `v` into `[-radius, radius]` by whole `diameter` steps,
 /// accumulating the step count in `k` (the C++ takes `k` by reference and
 /// zeroes it on entry).
-fn to_range(v: f32, radius: f32, k: &mut f32) -> f32 {
+pub(crate) fn to_range(v: f32, radius: f32, k: &mut f32) -> f32 {
     *k = 0.0;
     let diameter = radius + radius;
     let inv_diameter = 1.0 / diameter;

@@ -159,7 +159,11 @@ impl StableAngular3DSchema {
             z: max_ang_impulse,
             w: damping,
         };
-        self.set_type(SchemaType::Angular3D);
+    }
+
+    pub fn set_pivots(&mut self, pivot_a: Quaternion, pivot_b: Quaternion) {
+        self.pivot_a = pivot_a;
+        self.pivot_b = pivot_b;
     }
 }
 

@@ -9,12 +9,14 @@ use crate::base_types::HkResult;
 
 use super::{
     CloneMode, ClonedObjectMap, ConstraintData, ConstraintInfo, ConstraintType, RuntimeInfo,
-    SolverResults, get_constraint_info_util, make_value_clone,
+    SolverResults, build_jacobian_from_atoms, get_constraint_info_util, make_value_clone,
 };
+use crate::phys_solver::constraint_atom::BuildInput;
 use crate::phys_solver::constraint_atom::atom::{
     Atom, BallSocketAtom, REAL_MAX, SetLocalTransformsAtom, SetupStabilizationAtom,
     ThreeDAngularAtom, Transform,
 };
+use crate::phys_solver::constraint_atom::schema::SchemaStream;
 
 /// Linear solver-result slots.
 pub const SOLVER_RESULT_LIN_0: usize = 0;
@@ -100,6 +102,11 @@ impl ConstraintData for FixedConstraintData {
     fn get_constraint_info(&self, out: &mut ConstraintInfo) {
         let atoms = self.atom_stream();
         get_constraint_info_util(&atoms, self.num_non_directly_solved_atoms(), out);
+    }
+
+    fn build_jacobian(&self, input: &BuildInput, out: &mut SchemaStream) {
+        let atoms = self.atom_stream();
+        build_jacobian_from_atoms(&atoms, input, out);
     }
 
     fn make_clone(

@@ -6,15 +6,16 @@
 //! [`SchemaStream`](crate::phys_solver::constraint_atom::schema::SchemaStream).
 //!
 //! Each slice lands one `build/*` file per schema category (plan §4.4):
-//! `lin` (linear/bilateral), `stable` (in-place ball-socket / stiff spring).
-//! P3c–P3f add the angular, limit, motor and pulley/special files; the
-//! dispatch walk already knows the atom order, so a new family only has to
-//! fill in its own `build…` function.
+//! `lin` (linear/bilateral), `stable` (in-place ball-socket / stiff spring),
+//! `angular` (1D/3D angular, limits, friction). P3d–P3f add the remaining
+//! limit, motor and pulley/special files; the dispatch walk already knows the
+//! atom order, so a new family only has to fill in its own `build…` function.
 //!
 //! The per-family entry point is
 //! [`ConstraintData::build_jacobian`](crate::phys_solver::constraint_atom::data::ConstraintData::build_jacobian);
 //! until P5 wires the world switch nothing outside this module calls it.
 
+pub(crate) mod angular;
 pub(crate) mod dispatch;
 pub(crate) mod lin;
 pub(crate) mod stable;
@@ -25,14 +26,25 @@ pub use dispatch::{BuildInput, build_jacobian_from_atoms};
 mod tests {
     use super::*;
     use crate::base_math::{Mat3, Vec4};
-    use crate::phys_solver::constraint_atom::atom::{Quaternion, Transform, Vector4};
+    use crate::phys_solver::constraint_atom::atom::{
+        AngAtom, AngFrictionAtom, AngLimitAtom, Atom, BodySpaceIndex, Quaternion, REAL_MAX,
+        REAL_PI, RotationMatrix3, Transform, TwistLimitAtom, TwoDAngularAtom, Vector4,
+    };
+    use crate::phys_solver::constraint_atom::data::angular_friction::AngularFrictionConstraintData;
     use crate::phys_solver::constraint_atom::data::ball_and_socket::BallAndSocketConstraintData;
+    use crate::phys_solver::constraint_atom::data::fixed::FixedConstraintData;
+    use crate::phys_solver::constraint_atom::data::hinge::HingeConstraintData;
     use crate::phys_solver::constraint_atom::data::point_to_plane::PointToPlaneConstraintData;
+    use crate::phys_solver::constraint_atom::data::rotational::RotationalConstraintData;
     use crate::phys_solver::constraint_atom::data::stiff_spring::StiffSpringConstraintData;
-    use crate::phys_solver::constraint_atom::data::{ConstraintData, ConstraintInfo};
+    use crate::phys_solver::constraint_atom::data::{
+        ConstraintData, ConstraintInfo, SolverResults,
+    };
     use crate::phys_solver::constraint_atom::schema::{
+        Angular1DSchema, AngularFriction1DSchema, AngularLimits1DSchema, AngularUserTau1DSchema,
         BilateralUserTau1DSchema, GotoSchema, JacobianSchema, SchemaStream, SchemaType,
-        ShiftSolverResultsPointerSchema, StableBallSocketSchema,
+        ShiftSolverResultsPointerSchema, StableAngular3DSchema, StableBallSocketSchema,
+        schema_size,
     };
     use crate::phys_solver::constraint_atom::solver::body::{AtomSolverBody, AtomSolverBodyType};
     use crate::phys_solver::constraint_atom::solver_info::AtomSolverSettings;
@@ -77,6 +89,7 @@ mod tests {
             body_b: b,
             base_a_diff_com_a: Transform::IDENTITY,
             base_b_diff_com_a: Transform::IDENTITY,
+            runtime: None,
         }
     }
 
@@ -102,9 +115,16 @@ mod tests {
             stream.len(),
             info.info.size_of_schemas
         );
-        for (i, ty) in expected_types.iter().enumerate() {
-            assert_eq!(stream.get::<GotoSchema>(i * 16).get_type(), *ty);
+        let mut offset = 0;
+        for ty in expected_types {
+            assert_eq!(stream.get::<GotoSchema>(offset).get_type(), *ty);
+            offset += schema_size(*ty);
         }
+        assert_eq!(
+            offset,
+            stream.len(),
+            "expected types cover the whole stream"
+        );
     }
 
     #[test]
@@ -218,7 +238,492 @@ mod tests {
         assert!((schema.damping - 0.9).abs() < 1e-6);
     }
 
+    #[test]
+    fn hinge_builds_two_angular_rows_and_a_stable_ball_socket() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let data = HingeConstraintData::default();
+        assert_stream(
+            &data,
+            &input(&s, &a, &b),
+            &[
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::StableBallSocket,
+            ],
+            224,
+        );
+    }
+
+    #[test]
+    fn hinge_hard_factors_build_angular_1d_rows() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let mut data = HingeConstraintData::default();
+        data.atoms.two_d_ang.tau_factor = -1.0;
+        let inp = input(&s, &a, &b);
+        assert_stream(
+            &data,
+            &inp,
+            &[
+                SchemaType::Angular1D,
+                SchemaType::Angular1D,
+                SchemaType::StableBallSocket,
+            ],
+            192,
+        );
+
+        let mut stream = SchemaStream::new();
+        data.build_jacobian(&inp, &mut stream);
+        assert_eq!(stream.get::<Angular1DSchema>(0).jac.angular[1].w, 0.0);
+    }
+
+    #[test]
+    fn fixed_builds_stable_socket_and_stable_angular_3d() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let data = FixedConstraintData::default();
+        let inp = input(&s, &a, &b);
+        assert_stream(
+            &data,
+            &inp,
+            &[SchemaType::StableBallSocket, SchemaType::Angular3D],
+            224,
+        );
+
+        let mut stream = SchemaStream::new();
+        data.build_jacobian(&inp, &mut stream);
+        let ang = stream.get::<StableAngular3DSchema>(128);
+        assert_eq!(ang.get_type(), SchemaType::Angular3D);
+        assert!((ang.data.y - 60.0 * 0.8).abs() < 1e-4);
+        assert!((ang.data.w - 0.9).abs() < 1e-6);
+        assert!(ang.data.z > 0.0 && ang.data.z <= REAL_MAX);
+        assert_eq!(ang.pivot_a, Quaternion::IDENTITY);
+        assert_eq!(ang.pivot_b, Quaternion::IDENTITY);
+        assert_eq!(xyz(&ang.initial_ang_error), [0.0, 0.0, 0.0]);
+        assert!((ang.initial_ang_error.w - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rotational_builds_three_angular_rows() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let data = RotationalConstraintData::default();
+        let inp = input(&s, &a, &b);
+        assert_stream(
+            &data,
+            &inp,
+            &[
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+            ],
+            144,
+        );
+
+        let mut stream = SchemaStream::new();
+        data.build_jacobian(&inp, &mut stream);
+        // SDK quirk: the multi-axis branch uses the atom factors directly.
+        let row = stream.get::<AngularUserTau1DSchema>(0);
+        assert_eq!(row.tau, 1.0);
+        assert_eq!(row.damping, 1.0);
+    }
+
+    #[test]
+    fn angular_friction_zero_torque_skips_all_axes() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let data = AngularFrictionConstraintData::default();
+        let inp = input(&s, &a, &b);
+        assert_stream(&data, &inp, &[SchemaType::ShiftSolverResultsPointer], 16);
+
+        let mut stream = SchemaStream::new();
+        data.build_jacobian(&inp, &mut stream);
+        let skip = stream.get::<ShiftSolverResultsPointerSchema>(0);
+        assert_eq!(skip.num_solver_results_to_skip, 6);
+    }
+
+    #[test]
+    fn angular_friction_builds_rows_from_runtime() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let mut data = AngularFrictionConstraintData::default();
+        data.set_max_friction_torque(5.0);
+
+        let mut runtime = [SolverResults::default(); 6];
+        runtime[0].internal_solver_data = 1.0;
+        runtime[2].internal_solver_data = 2.0;
+        runtime[4].internal_solver_data = 3.0;
+        let inp = BuildInput {
+            settings: &s,
+            body_a: &a,
+            body_b: &b,
+            base_a_diff_com_a: Transform::IDENTITY,
+            base_b_diff_com_a: Transform::IDENTITY,
+            runtime: Some(&runtime),
+        };
+        assert_stream(
+            &data,
+            &inp,
+            &[
+                SchemaType::AngularFriction1D,
+                SchemaType::AngularFriction1D,
+                SchemaType::AngularFriction1D,
+            ],
+            144,
+        );
+
+        let mut stream = SchemaStream::new();
+        data.build_jacobian(&inp, &mut stream);
+        for (i, internal) in [1.0_f32, 2.0, 3.0].into_iter().enumerate() {
+            let sc = stream.get::<AngularFriction1DSchema>(i * 48);
+            assert_eq!(sc.friction_index, i as u32);
+            assert_eq!(sc.jac.angular[1].w, internal);
+            assert!((sc.max_impulse - 5.0 / 240.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn ang_limit_builds_one_limits_schema_or_skips_one() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let inp = input(&s, &a, &b);
+
+        let atom = AngLimitAtom {
+            min_angle: -0.5,
+            max_angle: 0.5,
+            ..AngLimitAtom::default()
+        };
+        let mut stream = SchemaStream::new();
+        build_jacobian_from_atoms(&[Atom::AngLimit(atom)], &inp, &mut stream);
+        assert_eq!(stream.len(), 48);
+        let sc = stream.get::<AngularLimits1DSchema>(0);
+        assert_eq!(sc.get_type(), SchemaType::AngularLimits1D);
+        assert!((sc.min_rhs - 30.0).abs() < 1e-4);
+        assert!((sc.max_rhs + 30.0).abs() < 1e-4);
+        assert_eq!(sc.jac.angular[1].w, 0.0);
+
+        let disabled = AngLimitAtom {
+            is_enabled: 0,
+            ..AngLimitAtom::default()
+        };
+        let mut stream = SchemaStream::new();
+        build_jacobian_from_atoms(&[Atom::AngLimit(disabled)], &inp, &mut stream);
+        assert_eq!(stream.len(), 16);
+        assert_eq!(
+            stream
+                .get::<ShiftSolverResultsPointerSchema>(0)
+                .num_solver_results_to_skip,
+            1
+        );
+    }
+
+    #[test]
+    fn twist_limit_builds_one_limits_schema_or_skips_one() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let inp = input(&s, &a, &b);
+
+        let mut stream = SchemaStream::new();
+        build_jacobian_from_atoms(
+            &[Atom::TwistLimit(TwistLimitAtom::default())],
+            &inp,
+            &mut stream,
+        );
+        assert_eq!(stream.len(), 48);
+        assert_eq!(
+            stream.get::<AngularLimits1DSchema>(0).get_type(),
+            SchemaType::AngularLimits1D
+        );
+
+        let disabled = TwistLimitAtom {
+            is_enabled: 0,
+            ..TwistLimitAtom::default()
+        };
+        let mut stream = SchemaStream::new();
+        build_jacobian_from_atoms(&[Atom::TwistLimit(disabled)], &inp, &mut stream);
+        assert_eq!(stream.len(), 16);
+        assert_eq!(
+            stream
+                .get::<ShiftSolverResultsPointerSchema>(0)
+                .num_solver_results_to_skip,
+            1
+        );
+    }
+
     fn xyz(v: &Vector4) -> [f32; 3] {
         [v.x, v.y, v.z]
+    }
+
+    fn assert_xyz_close(v: &Vector4, want: [f32; 3]) {
+        let got = xyz(v);
+        for i in 0..3 {
+            assert!(
+                (got[i] - want[i]).abs() < 1e-5,
+                "lane {i}: got {got:?}, want {want:?}"
+            );
+        }
+    }
+
+    fn z_rotation_90() -> RotationMatrix3 {
+        RotationMatrix3 {
+            col0: Vector4 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+                w: 0.0,
+            },
+            col1: Vector4 {
+                x: -1.0,
+                y: 0.0,
+                z: 0.0,
+                w: 0.0,
+            },
+            col2: Vector4 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+                w: 0.0,
+            },
+        }
+    }
+
+    #[test]
+    fn fixed_rotated_input_builds_the_sdk_pivots_and_initial_error() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let inp = BuildInput {
+            settings: &s,
+            body_a: &a,
+            body_b: &b,
+            base_a_diff_com_a: Transform {
+                rotation: z_rotation_90(),
+                translation: Vector4::ZERO,
+            },
+            base_b_diff_com_a: Transform::IDENTITY,
+            runtime: None,
+        };
+        let mut stream = SchemaStream::new();
+        FixedConstraintData::default().build_jacobian(&inp, &mut stream);
+        let ang = stream.get::<StableAngular3DSchema>(128);
+        let half_sqrt2 = core::f32::consts::FRAC_1_SQRT_2;
+        assert!(ang.pivot_a.x.abs() < 1e-6);
+        assert!(ang.pivot_a.y.abs() < 1e-6);
+        assert!((ang.pivot_a.z - half_sqrt2).abs() < 1e-6);
+        assert!((ang.pivot_a.w - half_sqrt2).abs() < 1e-6);
+        assert!(ang.initial_ang_error.x.abs() < 1e-6);
+        assert!(ang.initial_ang_error.y.abs() < 1e-6);
+        assert!((ang.initial_ang_error.z + half_sqrt2).abs() < 1e-6);
+        assert!((ang.initial_ang_error.w - half_sqrt2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ang_limit_uses_the_runtime_screw_angle() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let runtime = [SolverResults {
+            impulse_applied: 0.0,
+            internal_solver_data: REAL_PI + 0.1,
+        }];
+        let inp = BuildInput {
+            settings: &s,
+            body_a: &a,
+            body_b: &b,
+            base_a_diff_com_a: Transform::IDENTITY,
+            base_b_diff_com_a: Transform::IDENTITY,
+            runtime: Some(&runtime),
+        };
+        let atom = AngLimitAtom {
+            min_angle: -0.5,
+            max_angle: 0.5,
+            ..AngLimitAtom::default()
+        };
+        let mut stream = SchemaStream::new();
+        build_jacobian_from_atoms(&[Atom::AngLimit(atom)], &inp, &mut stream);
+        let sc = stream.get::<AngularLimits1DSchema>(0);
+        // lastAngle = -internal = -(pi + 0.1), unwrap lands on -2pi.
+        let expected_rhs = (-2.0 * REAL_PI) * (-60.0);
+        assert!((sc.jac.angular[1].w - expected_rhs).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ang_single_axis_builds_one_row_along_the_cross_product() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let inp = input(&s, &a, &b);
+        let atom = AngAtom {
+            constrained_axes: [0, 1, 2],
+            num_constrained_axes: 1,
+            ..AngAtom::default()
+        };
+        let mut stream = SchemaStream::new();
+        build_jacobian_from_atoms(&[Atom::Ang(atom)], &inp, &mut stream);
+        assert_eq!(stream.len(), 48);
+        let sc = stream.get::<AngularUserTau1DSchema>(0);
+        assert_xyz_close(&sc.jac.angular[0], [1.0, 0.0, 0.0]);
+        assert_xyz_close(&sc.jac.angular[1], [-1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn two_d_ang_body_a_swaps_the_base_rotations() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let inp = BuildInput {
+            settings: &s,
+            body_a: &a,
+            body_b: &b,
+            base_a_diff_com_a: Transform {
+                rotation: z_rotation_90(),
+                translation: Vector4::ZERO,
+            },
+            base_b_diff_com_a: Transform::IDENTITY,
+            runtime: None,
+        };
+        let atom = TwoDAngularAtom {
+            free_rotation_axis: 0,
+            body_space_index: BodySpaceIndex::BodyA,
+            ..TwoDAngularAtom::default()
+        };
+        let mut stream = SchemaStream::new();
+        build_jacobian_from_atoms(&[Atom::TwoDAngular(atom)], &inp, &mut stream);
+        assert_eq!(stream.len(), 96);
+        let first = stream.get::<AngularUserTau1DSchema>(0);
+        assert_xyz_close(&first.jac.angular[0], [0.0, 0.0, 1.0]);
+        assert_xyz_close(&first.jac.angular[1], [0.0, 0.0, -1.0]);
+        assert_eq!(first.jac.angular[1].w, 1.0);
+        let second = stream.get::<AngularUserTau1DSchema>(48);
+        assert_xyz_close(&second.jac.angular[0], [1.0, 0.0, 0.0]);
+        assert_eq!(second.jac.angular[1].w, 0.0);
+    }
+
+    #[test]
+    fn runtime_cursor_advances_across_atoms() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let mut runtime = [SolverResults::default(); 5];
+        runtime[0].internal_solver_data = 99.0;
+        runtime[1].internal_solver_data = 1.0;
+        runtime[3].internal_solver_data = 2.0;
+        let inp = BuildInput {
+            settings: &s,
+            body_a: &a,
+            body_b: &b,
+            base_a_diff_com_a: Transform::IDENTITY,
+            base_b_diff_com_a: Transform::IDENTITY,
+            runtime: Some(&runtime),
+        };
+        let atoms = [
+            Atom::AngLimit(AngLimitAtom {
+                is_enabled: 0,
+                ..AngLimitAtom::default()
+            }),
+            Atom::AngFriction(AngFrictionAtom {
+                max_friction_torque: 5.0,
+                num_friction_axes: 2,
+                ..AngFrictionAtom::default()
+            }),
+        ];
+        let mut stream = SchemaStream::new();
+        build_jacobian_from_atoms(&atoms, &inp, &mut stream);
+        assert_eq!(stream.len(), 16 + 2 * 48);
+        assert_eq!(
+            stream.get::<AngularFriction1DSchema>(16).jac.angular[1].w,
+            1.0
+        );
+        assert_eq!(
+            stream.get::<AngularFriction1DSchema>(64).jac.angular[1].w,
+            2.0
+        );
+    }
+
+    #[test]
+    fn fixed_with_shifted_body_com_uses_com_for_the_base_translation() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 1.0, 0.0]);
+        let data = FixedConstraintData::default();
+        let mut stream = SchemaStream::new();
+        data.build_jacobian(&input(&s, &a, &b), &mut stream);
+
+        let socket = stream.get::<StableBallSocketSchema>(0);
+        assert_eq!(socket.arm_length_a(), 0.0);
+        assert_eq!(socket.arm_length_b(), 0.0);
+        assert_xyz_close(&socket.current_error, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn twist_limit_computes_angles_and_wraps_out_of_range() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+
+        // Body B is rotated +90° about X. The twist angle comes out as -pi/2,
+        // so rhs = angle * -invDt = +30*pi.
+        let inp = BuildInput {
+            settings: &s,
+            body_a: &a,
+            body_b: &b,
+            base_a_diff_com_a: Transform::IDENTITY,
+            base_b_diff_com_a: Transform {
+                rotation: RotationMatrix3 {
+                    col0: Vector4 {
+                        x: 1.0,
+                        y: 0.0,
+                        z: 0.0,
+                        w: 0.0,
+                    },
+                    col1: Vector4 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 1.0,
+                        w: 0.0,
+                    },
+                    col2: Vector4 {
+                        x: 0.0,
+                        y: -1.0,
+                        z: 0.0,
+                        w: 0.0,
+                    },
+                },
+                translation: Vector4::ZERO,
+            },
+            runtime: None,
+        };
+        let mut stream = SchemaStream::new();
+        build_jacobian_from_atoms(
+            &[Atom::TwistLimit(TwistLimitAtom::default())],
+            &inp,
+            &mut stream,
+        );
+        let sc = stream.get::<AngularLimits1DSchema>(0);
+        assert!((sc.jac.angular[1].w - 30.0 * REAL_PI).abs() < 1e-3);
+        assert_xyz_close(&sc.jac.angular[0], [1.0, 0.0, 0.0]);
+        assert_xyz_close(&sc.jac.angular[1], [-1.0, 0.0, 0.0]);
+
+        // Identity bases give angle 0; with limits [3, 4] the center is 3.5, so
+        // normalize wraps the angle up by 2*pi (rhs = 2*pi * -60 = -120*pi).
+        let inp = input(&s, &a, &b);
+        let atom = TwistLimitAtom {
+            min_angle: 3.0,
+            max_angle: 4.0,
+            ..TwistLimitAtom::default()
+        };
+        let mut stream = SchemaStream::new();
+        build_jacobian_from_atoms(&[Atom::TwistLimit(atom)], &inp, &mut stream);
+        let sc = stream.get::<AngularLimits1DSchema>(0);
+        assert!((sc.jac.angular[1].w + 120.0 * REAL_PI).abs() < 1e-3);
     }
 }
