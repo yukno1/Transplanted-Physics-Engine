@@ -7,20 +7,87 @@
 //!
 //! Each slice lands one `build/*` file per schema category (plan §4.4):
 //! `lin` (linear/bilateral), `stable` (in-place ball-socket / stiff spring),
-//! `angular` (1D/3D angular, limits, friction). P3d–P3f add the remaining
-//! limit, motor and pulley/special files; the dispatch walk already knows the
-//! atom order, so a new family only has to fill in its own `build…` function.
+//! `angular` (1D/3D angular, limits, friction), `limits` (deformable
+//! linear/angular, elliptical and cone limits). P3e–P3f add the remaining
+//! motor and pulley/special files; the dispatch walk already knows the atom
+//! order, so a new family only has to fill in its own `build…` function.
 //!
 //! The per-family entry point is
 //! [`ConstraintData::build_jacobian`](crate::phys_solver::constraint_atom::data::ConstraintData::build_jacobian);
 //! until P5 wires the world switch nothing outside this module calls it.
 
+use crate::base_math::{Mat3, Quat, Vec3};
+use crate::phys_solver::constraint_atom::atom::{Quaternion, RotationMatrix3, Vector4};
+
 pub(crate) mod angular;
 pub(crate) mod dispatch;
+pub(crate) mod limits;
 pub(crate) mod lin;
 pub(crate) mod stable;
 
 pub use dispatch::{BuildInput, build_jacobian_from_atoms};
+
+/// Atom `Vector4` xyz as a `base_math` vector.
+pub(crate) fn xyz(v: &Vector4) -> Vec3 {
+    Vec3::new(v.x, v.y, v.z)
+}
+
+/// A `base_math` vector as an atom `Vector4` with the given `w` lane.
+pub(crate) fn from_xyz(v: Vec3, w: f32) -> Vector4 {
+    Vector4 {
+        x: v.x,
+        y: v.y,
+        z: v.z,
+        w,
+    }
+}
+
+/// Three-lane dot product (the `w` lane is ignored).
+pub(crate) fn dot3(a: &Vector4, b: &Vector4) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// Three-lane cross product (`w` = 0).
+pub(crate) fn cross3(a: &Vector4, b: &Vector4) -> Vector4 {
+    Vector4 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+        w: 0.0,
+    }
+}
+
+/// The column-major `hkMatrix3` as a `base_math` matrix.
+pub(crate) fn mat3_from_rotation(rotation: &RotationMatrix3) -> Mat3 {
+    Mat3::from_cols(
+        xyz(&rotation.col0),
+        xyz(&rotation.col1),
+        xyz(&rotation.col2),
+    )
+}
+
+pub(crate) fn to_glam_quat(q: Quaternion) -> Quat {
+    Quat::from_xyzw(q.x, q.y, q.z, q.w)
+}
+
+pub(crate) fn from_glam_quat(q: Quat) -> Quaternion {
+    Quaternion {
+        x: q.x,
+        y: q.y,
+        z: q.z,
+        w: q.w,
+    }
+}
+
+/// `hkVector4::mul(hkSimdReal)` — scale all four lanes.
+pub(crate) fn scale4(v: Vector4, scale: f32) -> Vector4 {
+    Vector4 {
+        x: v.x * scale,
+        y: v.y * scale,
+        z: v.z * scale,
+        w: v.w * scale,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -32,6 +99,7 @@ mod tests {
     };
     use crate::phys_solver::constraint_atom::data::angular_friction::AngularFrictionConstraintData;
     use crate::phys_solver::constraint_atom::data::ball_and_socket::BallAndSocketConstraintData;
+    use crate::phys_solver::constraint_atom::data::deformable_fixed::DeformableFixedConstraintData;
     use crate::phys_solver::constraint_atom::data::fixed::FixedConstraintData;
     use crate::phys_solver::constraint_atom::data::hinge::HingeConstraintData;
     use crate::phys_solver::constraint_atom::data::point_to_plane::PointToPlaneConstraintData;
@@ -155,6 +223,20 @@ mod tests {
         let data = StiffSpringConstraintData::default();
         let input = input(&s, &a, &b);
         assert_stream(&data, &input, &[SchemaType::StableStiffSpring], 128);
+    }
+
+    #[test]
+    fn deformable_fixed_builds_lin_then_ang() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let data = DeformableFixedConstraintData::default();
+        assert_stream(
+            &data,
+            &input(&s, &a, &b),
+            &[SchemaType::DeformableLin3D, SchemaType::DeformableAng3D],
+            368,
+        );
     }
 
     #[test]

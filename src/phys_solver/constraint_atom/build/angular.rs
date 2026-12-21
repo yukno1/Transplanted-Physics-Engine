@@ -3,11 +3,10 @@
 //! P3c covers the angular atoms: `2dAng`, `Ang`, `3dAng`, `AngLimit`,
 //! `TwistLimit` and `AngFriction`, emitting schemas 11/12/13/14/23.
 
-use crate::base_math::{Mat3, Quat, QuatExt, Vec3, quat_normalize};
+use crate::base_math::{Quat, QuatExt, quat_normalize};
 use crate::phys_solver::constraint_atom::atom::{
-    AngAtom, AngFrictionAtom, AngLimitAtom, AtomStiffness, BodySpaceIndex, ConstraintAtom,
-    Quaternion, REAL_PI, RotationMatrix3, ThreeDAngularAtom, Transform, TwistLimitAtom,
-    TwoDAngularAtom, Vector4, to_range,
+    AngAtom, AngFrictionAtom, AngLimitAtom, AtomStiffness, BodySpaceIndex, ConstraintAtom, REAL_PI,
+    ThreeDAngularAtom, Transform, TwistLimitAtom, TwoDAngularAtom, Vector4, to_range,
 };
 use crate::phys_solver::constraint_atom::info::{SchemaTotals, schema};
 use crate::phys_solver::constraint_atom::schema::{
@@ -16,6 +15,7 @@ use crate::phys_solver::constraint_atom::schema::{
 };
 
 use super::dispatch::{BuildInput, column, skip_solver_results};
+use super::{cross3, dot3, from_glam_quat, mat3_from_rotation, to_glam_quat};
 
 /// `hknp1dAngularBilateralConstraintUserTauBuildJacobian` — one angular row,
 /// selecting `Angular1D` when either tau/damping factor is negative.
@@ -382,50 +382,12 @@ fn normalize_relative_angle(angle_in: f32, min_angle: f32, max_angle: f32) -> f3
     angle
 }
 
-fn xyz(v: &Vector4) -> Vec3 {
-    Vec3::new(v.x, v.y, v.z)
-}
-
-fn dot3(a: &Vector4, b: &Vector4) -> f32 {
-    a.x * b.x + a.y * b.y + a.z * b.z
-}
-
-fn cross3(a: &Vector4, b: &Vector4) -> Vector4 {
-    Vector4 {
-        x: a.y * b.z - a.z * b.y,
-        y: a.z * b.x - a.x * b.z,
-        z: a.x * b.y - a.y * b.x,
-        w: 0.0,
-    }
-}
-
 fn neg(v: Vector4) -> Vector4 {
     Vector4 {
         x: -v.x,
         y: -v.y,
         z: -v.z,
         w: -v.w,
-    }
-}
-
-fn mat3_from_rotation(rotation: &RotationMatrix3) -> Mat3 {
-    Mat3::from_cols(
-        xyz(&rotation.col0),
-        xyz(&rotation.col1),
-        xyz(&rotation.col2),
-    )
-}
-
-fn to_glam_quat(q: Quaternion) -> Quat {
-    Quat::from_xyzw(q.x, q.y, q.z, q.w)
-}
-
-fn from_glam_quat(q: Quat) -> Quaternion {
-    Quaternion {
-        x: q.x,
-        y: q.y,
-        z: q.z,
-        w: q.w,
     }
 }
 

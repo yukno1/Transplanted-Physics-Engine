@@ -9,7 +9,7 @@
 //! transforms in place, exactly as the SDK's `baseADiffComA` /
 //! `baseBDiffComA` references do.
 
-use crate::base_math::{Mat3, Vec3, Vec4};
+use crate::base_math::{Mat3, Vec4};
 use crate::phys_solver::constraint_atom::atom::{
     Atom, REAL_MAX, RotationMatrix3, SetLocalRotationsAtom, SetLocalTransformsAtom,
     SetLocalTranslationsAtom, Transform, Vector4,
@@ -24,11 +24,16 @@ use super::angular::{
     build_jacobian_from_ang_atom, build_jacobian_from_ang_friction_atom,
     build_jacobian_from_ang_limit_atom, build_jacobian_from_twist_limit_atom,
 };
+use super::limits::{
+    build_jacobian_from_ang_deformable_atom, build_jacobian_from_cone_limit_atom,
+    build_jacobian_from_elliptical_limit_atom, build_jacobian_from_lin_deformable_atom,
+};
 use super::lin::build_jacobian_from_lin_atom;
 use super::stable::{
     Stabilization, build_jacobian_from_stiff_spring_atom, build_schema_from_ball_socket_atom,
     setup_stabilization_from_atom,
 };
+use super::{from_xyz, xyz};
 
 /// Everything a build needs besides the atoms themselves: the per-step settings,
 /// the two bodies, and the *input* base transforms (world ← core rotations).
@@ -126,8 +131,20 @@ pub fn build_jacobian_from_atoms(atoms: &[Atom], input: &BuildInput, out: &mut S
                 max_angular_impulse,
                 out,
             ),
+            Atom::DeformableLin(a) => {
+                build_jacobian_from_lin_deformable_atom(a, &base_a, &base_b, input, out)
+            }
+            Atom::DeformableAng(a) => {
+                build_jacobian_from_ang_deformable_atom(a, &base_a, &base_b, input, out)
+            }
+            Atom::EllipticalLimit(a) => {
+                build_jacobian_from_elliptical_limit_atom(a, &base_a, &base_b, input, out)
+            }
+            Atom::ConeLimit(a) => {
+                build_jacobian_from_cone_limit_atom(a, &base_a, &base_b, input, out)
+            }
             other => unimplemented!(
-                "atom type {:?} has no Jacobian build path yet (P3d–P3f)",
+                "atom type {:?} has no Jacobian build path yet (P3e–P3f)",
                 other.atom_type()
             ),
         }
@@ -197,21 +214,8 @@ fn set_local_rotations_from_atom(
     base_b.rotation = matmul(&input.base_b_diff_com_a.rotation, &atom.rotation_b);
 }
 
-fn xyz(v: &Vector4) -> Vec3 {
-    Vec3::new(v.x, v.y, v.z)
-}
-
-fn from_xyz(v: Vec3, w: f32) -> Vector4 {
-    Vector4 {
-        x: v.x,
-        y: v.y,
-        z: v.z,
-        w,
-    }
-}
-
 /// `base_math::Vec4` (body COM) as an atom `Vector4`.
-fn base_to_atom(v: &Vec4) -> Vector4 {
+pub(crate) fn base_to_atom(v: &Vec4) -> Vector4 {
     Vector4 {
         x: v.x,
         y: v.y,

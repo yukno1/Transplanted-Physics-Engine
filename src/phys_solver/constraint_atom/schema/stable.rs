@@ -6,6 +6,8 @@
 //! the deformable/elliptical *solve* math (matrix products, error estimates)
 //! still belongs to P4. See [`crate::phys_solver::constraint_atom::schema`].
 
+use crate::base_math::{Quat, quat_normalize};
+
 use super::{JacobianSchema, SchemaType};
 use crate::phys_solver::constraint_atom::atom::{Quaternion, Vector4};
 
@@ -35,6 +37,38 @@ fn normalized_arm(v: Vector4, eps_sqrd: f32) -> Vector4 {
             z: BACKUP,
             w: 0.0,
         }
+    }
+}
+
+fn scale4(v: Vector4, scale: f32) -> Vector4 {
+    Vector4 {
+        x: v.x * scale,
+        y: v.y * scale,
+        z: v.z * scale,
+        w: v.w * scale,
+    }
+}
+
+fn xyz_length(v: Vector4) -> f32 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+}
+
+fn with_xyz_w(v: Vector4, w: f32) -> Vector4 {
+    Vector4 {
+        x: v.x,
+        y: v.y,
+        z: v.z,
+        w,
+    }
+}
+
+fn normalize_quat(q: Quaternion) -> Quaternion {
+    let q = quat_normalize(Quat::from_xyzw(q.x, q.y, q.z, q.w));
+    Quaternion {
+        x: q.x,
+        y: q.y,
+        z: q.z,
+        w: q.w,
     }
 }
 
@@ -387,6 +421,37 @@ impl DeformableLin3DSchema {
     pub fn init_deformable_lin(&mut self) {
         self.set_type(SchemaType::DeformableLin3D);
     }
+
+    pub fn set_strength(
+        &mut self,
+        time_step: f32,
+        yield_diag: Vector4,
+        yield_off_diag: Vector4,
+        ultimate_diag: Vector4,
+        ultimate_off_diag: Vector4,
+    ) {
+        self.yield_strength_diag = scale4(yield_diag, time_step);
+        self.yield_strength_off_diag = scale4(yield_off_diag, time_step);
+        self.ultimate_strength_diag = scale4(ultimate_diag, time_step);
+        self.ultimate_strength_off_diag = scale4(ultimate_off_diag, time_step);
+    }
+
+    pub fn set_pivots(&mut self, arm_a: Vector4, arm_b: Vector4) {
+        self.pivot_a = with_xyz_w(arm_a, xyz_length(arm_a));
+        self.pivot_b = with_xyz_w(arm_b, xyz_length(arm_b));
+    }
+
+    pub fn set_offsets(&mut self, offset_a: Vector4, offset_b: Vector4) {
+        self.offset_a = offset_a;
+        self.offset_b = offset_b;
+    }
+
+    pub fn set_data(&mut self, erp: f32, tau: f32, initial_distance: f32, max_distance: f32) {
+        self.ultimate_strength_diag.w = tau;
+        self.ultimate_strength_off_diag.w = erp;
+        self.offset_a.w = initial_distance;
+        self.offset_b.w = max_distance;
+    }
 }
 
 impl JacobianSchema for DeformableLin3DSchema {
@@ -436,6 +501,41 @@ pub struct DeformableAng3DSchema {
 impl DeformableAng3DSchema {
     pub fn init_deformable_ang(&mut self) {
         self.set_type(SchemaType::DeformableAng3D);
+    }
+
+    pub fn set_strength(
+        &mut self,
+        time_step: f32,
+        yield_diag: Vector4,
+        yield_off_diag: Vector4,
+        ultimate_diag: Vector4,
+        ultimate_off_diag: Vector4,
+    ) {
+        self.yield_strength_diag = scale4(yield_diag, time_step);
+        self.yield_strength_off_diag = scale4(yield_off_diag, time_step);
+        self.ultimate_strength_diag = scale4(ultimate_diag, time_step);
+        self.ultimate_strength_off_diag = scale4(ultimate_off_diag, time_step);
+    }
+
+    pub fn set_pivots(&mut self, core_from_pivot_a: Quaternion, core_from_pivot_b: Quaternion) {
+        self.core_from_pivot_a = normalize_quat(core_from_pivot_a);
+        self.core_from_pivot_b = normalize_quat(core_from_pivot_b);
+    }
+
+    pub fn set_offsets(
+        &mut self,
+        pivot_from_offset_a: Quaternion,
+        pivot_from_offset_b: Quaternion,
+    ) {
+        self.pivot_from_offset_a = pivot_from_offset_a;
+        self.pivot_from_offset_b = pivot_from_offset_b;
+    }
+
+    pub fn set_data(&mut self, erp: f32, tau: f32, cos_initial: f32, cos_max: f32) {
+        self.yield_strength_diag.w = tau;
+        self.yield_strength_off_diag.w = erp;
+        self.ultimate_strength_diag.w = cos_initial;
+        self.ultimate_strength_off_diag.w = cos_max;
     }
 }
 

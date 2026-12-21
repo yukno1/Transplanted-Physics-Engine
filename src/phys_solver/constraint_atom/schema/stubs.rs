@@ -1,5 +1,5 @@
-//! Compatible/placeholder schemas, control schemas, and the not-yet-wired
-//! wheel-friction / cone-limit / single-constraint-direct-solver schemas.
+//! Compatible/placeholder schemas, control schemas, the cone-limit schema and
+//! the not-yet-wired wheel-friction / single-constraint-direct-solver schemas.
 //!
 //! The 6 plan-designated placeholders (contact 2D/3D friction, `SetMass`,
 //! `SetCenterOfMass`, timer begin/end) keep their real type/size so the
@@ -7,13 +7,15 @@
 //! and (where the SDK does) their payload — but no build/solve path exists
 //! (matches "占位项保留类型/尺寸与空实现" in the plan §2.1). Control schemas
 //! ([`ShiftSolverResultsPointerSchema`], [`SingleConstraintDirectSolverSchema`])
-//! and the wheel-friction / cone-limit layouts are structural only; their
-//! solve semantics land in P4/P7.
+//! and the wheel-friction layout are structural only. `ConeLimitSchema` gained
+//! its builder math (`init_cone_limit` / `calculate_error`) in P3d; the solve
+//! semantics still land in P4/P7.
 
 use super::element::{Double2BilJacobian, Triple2Bil1AngJacobian};
 use super::{Float3, JacobianSchema, SchemaType};
+use crate::base_math::{Mat3, Quat, quat_normalize};
 use crate::phys_solver::constraint_atom::atom::{
-    PtrSlot, Quaternion, RotationMatrix3, Transform, Vector4,
+    ConeLimitAtom, PtrSlot, Quaternion, REAL_PI, RotationMatrix3, Transform, Vector4,
 };
 
 /// `hknpJacobian2dFrictionSchema` — contact friction (2 directions), 112 bytes.
@@ -306,11 +308,86 @@ pub struct ConeLimitSchema {
 }
 
 impl ConeLimitSchema {
-    /// P1b writes the type only; the full `initConeLimit` matrix/error math
-    /// (`m_aFromB.set`, `calculateError`) lands in P3.
-    pub fn init_cone_limit(&mut self) {
+    /// `hknpJacobianConeLimitSchema::initConeLimit`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_cone_limit(
+        &mut self,
+        a_from_world: Mat3,
+        b_from_world: Mat3,
+        axis_a_in_a: Vector4,
+        axis_b_in_b: Vector4,
+        estimate_coefficients: Vector4,
+        cos_angle: f32,
+        tau: f32,
+        damping: f32,
+    ) {
+        let a_from_b = a_from_world * b_from_world.transpose();
+        let q = quat_normalize(Quat::from_mat3(&a_from_b));
+        self.a_from_b = Quaternion {
+            x: q.x,
+            y: q.y,
+            z: q.z,
+            w: q.w,
+        };
+        self.axis_a_in_a = Vector4 {
+            x: axis_a_in_a.x,
+            y: axis_a_in_a.y,
+            z: axis_a_in_a.z,
+            w: tau,
+        };
+        self.axis_b_in_b = Vector4 {
+            x: axis_b_in_b.x,
+            y: axis_b_in_b.y,
+            z: axis_b_in_b.z,
+            w: damping,
+        };
+        self.estimate_coefficients = estimate_coefficients;
+        let sin_angle = (1.0 - cos_angle * cos_angle).max(0.0).sqrt();
+        let error = self.calculate_error(sin_angle, cos_angle);
+        self.initial_min_error = error.x;
+        self.initial_max_error = error.y;
+        self.padding = [error.z, error.w];
         self.set_type(SchemaType::ConeLimit);
     }
+
+    /// `hknpJacobianConeLimitSchema::calculateError` — min error in `.x`,
+    /// max error in `.y` (positive means the limit is exceeded).
+    pub fn calculate_error(&self, sin_angle: f32, cos_angle: f32) -> Vector4 {
+        let inv_cos = self.estimate_coefficients;
+        let inv_cos_lanes = [inv_cos.x, inv_cos.y, inv_cos.z, inv_cos.w];
+        let tan_limits = [inv_cos.z, inv_cos.w, inv_cos.x, inv_cos.y];
+
+        let mut root = [0.0; 4];
+        for (root_lane, inv_cos_lane) in root.iter_mut().zip(inv_cos_lanes) {
+            let raw = (1.0 + inv_cos_lane * (inv_cos_lane - 2.0 * cos_angle)).max(0.0);
+            *root_lane = flip_sign(raw.sqrt(), inv_cos_lane);
+        }
+
+        let mut error = [0.0; 4];
+        for (i, inv_cos_lane) in inv_cos_lanes.into_iter().enumerate() {
+            let mut alt_error = sin_angle * inv_cos_lane - tan_limits[i];
+            let sign = flip_sign(cos_angle, inv_cos_lane);
+            if sign < 0.0 {
+                alt_error = flip_sign(REAL_PI, inv_cos_lane) - alt_error;
+            }
+            error[i] = if inv_cos_lane.abs() < ConeLimitAtom::INV_COS_ANGLE_THRESHOLD {
+                alt_error
+            } else {
+                root[i] - tan_limits[i]
+            };
+        }
+
+        Vector4 {
+            x: -error[0],
+            y: error[1],
+            z: error[2],
+            w: error[3],
+        }
+    }
+}
+
+fn flip_sign(value: f32, sign_mask: f32) -> f32 {
+    if sign_mask < 0.0 { -value } else { value }
 }
 
 impl JacobianSchema for ConeLimitSchema {
