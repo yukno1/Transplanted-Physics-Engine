@@ -282,6 +282,7 @@ fn rotate_inverse_vector(q: Quaternion, v: Vector4) -> Vector4 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::dispatch::BoundMotors;
     use super::*;
     use crate::base_math::{Mat3, Vec3, Vec4};
     use crate::phys_solver::constraint_atom::atom::{
@@ -334,6 +335,7 @@ mod tests {
             base_a_diff_com_a: Transform::IDENTITY,
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
+            motors: BoundMotors::default(),
         }
     }
 
@@ -455,6 +457,7 @@ mod tests {
             },
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
+            motors: BoundMotors::default(),
         };
         let atom = DeformableLinAtom {
             offset: Vector4 {
@@ -584,6 +587,7 @@ mod tests {
             },
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
+            motors: BoundMotors::default(),
         };
         let atom = Atom::EllipticalLimit(EllipticalLimitAtom::default());
         let stream = build_stream(atom, &inp);

@@ -11,13 +11,16 @@ use crate::base_types::HkResult;
 
 use super::{
     CloneMode, ClonedObjectMap, ConstraintData, ConstraintInfo, ConstraintType, RuntimeInfo,
-    SolverResults, get_constraint_info_util, make_clone_adjusted, motors_eq,
+    SolverResults, build_jacobian_from_atoms, get_constraint_info_util, make_clone_adjusted,
+    motors_eq,
 };
 use crate::phys_solver::constraint_atom::atom::{
     AngFrictionAtom, AngLimitAtom, AngMotorAtom, Atom, AtomStiffness, BallSocketAtom, PtrSlot,
     SetLocalTransformsAtom, SetupStabilizationAtom, Transform, TwoDAngularAtom,
 };
 use crate::phys_solver::constraint_atom::motor::{ConstraintMotor, make_motor_clone};
+use crate::phys_solver::constraint_atom::schema::SchemaStream;
+use crate::phys_solver::constraint_atom::{BoundMotors, BuildInput};
 
 /// Motor solver-result slot.
 pub const SOLVER_RESULT_MOTOR: usize = 0;
@@ -276,6 +279,18 @@ impl ConstraintData for LimitedHingeConstraintData {
     fn get_constraint_info(&self, out: &mut ConstraintInfo) {
         let atoms = self.atom_stream();
         get_constraint_info_util(&atoms, self.num_non_directly_solved_atoms(), out);
+    }
+
+    fn build_jacobian(&self, input: &BuildInput, out: &mut SchemaStream) {
+        let atoms = self.atom_stream();
+        let bound = BuildInput {
+            motors: BoundMotors {
+                ang: self.motor.as_deref(),
+                ..BoundMotors::default()
+            },
+            ..*input
+        };
+        build_jacobian_from_atoms(&atoms, &bound, out);
     }
 
     fn make_clone(

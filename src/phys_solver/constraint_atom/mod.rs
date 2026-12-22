@@ -41,7 +41,7 @@ pub use atom::{
     ThreeDAngularAtom, Transform, TwistLimitAtom, TwoDAngularAtom, Vector4, WheelFrictionAtom,
 };
 pub use bridge::{BRIDGE_SENTINEL_RESULTS, BridgeAtom, BridgeAtomBase};
-pub use build::{BuildInput, build_jacobian_from_atoms};
+pub use build::{BoundMotors, BuildInput, InstanceRuntime, build_jacobian_from_atoms};
 pub use data::{
     AppliedImpulses, CloneMode, ClonedObjectMap, ConstraintData, ConstraintType, Impulse,
     RuntimeInfo, SolverResults, UpdateAtomsResult,
@@ -50,6 +50,6 @@ pub use info::{ConstraintInfo, HEADER_SIZE, SchemaTotals};
 pub use motor::{
     CalcMotorDataCallback, CallbackConstraintMotor, CallbackType, ConstraintMotor,
     LimitedForceMotor, MAX_SIZE_CONSTRAINT_MOTOR, MotorInput, MotorOutput, MotorType,
-    PositionConstraintMotor, SpringDamperConstraintMotor, VelocityConstraintMotor,
+    PositionConstraintMotor, SpringDamperConstraintMotor, VelocityConstraintMotor, calc_motor_data,
     make_motor_clone,
 };

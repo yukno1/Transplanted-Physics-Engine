@@ -9,13 +9,16 @@ use std::sync::Arc;
 
 use super::{
     CloneMode, ClonedObjectMap, ConstraintData, ConstraintInfo, ConstraintType, RuntimeInfo,
-    SolverResults, get_constraint_info_util, make_clone_adjusted, motors_eq,
+    SolverResults, build_jacobian_from_atoms, get_constraint_info_util, make_clone_adjusted,
+    motors_eq,
 };
 use crate::phys_solver::constraint_atom::atom::{
     AngAtom, Atom, LinAtom, LinFrictionAtom, LinLimitAtom, LinMotorAtom, PtrSlot, REAL_MAX,
     SetLocalTransformsAtom, Transform,
 };
 use crate::phys_solver::constraint_atom::motor::{ConstraintMotor, make_motor_clone};
+use crate::phys_solver::constraint_atom::schema::SchemaStream;
+use crate::phys_solver::constraint_atom::{BoundMotors, BuildInput};
 
 /// Motor solver-result slot.
 pub const SOLVER_RESULT_MOTOR: usize = 0;
@@ -235,6 +238,23 @@ impl ConstraintData for PrismaticConstraintData {
     fn get_constraint_info(&self, out: &mut ConstraintInfo) {
         let atoms = self.atom_stream();
         get_constraint_info_util(&atoms, self.num_non_directly_solved_atoms(), out);
+    }
+
+    fn build_jacobian(&self, input: &BuildInput, out: &mut SchemaStream) {
+        let atoms = self.atom_stream();
+        let mut lin = [None; 3];
+        let axis = self.atoms.lin_motor.motor_axis as usize;
+        if axis < lin.len() {
+            lin[axis] = self.motor.as_deref();
+        }
+        let bound = BuildInput {
+            motors: BoundMotors {
+                lin,
+                ..BoundMotors::default()
+            },
+            ..*input
+        };
+        build_jacobian_from_atoms(&atoms, &bound, out);
     }
 
     fn make_clone(

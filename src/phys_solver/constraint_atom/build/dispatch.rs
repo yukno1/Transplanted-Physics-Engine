@@ -9,12 +9,15 @@
 //! transforms in place, exactly as the SDK's `baseADiffComA` /
 //! `baseBDiffComA` references do.
 
+use core::cell::Cell;
+
 use crate::base_math::{Mat3, Vec4};
 use crate::phys_solver::constraint_atom::atom::{
     Atom, REAL_MAX, RotationMatrix3, SetLocalRotationsAtom, SetLocalTransformsAtom,
     SetLocalTranslationsAtom, Transform, Vector4,
 };
 use crate::phys_solver::constraint_atom::data::SolverResults;
+use crate::phys_solver::constraint_atom::motor::ConstraintMotor;
 use crate::phys_solver::constraint_atom::schema::{SchemaStream, ShiftSolverResultsPointerSchema};
 use crate::phys_solver::constraint_atom::solver::body::AtomSolverBody;
 use crate::phys_solver::constraint_atom::solver_info::AtomSolverSettings;
@@ -28,27 +31,136 @@ use super::limits::{
     build_jacobian_from_ang_deformable_atom, build_jacobian_from_cone_limit_atom,
     build_jacobian_from_elliptical_limit_atom, build_jacobian_from_lin_deformable_atom,
 };
-use super::lin::build_jacobian_from_lin_atom;
+use super::lin::{
+    build_jacobian_from_lin_atom, build_jacobian_from_lin_friction_atom,
+    build_jacobian_from_lin_limit_atom,
+};
+use super::motors::{
+    build_jacobian_from_ang_motor_atom, build_jacobian_from_lin_motor_atom,
+    build_jacobian_from_ragdoll_motor_atom,
+};
 use super::stable::{
     Stabilization, build_jacobian_from_stiff_spring_atom, build_schema_from_ball_socket_atom,
     setup_stabilization_from_atom,
 };
 use super::{from_xyz, xyz};
 
+/// One constraint instance's runtime buffer (`out.m_instanceRuntime` in the
+/// SDK): the solver results array followed by the family's motor caches, laid
+/// out like the SDK `Runtime` structs. The byte offsets stored in motor atoms
+/// (`initialized_offset`, `previous_target*_offset`, ...) index this buffer,
+/// starting at the first solver result.
+///
+/// The bytes live in [`Cell`]s so the builders can read and update the cache
+/// through the shared `&BuildInput`, mirroring the SDK's `hknpConstraintQueryOut`.
+#[derive(Clone, Copy)]
+pub struct InstanceRuntime<'a> {
+    bytes: &'a [Cell<u8>],
+}
+
+impl<'a> InstanceRuntime<'a> {
+    pub fn new(bytes: &'a [Cell<u8>]) -> Self {
+        Self { bytes }
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// `hknpSolverResults` at result slot `index` (8 bytes), or `None` when the
+    /// buffer is too short.
+    pub fn solver_results(&self, index: usize) -> Option<SolverResults> {
+        let offset = index.checked_mul(core::mem::size_of::<SolverResults>())?;
+        if offset.checked_add(core::mem::size_of::<SolverResults>())? > self.bytes.len() {
+            return None;
+        }
+        Some(SolverResults {
+            impulse_applied: self.read_f32(offset),
+            internal_solver_data: self.read_f32(offset + 4),
+        })
+    }
+
+    /// Writes one `hknpSolverResults` slot; panics when out of bounds.
+    pub fn set_solver_results(&self, index: usize, results: SolverResults) {
+        let offset = index * core::mem::size_of::<SolverResults>();
+        assert!(
+            offset + core::mem::size_of::<SolverResults>() <= self.bytes.len(),
+            "instance runtime offset {offset} out of bounds (len {})",
+            self.bytes.len()
+        );
+        self.write_f32(offset, results.impulse_applied);
+        self.write_f32(offset + 4, results.internal_solver_data);
+    }
+
+    pub fn read_u8(&self, offset: usize) -> u8 {
+        self.cell(offset).get()
+    }
+
+    pub fn write_u8(&self, offset: usize, value: u8) {
+        self.cell(offset).set(value);
+    }
+
+    pub fn read_f32(&self, offset: usize) -> f32 {
+        let mut bytes = [0u8; 4];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = self.read_u8(offset + i);
+        }
+        f32::from_ne_bytes(bytes)
+    }
+
+    pub fn write_f32(&self, offset: usize, value: f32) {
+        let bytes = value.to_ne_bytes();
+        for (i, byte) in bytes.into_iter().enumerate() {
+            self.write_u8(offset + i, byte);
+        }
+    }
+
+    fn cell(&self, offset: usize) -> &Cell<u8> {
+        self.bytes.get(offset).unwrap_or_else(|| {
+            panic!(
+                "instance runtime offset {offset} out of bounds (len {})",
+                self.bytes.len()
+            )
+        })
+    }
+}
+
+/// Motor objects the walk binds to motor atoms. The atoms' `motor` / `motors`
+/// fields are layout-only `PtrSlot`s in the Rust port; the owning constraint
+/// data supplies the real references here (the SDK reaches them through the
+/// atom pointers).
+#[derive(Clone, Copy, Default)]
+pub struct BoundMotors<'a> {
+    /// `LinMotor` atoms, indexed by the atom's `motor_axis`.
+    pub lin: [Option<&'a dyn ConstraintMotor>; 3],
+    /// The `AngMotor` atom's motor.
+    pub ang: Option<&'a dyn ConstraintMotor>,
+    /// The `RagdollMotor` atom's three motors (slot 0 is also the SLERP motor).
+    pub ragdoll: [Option<&'a dyn ConstraintMotor>; 3],
+}
+
 /// Everything a build needs besides the atoms themselves: the per-step settings,
 /// the two bodies, and the *input* base transforms (world ← core rotations).
 /// The shifted translations come from each body's `com` (the SDK's
 /// `in.m_body*PositionDiffComA`). The running copies live in this walk.
+#[derive(Clone, Copy)]
 pub struct BuildInput<'a> {
     pub settings: &'a AtomSolverSettings,
     pub body_a: &'a AtomSolverBody,
     pub body_b: &'a AtomSolverBody,
     pub base_a_diff_com_a: Transform,
     pub base_b_diff_com_a: Transform,
-    /// The constraint's runtime solver results starting at atom 0, or `None`
-    /// for a fresh/absent runtime. When `Some`, the slice must cover every
-    /// atom's `num_solver_results()` (bounds are checked while building).
-    pub runtime: Option<&'a [SolverResults]>,
+    /// The constraint instance's runtime buffer (solver results + motor
+    /// caches), or `None` for a fresh build without runtime state. When
+    /// `Some`, solver results are read at the per-atom result cursor; motor
+    /// builders read and write the cache bytes at the atom's offsets.
+    pub runtime: Option<InstanceRuntime<'a>>,
+    /// Motor objects bound for this build.
+    pub motors: BoundMotors<'a>,
 }
 
 /// `hknpSolverBuildJacobianFromAtomsNotContact` — walk `atoms` and append one
@@ -105,6 +217,31 @@ pub fn build_jacobian_from_atoms(atoms: &[Atom], input: &BuildInput, out: &mut S
                 out,
             ),
             Atom::Lin(a) => build_jacobian_from_lin_atom(a, &base_a, &base_b, input, out),
+            Atom::LinLimit(a) => {
+                build_jacobian_from_lin_limit_atom(a, &base_a, &base_b, input, out)
+            }
+            Atom::LinFriction(a) => build_jacobian_from_lin_friction_atom(
+                a,
+                &base_a,
+                &base_b,
+                input,
+                runtime_cursor,
+                out,
+            ),
+            Atom::LinMotor(a) => {
+                build_jacobian_from_lin_motor_atom(a, &base_a, &base_b, input, runtime_cursor, out)
+            }
+            Atom::AngMotor(a) => {
+                build_jacobian_from_ang_motor_atom(a, &base_a, &base_b, input, runtime_cursor, out)
+            }
+            Atom::RagdollMotor(a) => build_jacobian_from_ragdoll_motor_atom(
+                a,
+                &base_a,
+                &base_b,
+                input,
+                runtime_cursor,
+                out,
+            ),
             Atom::TwoDAngular(a) => {
                 build_jacobian_from_2d_ang_atom(a, &base_a, &base_b, input, out)
             }
@@ -144,7 +281,7 @@ pub fn build_jacobian_from_atoms(atoms: &[Atom], input: &BuildInput, out: &mut S
                 build_jacobian_from_cone_limit_atom(a, &base_a, &base_b, input, out)
             }
             other => unimplemented!(
-                "atom type {:?} has no Jacobian build path yet (P3e–P3f)",
+                "atom type {:?} has no Jacobian build path yet (P3f)",
                 other.atom_type()
             ),
         }

@@ -15,7 +15,7 @@ use crate::phys_solver::constraint_atom::schema::{
 };
 
 use super::dispatch::{BuildInput, column, skip_solver_results};
-use super::{cross3, dot3, from_glam_quat, mat3_from_rotation, to_glam_quat};
+use super::{cross3, dot3, from_glam_quat, mat3_from_rotation, neg, to_glam_quat};
 
 /// `hknp1dAngularBilateralConstraintUserTauBuildJacobian` — one angular row,
 /// selecting `Angular1D` when either tau/damping factor is negative.
@@ -78,7 +78,7 @@ pub(crate) fn build_jacobian_from_2d_ang_atom(
     let damping = input.settings.damping * atom.damping_factor;
 
     build_angular_user_tau(input, zero, p1, p2, tau, damping, out);
-    build_angular_user_tau(input, zero, p2, neg(p1), tau, damping, out);
+    build_angular_user_tau(input, zero, p2, neg(&p1), tau, damping, out);
 }
 
 /// `buildJacobianFromAngAtom` — 1/2/3 constrained axes.
@@ -233,7 +233,7 @@ pub(crate) fn build_jacobian_from_ang_limit_atom(
 
     if let Some(runtime) = input.runtime {
         let last_angle = -runtime
-            .get(runtime_cursor)
+            .solver_results(runtime_cursor)
             .expect("runtime slice too short for AngLimit")
             .internal_solver_data;
         compute_screw_angle(last_angle, &mut angle);
@@ -303,7 +303,7 @@ pub(crate) fn build_jacobian_from_ang_friction_atom(
             .runtime
             .map(|runtime| {
                 runtime
-                    .get(runtime_cursor + i * results_per_row)
+                    .solver_results(runtime_cursor + i * results_per_row)
                     .expect("runtime slice too short for AngFriction")
                     .internal_solver_data
             })
@@ -320,7 +320,7 @@ pub(crate) fn build_jacobian_from_ang_friction_atom(
 
 /// `computeScrewAngle` — unwrap the current angle so it stays within pi of the
 /// previous step's angle (including whole turns).
-fn compute_screw_angle(last_angle: f32, current_angle: &mut f32) {
+pub(crate) fn compute_screw_angle(last_angle: f32, current_angle: &mut f32) {
     let max_limit = 10000.0 * REAL_PI;
     let clamped_last_angle = last_angle.clamp(-max_limit, max_limit);
     let diff = *current_angle - clamped_last_angle;
@@ -331,7 +331,7 @@ fn compute_screw_angle(last_angle: f32, current_angle: &mut f32) {
 
 /// `hknpInternalConstraintUtils_inlineCalcRelativeAngle` — returns the twist
 /// axis (possibly average of A/B) and the relative angle.
-fn calc_relative_angle(
+pub(crate) fn calc_relative_angle(
     twist_a: Vector4,
     twist_b: Vector4,
     plane_a: Vector4,
@@ -380,15 +380,6 @@ fn normalize_relative_angle(angle_in: f32, min_angle: f32, max_angle: f32) -> f3
         angle += two_pi;
     }
     angle
-}
-
-fn neg(v: Vector4) -> Vector4 {
-    Vector4 {
-        x: -v.x,
-        y: -v.y,
-        z: -v.z,
-        w: -v.w,
-    }
 }
 
 #[cfg(test)]

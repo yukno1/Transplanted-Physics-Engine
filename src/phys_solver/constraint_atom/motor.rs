@@ -508,6 +508,117 @@ impl Default for MotorOutput {
     }
 }
 
+/// `hkMath::clamp(x, mi, ma)` — the SDK's comparison form (no panic on NaN or
+/// an inverted range).
+fn hk_clamp(x: f32, min: f32, max: f32) -> f32 {
+    if x < min {
+        min
+    } else if x > max {
+        max
+    } else {
+        x
+    }
+}
+
+/// `hknpCalcMotorData` — evaluate the motor's force law into `output`.
+///
+/// Mirrors `original/.../Solver/ConstraintAtom/hknpMotorBuildJacobian.cpp`.
+/// The caller passes a fresh [`MotorOutput::default()`] (the C++ default
+/// ctor) so the callback branch sees the same starting fields.
+pub fn calc_motor_data(motor: &dyn ConstraintMotor, input: &MotorInput, output: &mut MotorOutput) {
+    let frame_dt = input.step_info.frame_delta_time;
+    let frame_inv_dt = input.step_info.frame_inv_delta_time;
+
+    match motor.motor_type() {
+        MotorType::Position => {
+            let Some(m) = motor.as_any().downcast_ref::<PositionConstraintMotor>() else {
+                return;
+            };
+            let delta = input.delta_target;
+            let error = input.position_error;
+
+            let mut recovery = error * m.proportional_recovery_velocity * frame_dt;
+            {
+                let rest_error = error - recovery;
+                let lin_speed = m.constant_recovery_velocity * frame_dt;
+                if rest_error.abs() > lin_speed {
+                    recovery += if rest_error > 0.0 {
+                        lin_speed
+                    } else {
+                        -lin_speed
+                    };
+                } else {
+                    recovery = error;
+                }
+            }
+
+            // The recovery should not overshoot the rhs.
+            {
+                let ferror = error.abs();
+                let last = input.last_results.internal_solver_data;
+                recovery = hk_clamp(recovery, -ferror - last, ferror - last);
+            }
+
+            output.target_velocity = (delta + recovery) * frame_inv_dt;
+            output.target_position = input.last_results.internal_solver_data;
+            output.max_force = m.limited_force.max_force;
+            output.min_force = m.limited_force.min_force;
+            output.tau = m.tau;
+            output.damping = m.damping;
+            output.target_velocity_factor = output.tau;
+        }
+        MotorType::Velocity => {
+            let Some(m) = motor.as_any().downcast_ref::<VelocityConstraintMotor>() else {
+                return;
+            };
+            if m.use_velocity_target_from_constraint_targets {
+                output.target_velocity = (input.delta_target + input.position_error) * frame_inv_dt;
+            } else {
+                output.target_velocity = m.velocity_target;
+            }
+            output.target_position = input.last_results.internal_solver_data;
+            output.tau = m.tau;
+            output.damping = m.damping;
+            output.max_force = m.limited_force.max_force;
+            output.min_force = m.limited_force.min_force;
+            output.target_velocity_factor = output.tau;
+        }
+        MotorType::SpringDamper => {
+            let Some(m) = motor.as_any().downcast_ref::<SpringDamperConstraintMotor>() else {
+                return;
+            };
+            output.target_velocity = 0.0;
+            output.target_position = input.delta_target + input.position_error;
+            let inv_mass = 1.0 / input.eff_mass;
+            let dt = input.step_info.sub_step_delta_time;
+
+            let tau = m.spring_constant * dt * dt * inv_mass;
+            output.tau = hk_clamp(tau, 0.0, 1.0);
+            let damp = m.spring_damping * dt * inv_mass;
+            output.damping = hk_clamp(damp, 0.0, 1.0);
+            output.max_force = m.limited_force.max_force;
+            output.min_force = m.limited_force.min_force;
+            // HNP-4600: target velocity scales by damping, not tau.
+            output.target_velocity_factor = output.damping;
+        }
+        MotorType::Callback => {
+            let Some(m) = motor.as_any().downcast_ref::<CallbackConstraintMotor>() else {
+                return;
+            };
+            if let Some(callback) = m.callback_func {
+                callback(m, input, output);
+            }
+            // HNP-4600: an untouched target velocity factor defaults to tau.
+            if output.target_velocity_factor <= -1.0 {
+                output.target_velocity_factor = output.tau;
+            }
+        }
+        MotorType::Invalid | MotorType::Max => {
+            // C++ asserts on an unknown motor type and leaves the output alone.
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Size reservation
 // ---------------------------------------------------------------------------
@@ -783,5 +894,128 @@ mod tests {
             size_of::<CallbackConstraintMotor>(),
             MAX_SIZE_CONSTRAINT_MOTOR
         );
+    }
+
+    fn settings() -> AtomSolverSettings {
+        AtomSolverSettings {
+            sub_step_delta_time: 1.0 / 60.0,
+            micro_step_delta_time: 1.0 / 240.0,
+            sub_step_inv_delta_time: 60.0,
+            frame_delta_time: 1.0 / 60.0,
+            frame_inv_delta_time: 60.0,
+            inv_num_steps: 4.0,
+            inv_num_steps_times_micro_steps: 16.0,
+            tau: 0.8,
+            damping: 0.9,
+            rhs_factor: 0.8 / 0.9 * 60.0,
+            friction_rhs_factor: 0.8 / 0.9 * 60.0,
+        }
+    }
+
+    fn make_input(
+        eff_mass: f32,
+        last_internal: f32,
+        delta_target: f32,
+        position_error: f32,
+    ) -> MotorInput {
+        MotorInput {
+            eff_mass,
+            step_info: settings(),
+            last_results: SolverResults {
+                impulse_applied: 0.0,
+                internal_solver_data: last_internal,
+            },
+            delta_target,
+            position_error,
+        }
+    }
+
+    fn assert_close(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-5, "got {a}, want {b}");
+    }
+
+    #[test]
+    fn position_motor_combines_proportional_and_constant_recovery() {
+        let input = make_input(1.0, 0.0, 0.25, 1.0);
+        let mut out = MotorOutput::default();
+        calc_motor_data(&PositionConstraintMotor::default(), &input, &mut out);
+        // recovery = 2/60 + 1/60 = 0.05; velocity = (0.25 + 0.05) * 60 = 18.
+        assert_close(out.target_velocity, 18.0);
+        assert_eq!(out.target_position, 0.0);
+        assert_eq!(out.max_force, 1.0e6);
+        assert_eq!(out.min_force, -1.0e6);
+        assert_eq!(out.tau, 0.8);
+        assert_eq!(out.damping, 1.0);
+        assert_eq!(out.target_velocity_factor, 0.8);
+    }
+
+    #[test]
+    fn position_motor_clamps_recovery_to_the_last_rhs() {
+        // last internal = 0.99 leaves only 0.01 of positive rhs headroom.
+        let input = make_input(1.0, 0.99, 0.0, 1.0);
+        let mut out = MotorOutput::default();
+        calc_motor_data(&PositionConstraintMotor::default(), &input, &mut out);
+        assert_close(out.target_velocity, 0.01 * 60.0);
+        assert_eq!(out.target_position, 0.99);
+    }
+
+    #[test]
+    fn velocity_motor_uses_target_or_constraint_targets() {
+        let input = make_input(1.0, 0.3, 0.5, 0.25);
+        let mut out = MotorOutput::default();
+        calc_motor_data(&VelocityConstraintMotor::default(), &input, &mut out);
+        assert_eq!(out.target_velocity, 1.0);
+        assert_eq!(out.target_position, 0.3);
+        assert_eq!(out.tau, 0.8);
+        assert_eq!(out.damping, 0.8);
+        assert_eq!(out.target_velocity_factor, 0.8);
+
+        let motor = VelocityConstraintMotor {
+            use_velocity_target_from_constraint_targets: true,
+            ..VelocityConstraintMotor::default()
+        };
+        let mut out = MotorOutput::default();
+        calc_motor_data(&motor, &input, &mut out);
+        assert_close(out.target_velocity, 0.75 * 60.0);
+    }
+
+    #[test]
+    fn spring_damper_motor_converts_to_tau_and_damping() {
+        let input = make_input(2.0, 0.7, 0.1, 0.2);
+        let motor = SpringDamperConstraintMotor::with_max_force(100.0, 10.0, 50.0);
+        let mut out = MotorOutput::default();
+        calc_motor_data(&motor, &input, &mut out);
+        // invMass = 0.5, dt = 1/60: tau = 100*dt²*0.5, damping = 10*dt*0.5.
+        assert_close(out.tau, 50.0 / 3600.0);
+        assert_close(out.damping, 5.0 / 60.0);
+        assert_eq!(out.target_position, 0.3);
+        assert_eq!(out.target_velocity, 0.0);
+        assert_eq!(out.max_force, 50.0);
+        assert_eq!(out.min_force, -50.0);
+        // HNP-4600: target velocity factor follows damping.
+        assert_eq!(out.target_velocity_factor, out.damping);
+    }
+
+    #[test]
+    fn callback_motor_defaults_target_velocity_factor_to_tau() {
+        fn sets_tau_only(_: &CallbackConstraintMotor, _: &MotorInput, out: &mut MotorOutput) {
+            out.tau = 0.25;
+            out.target_position = 3.0;
+        }
+        let motor = CallbackConstraintMotor::new(CallbackType::User0, sets_tau_only);
+        let input = make_input(1.0, 0.0, 0.0, 0.0);
+        let mut out = MotorOutput::default();
+        calc_motor_data(&motor, &input, &mut out);
+        assert_eq!(out.target_position, 3.0);
+        assert_eq!(out.target_velocity_factor, 0.25);
+
+        fn sets_factor(_: &CallbackConstraintMotor, _: &MotorInput, out: &mut MotorOutput) {
+            out.tau = 0.25;
+            out.target_velocity_factor = 0.6;
+        }
+        let motor = CallbackConstraintMotor::new(CallbackType::User1, sets_factor);
+        let mut out = MotorOutput::default();
+        calc_motor_data(&motor, &input, &mut out);
+        assert_eq!(out.target_velocity_factor, 0.6);
     }
 }

@@ -19,6 +19,7 @@ use crate::phys_solver::constraint_atom::schema::{
 };
 
 use super::dispatch::{BuildInput, skip_solver_results};
+use super::sub;
 
 /// `HK_QUADREAL_EPS` (2⁻²³).
 const EPS: f32 = f32::EPSILON;
@@ -322,15 +323,6 @@ fn add(a: &Vector4, b: &Vector4) -> Vector4 {
         y: a.y + b.y,
         z: a.z + b.z,
         w: a.w + b.w,
-    }
-}
-
-fn sub(a: &Vector4, b: &Vector4) -> Vector4 {
-    Vector4 {
-        x: a.x - b.x,
-        y: a.y - b.y,
-        z: a.z - b.z,
-        w: a.w - b.w,
     }
 }
 

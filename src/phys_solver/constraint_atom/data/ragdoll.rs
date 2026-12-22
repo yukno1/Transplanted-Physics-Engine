@@ -11,13 +11,16 @@ use crate::base_types::HkResult;
 
 use super::{
     CloneMode, ClonedObjectMap, ConstraintData, ConstraintInfo, ConstraintType, RuntimeInfo,
-    SolverResults, get_constraint_info_util, make_clone_adjusted, motors_eq,
+    SolverResults, build_jacobian_from_atoms, get_constraint_info_util, make_clone_adjusted,
+    motors_eq,
 };
 use crate::phys_solver::constraint_atom::atom::{
     AngFrictionAtom, Atom, BallSocketAtom, ConeLimitAtom, PtrSlot, REAL_PI, RagdollMotorAtom,
     RotationMatrix3, SetLocalTransformsAtom, SetupStabilizationAtom, Transform, TwistLimitAtom,
 };
 use crate::phys_solver::constraint_atom::motor::{ConstraintMotor, make_motor_clone};
+use crate::phys_solver::constraint_atom::schema::SchemaStream;
+use crate::phys_solver::constraint_atom::{BoundMotors, BuildInput};
 
 /// Motor 0 solver-result slot (the twist motor).
 pub const SOLVER_RESULT_MOTOR_0: usize = 0;
@@ -416,6 +419,22 @@ impl ConstraintData for RagdollConstraintData {
     fn get_constraint_info(&self, out: &mut ConstraintInfo) {
         let atoms = self.atom_stream();
         get_constraint_info_util(&atoms, self.num_non_directly_solved_atoms(), out);
+    }
+
+    fn build_jacobian(&self, input: &BuildInput, out: &mut SchemaStream) {
+        let atoms = self.atom_stream();
+        let bound = BuildInput {
+            motors: BoundMotors {
+                ragdoll: [
+                    self.motors[0].as_deref(),
+                    self.motors[1].as_deref(),
+                    self.motors[2].as_deref(),
+                ],
+                ..BoundMotors::default()
+            },
+            ..*input
+        };
+        build_jacobian_from_atoms(&atoms, &bound, out);
     }
 
     fn make_clone(

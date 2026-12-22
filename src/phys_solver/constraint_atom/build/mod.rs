@@ -6,10 +6,11 @@
 //! [`SchemaStream`](crate::phys_solver::constraint_atom::schema::SchemaStream).
 //!
 //! Each slice lands one `build/*` file per schema category (plan §4.4):
-//! `lin` (linear/bilateral), `stable` (in-place ball-socket / stiff spring),
-//! `angular` (1D/3D angular, limits, friction), `limits` (deformable
-//! linear/angular, elliptical and cone limits). P3e–P3f add the remaining
-//! motor and pulley/special files; the dispatch walk already knows the atom
+//! `lin` (linear/bilateral, limits, friction), `stable` (in-place ball-socket
+//! / stiff spring), `angular` (1D/3D angular, limits, friction), `limits`
+//! (deformable linear/angular, elliptical and cone limits) and `motors`
+//! (linear, angular and ragdoll motors). P3f adds the remaining
+//! pulley/special/bridge files; the dispatch walk already knows the atom
 //! order, so a new family only has to fill in its own `build…` function.
 //!
 //! The per-family entry point is
@@ -23,9 +24,10 @@ pub(crate) mod angular;
 pub(crate) mod dispatch;
 pub(crate) mod limits;
 pub(crate) mod lin;
+pub(crate) mod motors;
 pub(crate) mod stable;
 
-pub use dispatch::{BuildInput, build_jacobian_from_atoms};
+pub use dispatch::{BoundMotors, BuildInput, InstanceRuntime, build_jacobian_from_atoms};
 
 /// Atom `Vector4` xyz as a `base_math` vector.
 pub(crate) fn xyz(v: &Vector4) -> Vec3 {
@@ -39,6 +41,26 @@ pub(crate) fn from_xyz(v: Vec3, w: f32) -> Vector4 {
         y: v.y,
         z: v.z,
         w,
+    }
+}
+
+/// Four-lane vector difference (`hkVector4::setSub`).
+pub(crate) fn sub(a: &Vector4, b: &Vector4) -> Vector4 {
+    Vector4 {
+        x: a.x - b.x,
+        y: a.y - b.y,
+        z: a.z - b.z,
+        w: a.w - b.w,
+    }
+}
+
+/// Four-lane negation (`hkVector4` unary minus).
+pub(crate) fn neg(v: &Vector4) -> Vector4 {
+    Vector4 {
+        x: -v.x,
+        y: -v.y,
+        z: -v.z,
+        w: -v.w,
     }
 }
 
@@ -102,17 +124,23 @@ mod tests {
     use crate::phys_solver::constraint_atom::data::deformable_fixed::DeformableFixedConstraintData;
     use crate::phys_solver::constraint_atom::data::fixed::FixedConstraintData;
     use crate::phys_solver::constraint_atom::data::hinge::HingeConstraintData;
+    use crate::phys_solver::constraint_atom::data::limited_hinge::LimitedHingeConstraintData;
     use crate::phys_solver::constraint_atom::data::point_to_plane::PointToPlaneConstraintData;
+    use crate::phys_solver::constraint_atom::data::prismatic::PrismaticConstraintData;
+    use crate::phys_solver::constraint_atom::data::ragdoll::RagdollConstraintData;
     use crate::phys_solver::constraint_atom::data::rotational::RotationalConstraintData;
     use crate::phys_solver::constraint_atom::data::stiff_spring::StiffSpringConstraintData;
     use crate::phys_solver::constraint_atom::data::{
         ConstraintData, ConstraintInfo, SolverResults,
     };
+    use crate::phys_solver::constraint_atom::motor::{
+        PositionConstraintMotor, VelocityConstraintMotor,
+    };
     use crate::phys_solver::constraint_atom::schema::{
-        Angular1DSchema, AngularFriction1DSchema, AngularLimits1DSchema, AngularUserTau1DSchema,
-        BilateralUserTau1DSchema, GotoSchema, JacobianSchema, SchemaStream, SchemaType,
-        ShiftSolverResultsPointerSchema, StableAngular3DSchema, StableBallSocketSchema,
-        schema_size,
+        Angular1DSchema, AngularFriction1DSchema, AngularLimits1DSchema, AngularMotor1DSchema,
+        AngularMotor3DSchema, AngularUserTau1DSchema, BilateralUserTau1DSchema, GotoSchema,
+        JacobianSchema, SchemaStream, SchemaType, ShiftSolverResultsPointerSchema,
+        StableAngular3DSchema, StableBallSocketSchema, schema_size,
     };
     use crate::phys_solver::constraint_atom::solver::body::{AtomSolverBody, AtomSolverBodyType};
     use crate::phys_solver::constraint_atom::solver_info::AtomSolverSettings;
@@ -158,7 +186,23 @@ mod tests {
             base_a_diff_com_a: Transform::IDENTITY,
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
+            motors: BoundMotors::default(),
         }
+    }
+
+    /// A cell-backed runtime buffer sized to hold `results`, pre-seeded with them.
+    fn runtime_from_results(results: &[SolverResults]) -> Vec<core::cell::Cell<u8>> {
+        let size = core::mem::size_of_val(results);
+        let cells = runtime_bytes(size);
+        let runtime = InstanceRuntime::new(&cells);
+        for (i, results) in results.iter().enumerate() {
+            runtime.set_solver_results(i, *results);
+        }
+        cells
+    }
+
+    fn runtime_bytes(size: usize) -> Vec<core::cell::Cell<u8>> {
+        (0..size).map(|_| core::cell::Cell::new(0)).collect()
     }
 
     /// The plan's per-slice contract: the schema type sequence, the stream
@@ -438,17 +482,19 @@ mod tests {
         let mut data = AngularFrictionConstraintData::default();
         data.set_max_friction_torque(5.0);
 
-        let mut runtime = [SolverResults::default(); 6];
-        runtime[0].internal_solver_data = 1.0;
-        runtime[2].internal_solver_data = 2.0;
-        runtime[4].internal_solver_data = 3.0;
+        let mut results = [SolverResults::default(); 6];
+        results[0].internal_solver_data = 1.0;
+        results[2].internal_solver_data = 2.0;
+        results[4].internal_solver_data = 3.0;
+        let cells = runtime_from_results(&results);
         let inp = BuildInput {
             settings: &s,
             body_a: &a,
             body_b: &b,
             base_a_diff_com_a: Transform::IDENTITY,
             base_b_diff_com_a: Transform::IDENTITY,
-            runtime: Some(&runtime),
+            runtime: Some(InstanceRuntime::new(&cells)),
+            motors: BoundMotors::default(),
         };
         assert_stream(
             &data,
@@ -593,6 +639,7 @@ mod tests {
             },
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
+            motors: BoundMotors::default(),
         };
         let mut stream = SchemaStream::new();
         FixedConstraintData::default().build_jacobian(&inp, &mut stream);
@@ -613,17 +660,19 @@ mod tests {
         let s = settings();
         let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
         let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
-        let runtime = [SolverResults {
+        let results = [SolverResults {
             impulse_applied: 0.0,
             internal_solver_data: REAL_PI + 0.1,
         }];
+        let cells = runtime_from_results(&results);
         let inp = BuildInput {
             settings: &s,
             body_a: &a,
             body_b: &b,
             base_a_diff_com_a: Transform::IDENTITY,
             base_b_diff_com_a: Transform::IDENTITY,
-            runtime: Some(&runtime),
+            runtime: Some(InstanceRuntime::new(&cells)),
+            motors: BoundMotors::default(),
         };
         let atom = AngLimitAtom {
             min_angle: -0.5,
@@ -672,6 +721,7 @@ mod tests {
             },
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
+            motors: BoundMotors::default(),
         };
         let atom = TwoDAngularAtom {
             free_rotation_axis: 0,
@@ -695,17 +745,19 @@ mod tests {
         let s = settings();
         let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
         let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
-        let mut runtime = [SolverResults::default(); 5];
-        runtime[0].internal_solver_data = 99.0;
-        runtime[1].internal_solver_data = 1.0;
-        runtime[3].internal_solver_data = 2.0;
+        let mut results = [SolverResults::default(); 5];
+        results[0].internal_solver_data = 99.0;
+        results[1].internal_solver_data = 1.0;
+        results[3].internal_solver_data = 2.0;
+        let cells = runtime_from_results(&results);
         let inp = BuildInput {
             settings: &s,
             body_a: &a,
             body_b: &b,
             base_a_diff_com_a: Transform::IDENTITY,
             base_b_diff_com_a: Transform::IDENTITY,
-            runtime: Some(&runtime),
+            runtime: Some(InstanceRuntime::new(&cells)),
+            motors: BoundMotors::default(),
         };
         let atoms = [
             Atom::AngLimit(AngLimitAtom {
@@ -783,6 +835,7 @@ mod tests {
                 translation: Vector4::ZERO,
             },
             runtime: None,
+            motors: BoundMotors::default(),
         };
         let mut stream = SchemaStream::new();
         build_jacobian_from_atoms(
@@ -807,5 +860,190 @@ mod tests {
         build_jacobian_from_atoms(&[Atom::TwistLimit(atom)], &inp, &mut stream);
         let sc = stream.get::<AngularLimits1DSchema>(0);
         assert!((sc.jac.angular[1].w + 120.0 * REAL_PI).abs() < 1e-3);
+    }
+
+    #[test]
+    fn limited_hinge_builds_the_default_stream() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let data = LimitedHingeConstraintData::default();
+        assert_stream(
+            &data,
+            &input(&s, &a, &b),
+            &[
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::AngularLimits1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::StableBallSocket,
+            ],
+            304,
+        );
+    }
+
+    #[test]
+    fn limited_hinge_with_motor_builds_the_angular_motor_schema() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let mut data = LimitedHingeConstraintData::default();
+        data.set_motor(Some(
+            std::sync::Arc::new(PositionConstraintMotor::default()),
+        ));
+        data.set_motor_enabled(None, true);
+
+        let cells = runtime_bytes(core::mem::size_of::<
+            crate::phys_solver::constraint_atom::data::limited_hinge::Runtime,
+        >());
+        let inp = BuildInput {
+            runtime: Some(InstanceRuntime::new(&cells)),
+            ..input(&s, &a, &b)
+        };
+        assert_stream(
+            &data,
+            &inp,
+            &[
+                SchemaType::AngularMotor1D,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::AngularLimits1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::StableBallSocket,
+            ],
+            352,
+        );
+        let mut stream = SchemaStream::new();
+        data.build_jacobian(&inp, &mut stream);
+        assert_eq!(
+            stream.get::<AngularMotor1DSchema>(0).get_type(),
+            SchemaType::AngularMotor1D
+        );
+        // The motor's `initialized` byte sits right after the 10 results.
+        assert_eq!(cells[80].get(), 1);
+    }
+
+    #[test]
+    fn prismatic_builds_the_default_stream() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let data = PrismaticConstraintData::default();
+        assert_stream(
+            &data,
+            &input(&s, &a, &b),
+            &[
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::BilateralUserTau1D,
+                SchemaType::BilateralUserTau1D,
+                SchemaType::LinearLimits1D,
+            ],
+            368,
+        );
+    }
+
+    #[test]
+    fn prismatic_with_motor_builds_the_linear_motor_schema() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let mut data = PrismaticConstraintData::default();
+        data.set_motor(Some(
+            std::sync::Arc::new(VelocityConstraintMotor::default()),
+        ));
+        data.set_motor_enabled(None, true);
+        let cells = runtime_bytes(core::mem::size_of::<
+            crate::phys_solver::constraint_atom::data::prismatic::Runtime,
+        >());
+        let inp = BuildInput {
+            runtime: Some(InstanceRuntime::new(&cells)),
+            ..input(&s, &a, &b)
+        };
+        assert_stream(
+            &data,
+            &inp,
+            &[
+                SchemaType::LinearMotor1D,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::BilateralUserTau1D,
+                SchemaType::BilateralUserTau1D,
+                SchemaType::LinearLimits1D,
+            ],
+            432,
+        );
+        let mut stream = SchemaStream::new();
+        data.build_jacobian(&inp, &mut stream);
+        let sc = stream.get::<crate::phys_solver::constraint_atom::schema::LinearMotor1DSchema>(0);
+        assert_eq!(sc.motor_solver_info.velocity, 1.0);
+    }
+
+    #[test]
+    fn ragdoll_builds_the_default_stream() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let data = RagdollConstraintData::default();
+        assert_stream(
+            &data,
+            &input(&s, &a, &b),
+            &[
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::AngularLimits1D,
+                SchemaType::ConeLimit,
+                SchemaType::ConeLimit,
+                SchemaType::StableBallSocket,
+            ],
+            368,
+        );
+    }
+
+    #[test]
+    fn ragdoll_slerp_motor_builds_the_3d_angular_motor() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let mut data = RagdollConstraintData::default();
+        data.set_angular_slerp_motor(Some(
+            std::sync::Arc::new(PositionConstraintMotor::default()),
+        ));
+        data.set_angular_motors_slerp_mode(true);
+        data.set_motors_enabled(None, true);
+        let cells = runtime_bytes(core::mem::size_of::<
+            crate::phys_solver::constraint_atom::data::ragdoll::Runtime,
+        >());
+        let inp = BuildInput {
+            runtime: Some(InstanceRuntime::new(&cells)),
+            ..input(&s, &a, &b)
+        };
+        assert_stream(
+            &data,
+            &inp,
+            &[
+                SchemaType::AngularMotor3D,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::AngularLimits1D,
+                SchemaType::ConeLimit,
+                SchemaType::ConeLimit,
+                SchemaType::StableBallSocket,
+            ],
+            480,
+        );
+        let mut stream = SchemaStream::new();
+        data.build_jacobian(&inp, &mut stream);
+        assert_eq!(
+            stream.get::<AngularMotor3DSchema>(0).get_type(),
+            SchemaType::AngularMotor3D
+        );
+        // The SLERP motor initializes slot 0 right after the 18 results.
+        assert_eq!(cells[144].get(), 1);
     }
 }

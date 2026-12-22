@@ -269,7 +269,7 @@ pub use element::{
 };
 pub use header::{GotoSchema, HeaderSchema};
 pub use linear::{Friction1DSchema, LinearLimits1DSchema, LinearMotor1DSchema, Pulley1DSchema};
-pub use motor_solver_info::OneDMotorSolverInfo;
+pub use motor_solver_info::{OneDMotorSolverInfo, ThreeDAngularMotorSolverInfo};
 pub use stable::{
     DeformableAng3DSchema, DeformableLin3DSchema, EllipticalLimitSchema, StableAngular3DSchema,
     StableBallSocketSchema, StablePulleySchema, StableStiffSpringSchema,
