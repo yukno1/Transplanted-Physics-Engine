@@ -25,7 +25,9 @@ use super::{
 };
 use crate::phys_solver::constraint_atom::atom::{RotationMatrix3, Transform, Vector4};
 use crate::phys_solver::constraint_atom::bridge::BridgeAtomBase;
+use crate::phys_solver::constraint_atom::build::BuildInput;
 use crate::phys_solver::constraint_atom::info::schema as s;
+use crate::phys_solver::constraint_atom::schema::SchemaStream;
 
 /// The friction result (`SOLVER_RESULT_FRICTION`).
 pub const SOLVER_RESULT_FRICTION: usize = 0;
@@ -222,6 +224,11 @@ impl ConstraintData for PointToPathConstraintData {
         // 1 for the limit, 1 for the friction.
         out.info.add_one::<s::LinearLimits1D>();
         out.info.add_one::<s::Friction1D>();
+    }
+
+    fn build_jacobian(&self, input: &BuildInput, out: &mut SchemaStream) {
+        crate::phys_solver::constraint_atom::build::point_to_path::
+            build_jacobian_from_point_to_path(self, input, out);
     }
 
     fn is_valid(&self) -> bool {

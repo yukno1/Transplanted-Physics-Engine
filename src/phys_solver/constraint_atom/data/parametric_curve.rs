@@ -89,7 +89,7 @@ fn max2(a: i32, b: i32) -> i32 {
 /// `hkVector4Util::calculatePerpendicularVector(v, out)` — pick whichever of
 /// the two canonical perpendiculars `(-y, x, 0, 0)` / `(-z, 0, x, 0)` is
 /// longer, for numerical stability.
-fn calculate_perpendicular_vector(v: Vec4) -> Vec4 {
+pub(crate) fn calculate_perpendicular_vector(v: Vec4) -> Vec4 {
     let h = Vec4::new(v.x, v.y, v.z, 0.0);
     let d0 = Vec4::new(-h.y, h.x, 0.0, 0.0);
     let d1 = Vec4::new(-h.z, 0.0, h.x, 0.0);

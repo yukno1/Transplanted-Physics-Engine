@@ -29,7 +29,9 @@ use super::{
     CloneMode, ClonedObjectMap, ConstraintData, ConstraintInfo, ConstraintType, RuntimeInfo,
     UpdateAtomsResult, make_clone_adjusted,
 };
+use crate::phys_solver::constraint_atom::BuildInput;
 use crate::phys_solver::constraint_atom::bridge::BridgeAtom;
+use crate::phys_solver::constraint_atom::schema::SchemaStream;
 
 /// `hknpWrappedConstraintDataFunctions::getConstraintInfo` — forward to the
 /// wrapped data.
@@ -148,6 +150,16 @@ impl ConstraintData for BreakableConstraintData {
 
     fn is_valid(&self) -> bool {
         wrapped_is_valid(self.constraint_data.as_ref())
+    }
+
+    fn build_jacobian(&self, input: &BuildInput, out: &mut SchemaStream) {
+        // Breakable has no C++ `buildJacobian`: the solver walks the atoms
+        // `getConstraintInfo` forwards from the wrapped data, unchanged. A
+        // null wrapped pointer is a C++ dereference (UB); the port appends
+        // nothing, mirroring `wrapped_constraint_info`.
+        if let Some(inner) = &self.constraint_data {
+            inner.build_jacobian(input, out);
+        }
     }
 
     fn make_clone(
@@ -275,6 +287,22 @@ impl ConstraintData for MalleableConstraintData {
         wrapped_is_valid(self.constraint_data.as_ref())
     }
 
+    fn build_jacobian(&self, input: &BuildInput, out: &mut SchemaStream) {
+        // `hknpConstraintQueryIn::scaleStrength`: tau and damping are scaled,
+        // rhsFactor is not (it is derived from tau / damping). A null wrapped
+        // pointer appends nothing instead of dereferencing like the C++.
+        if let Some(inner) = &self.constraint_data {
+            let mut scaled = *input.settings;
+            scaled.tau *= self.strength;
+            scaled.damping *= self.strength;
+            let scaled_input = BuildInput {
+                settings: &scaled,
+                ..*input
+            };
+            inner.build_jacobian(&scaled_input, out);
+        }
+    }
+
     fn make_clone(
         &self,
         mode: CloneMode,
@@ -295,13 +323,86 @@ impl ConstraintData for MalleableConstraintData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phys_solver::constraint_atom::atom::{AtomType, Vector4};
+    use crate::base_math::{Mat3, Vec4};
+    use crate::phys_solver::constraint_atom::BoundMotors;
+    use crate::phys_solver::constraint_atom::atom::{AtomType, Transform, Vector4};
     use crate::phys_solver::constraint_atom::data::make_value_clone;
     use crate::phys_solver::constraint_atom::data::point_to_path::PointToPathConstraintData;
     use crate::phys_solver::constraint_atom::data::six_dof::SixDofConstraintData;
     use crate::phys_solver::constraint_atom::data::stiff_spring::StiffSpringConstraintData;
+    use crate::phys_solver::constraint_atom::schema::{
+        JacobianSchema, SchemaType, StableStiffSpringSchema,
+    };
+    use crate::phys_solver::constraint_atom::solver::body::{AtomSolverBody, AtomSolverBodyType};
+    use crate::phys_solver::constraint_atom::solver_info::AtomSolverSettings;
     use core::mem::size_of;
     use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+    fn settings() -> AtomSolverSettings {
+        AtomSolverSettings {
+            sub_step_delta_time: 1.0 / 60.0,
+            micro_step_delta_time: 1.0 / 240.0,
+            sub_step_inv_delta_time: 60.0,
+            frame_delta_time: 1.0 / 30.0,
+            frame_inv_delta_time: 30.0,
+            inv_num_steps: 0.5,
+            inv_num_steps_times_micro_steps: 0.125,
+            tau: 0.8,
+            damping: 0.9,
+            rhs_factor: 1.0,
+            friction_rhs_factor: 1.0,
+        }
+    }
+
+    fn body(inv: [f32; 4], com: [f32; 3]) -> AtomSolverBody {
+        AtomSolverBody {
+            body_type: AtomSolverBodyType::RigidBody,
+            gravity_factor: 1.0,
+            inverse_inertia_mass: Vec4::new(inv[0], inv[1], inv[2], inv[3]),
+            linear_velocity: Vec4::ZERO,
+            angular_velocity: Vec4::ZERO,
+            com: Vec4::new(com[0], com[1], com[2], 0.0),
+            core_from_world: Mat3::IDENTITY,
+            core_q_world: crate::phys_solver::constraint_atom::atom::Quaternion::IDENTITY,
+        }
+    }
+
+    fn input<'a>(
+        settings: &'a AtomSolverSettings,
+        a: &'a AtomSolverBody,
+        b: &'a AtomSolverBody,
+    ) -> BuildInput<'a> {
+        BuildInput {
+            settings,
+            body_a: a,
+            body_b: b,
+            base_a_diff_com_a: Transform::IDENTITY,
+            base_b_diff_com_a: Transform::IDENTITY,
+            runtime: None,
+            motors: BoundMotors::default(),
+        }
+    }
+
+    fn stiff_spring_stream(data: &dyn ConstraintData, input: &BuildInput) -> SchemaStream {
+        let mut stream = SchemaStream::new();
+        data.build_jacobian(input, &mut stream);
+        stream
+    }
+
+    /// The stiff-spring stream is one `StableStiffSpringSchema`, so typed
+    /// equality is full byte equality for this family.
+    fn assert_same_stiff_spring_stream(actual: &SchemaStream, expected: &SchemaStream) {
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual.len(), 128);
+        assert_eq!(
+            actual.get::<StableStiffSpringSchema>(0),
+            expected.get::<StableStiffSpringSchema>(0)
+        );
+        assert_eq!(
+            actual.get::<StableStiffSpringSchema>(0).get_type(),
+            SchemaType::StableStiffSpring
+        );
+    }
 
     fn stiff_spring(valid: bool) -> StiffSpringConstraintData {
         let mut data = StiffSpringConstraintData::default();
@@ -925,5 +1026,104 @@ mod tests {
         assert_ne!(a, c);
         let d = MalleableConstraintData::new(Some(inner), false);
         assert_ne!(a, d);
+    }
+
+    fn build_paths_bodies() -> (AtomSolverSettings, AtomSolverBody, AtomSolverBody) {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        (s, a, b)
+    }
+
+    #[test]
+    fn breakable_forwards_the_wrapped_jacobian_unchanged() {
+        let (s, a, b) = build_paths_bodies();
+        let inp = input(&s, &a, &b);
+        let inner = stiff_spring(true);
+        let direct = stiff_spring_stream(&inner, &inp);
+
+        let breakable = BreakableConstraintData::new(Some(as_dyn(inner)));
+        let got = stiff_spring_stream(&breakable, &inp);
+
+        assert_same_stiff_spring_stream(&got, &direct);
+    }
+
+    #[test]
+    fn breakable_without_wrapped_data_builds_an_empty_stream() {
+        let (s, a, b) = build_paths_bodies();
+        let inp = input(&s, &a, &b);
+        let mut stream = SchemaStream::new();
+        BreakableConstraintData::new(None).build_jacobian(&inp, &mut stream);
+        assert!(stream.is_empty());
+    }
+
+    #[test]
+    fn malleable_at_full_strength_matches_the_wrapped_jacobian() {
+        let (s, a, b) = build_paths_bodies();
+        let inp = input(&s, &a, &b);
+        let inner = stiff_spring(true);
+        let direct = stiff_spring_stream(&inner, &inp);
+
+        let mut malleable = MalleableConstraintData::new(Some(as_dyn(inner)), true);
+        malleable.set_strength(1.0);
+        let got = stiff_spring_stream(&malleable, &inp);
+
+        assert_same_stiff_spring_stream(&got, &direct);
+    }
+
+    #[test]
+    fn malleable_default_strength_scales_tau_and_damping_only() {
+        let (s, a, b) = build_paths_bodies();
+        let inp = input(&s, &a, &b);
+        let inner = stiff_spring(true);
+        let direct = stiff_spring_stream(&inner, &inp);
+
+        // `hknpConstraintQueryIn::scaleStrength` scales tau and damping by the
+        // 0.01 default strength; rhsFactor is untouched.
+        let mut scaled_settings = s;
+        scaled_settings.tau *= 0.01;
+        scaled_settings.damping *= 0.01;
+        let scaled_inp = input(&scaled_settings, &a, &b);
+        let expected = stiff_spring_stream(&inner, &scaled_inp);
+
+        let malleable = MalleableConstraintData::new(Some(as_dyn(inner)), true);
+        let got = stiff_spring_stream(&malleable, &inp);
+
+        assert_same_stiff_spring_stream(&got, &expected);
+
+        let scaled = got.get::<StableStiffSpringSchema>(0);
+        assert!((scaled.damping - 0.9 * 0.01).abs() < 1e-6);
+        assert!((scaled.data0.w - 60.0 * 0.8 * 0.01).abs() < 1e-4);
+        let full = direct.get::<StableStiffSpringSchema>(0);
+        assert!((full.damping - 0.9).abs() < 1e-6);
+        assert!(scaled.damping < full.damping);
+    }
+
+    #[test]
+    fn nested_breakable_malleable_forwards_the_scaled_stream() {
+        let (s, a, b) = build_paths_bodies();
+        let inp = input(&s, &a, &b);
+        let inner = stiff_spring(true);
+
+        let mut scaled_settings = s;
+        scaled_settings.tau *= 0.5;
+        scaled_settings.damping *= 0.5;
+        let expected = stiff_spring_stream(&inner, &input(&scaled_settings, &a, &b));
+
+        let mut malleable = MalleableConstraintData::new(Some(as_dyn(inner)), true);
+        malleable.set_strength(0.5);
+        let outer = BreakableConstraintData::new(Some(as_dyn(malleable)));
+        let got = stiff_spring_stream(&outer, &inp);
+
+        assert_same_stiff_spring_stream(&got, &expected);
+    }
+
+    #[test]
+    fn malleable_without_wrapped_data_builds_an_empty_stream() {
+        let (s, a, b) = build_paths_bodies();
+        let inp = input(&s, &a, &b);
+        let mut stream = SchemaStream::new();
+        MalleableConstraintData::new(None, true).build_jacobian(&inp, &mut stream);
+        assert!(stream.is_empty());
     }
 }

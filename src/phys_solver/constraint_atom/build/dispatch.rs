@@ -39,6 +39,10 @@ use super::motors::{
     build_jacobian_from_ang_motor_atom, build_jacobian_from_lin_motor_atom,
     build_jacobian_from_ragdoll_motor_atom,
 };
+use super::pulley::build_jacobian_from_pulley_atom;
+use super::special::{
+    build_jacobian_from_cog_wheel_atom, build_jacobian_from_rack_and_pinion_atom,
+};
 use super::stable::{
     Stabilization, build_jacobian_from_stiff_spring_atom, build_schema_from_ball_socket_atom,
     setup_stabilization_from_atom,
@@ -113,6 +117,21 @@ impl<'a> InstanceRuntime<'a> {
     }
 
     pub fn write_f32(&self, offset: usize, value: f32) {
+        let bytes = value.to_ne_bytes();
+        for (i, byte) in bytes.into_iter().enumerate() {
+            self.write_u8(offset + i, byte);
+        }
+    }
+
+    pub fn read_i32(&self, offset: usize) -> i32 {
+        let mut bytes = [0u8; 4];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = self.read_u8(offset + i);
+        }
+        i32::from_ne_bytes(bytes)
+    }
+
+    pub fn write_i32(&self, offset: usize, value: i32) {
         let bytes = value.to_ne_bytes();
         for (i, byte) in bytes.into_iter().enumerate() {
             self.write_u8(offset + i, byte);
@@ -279,6 +298,13 @@ pub fn build_jacobian_from_atoms(atoms: &[Atom], input: &BuildInput, out: &mut S
             }
             Atom::ConeLimit(a) => {
                 build_jacobian_from_cone_limit_atom(a, &base_a, &base_b, input, out)
+            }
+            Atom::Pulley(a) => build_jacobian_from_pulley_atom(a, &base_a, &base_b, input, out),
+            Atom::RackAndPinion(a) => {
+                build_jacobian_from_rack_and_pinion_atom(a, &base_a, &base_b, input, out)
+            }
+            Atom::CogWheel(a) => {
+                build_jacobian_from_cog_wheel_atom(a, &base_a, &base_b, input, out)
             }
             other => unimplemented!(
                 "atom type {:?} has no Jacobian build path yet (P3f)",

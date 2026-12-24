@@ -8,10 +8,11 @@
 //! Each slice lands one `build/*` file per schema category (plan §4.4):
 //! `lin` (linear/bilateral, limits, friction), `stable` (in-place ball-socket
 //! / stiff spring), `angular` (1D/3D angular, limits, friction), `limits`
-//! (deformable linear/angular, elliptical and cone limits) and `motors`
-//! (linear, angular and ragdoll motors). P3f adds the remaining
-//! pulley/special/bridge files; the dispatch walk already knows the atom
-//! order, so a new family only has to fill in its own `build…` function.
+//! (deformable linear/angular, elliptical and cone limits), `motors`
+//! (linear, angular and ragdoll motors), `pulley` (stable pulley), `special`
+//! (rack-and-pinion and cog wheels) and `point_to_path` (custom row sequence);
+//! the dispatch walk already knows the atom order, so a new family only has to
+//! fill in its own `build…` function.
 //!
 //! The per-family entry point is
 //! [`ConstraintData::build_jacobian`](crate::phys_solver::constraint_atom::data::ConstraintData::build_jacobian);
@@ -25,6 +26,9 @@ pub(crate) mod dispatch;
 pub(crate) mod limits;
 pub(crate) mod lin;
 pub(crate) mod motors;
+pub(crate) mod point_to_path;
+pub(crate) mod pulley;
+pub(crate) mod special;
 pub(crate) mod stable;
 
 pub use dispatch::{BoundMotors, BuildInput, InstanceRuntime, build_jacobian_from_atoms};
