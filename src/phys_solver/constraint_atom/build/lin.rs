@@ -161,7 +161,7 @@ mod tests {
     use super::*;
     use crate::base_math::{Mat3, Vec4};
     use crate::phys_solver::constraint_atom::atom::{
-        Atom, AtomStiffness, Quaternion, StiffnessKind,
+        Atom, AtomStiffness, Quaternion, StiffnessKind, Vector4,
     };
     use crate::phys_solver::constraint_atom::data::SolverResults;
     use crate::phys_solver::constraint_atom::schema::{
@@ -216,6 +216,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         }
     }
 

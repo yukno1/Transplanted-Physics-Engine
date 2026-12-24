@@ -19,17 +19,11 @@ pub(crate) fn build_jacobian_from_pulley_atom(
     input: &BuildInput,
     out: &mut SchemaStream,
 ) {
-    // The atom's pivots are absolute world coordinates; the schema stores them
-    // relative to body A's COM.
+    // The atom's pivots are absolute world coordinates; shifted coordinates
+    // are relative to body A's COM (`in.m_comA`, not the shifted body origin).
     let com_b_diff_a_in_world = base_to_atom(&input.body_b.com);
-    let fixed_pivot_a = sub(
-        &atom.fixed_pivot_a_in_world,
-        &base_to_atom(&input.body_a.com),
-    );
-    let fixed_pivot_b = sub(
-        &atom.fixed_pivot_b_in_world,
-        &base_to_atom(&input.body_a.com),
-    );
+    let fixed_pivot_a = sub(&atom.fixed_pivot_a_in_world, &input.com_a_in_world);
+    let fixed_pivot_b = sub(&atom.fixed_pivot_b_in_world, &input.com_a_in_world);
 
     // World arms, then principle-axis arms (`_setRotatedDir`, rotation only).
     let v_arm_a = base_a.translation;
@@ -55,7 +49,7 @@ pub(crate) fn build_jacobian_from_pulley_atom(
     );
     let diff_b = sub(&com_b_plus_arm_b, &fixed_pivot_b);
     let initial_error =
-        length3(&diff_a) + length3(&diff_b) * atom.leverage_on_body_b - atom.rope_length;
+        xyz(&diff_a).length() + xyz(&diff_b).length() * atom.leverage_on_body_b - atom.rope_length;
 
     // `setScalarData` overwrites the five `.w` lanes (and zeroes the type).
     schema.set_scalar_data(
@@ -75,11 +69,6 @@ pub(crate) fn build_jacobian_from_pulley_atom(
 /// `_setRotatedDir(coreFromWorld, v)` — world → principle-axis, keeping `.w`.
 fn rotate_core(core_from_world: &Mat3, v: &Vector4) -> Vector4 {
     from_xyz(core_from_world * Vec3::new(v.x, v.y, v.z), v.w)
-}
-
-/// `hkVector4::length<3>()`.
-fn length3(v: &Vector4) -> f32 {
-    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
 }
 
 #[cfg(test)]
@@ -138,6 +127,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         }
     }
 
@@ -190,7 +181,9 @@ mod tests {
     #[test]
     fn translations_and_pivots_drive_the_arms_and_scalars() {
         let s = settings();
-        let a = body([1.0, 1.0, 1.0, 2.0], [1.0, 0.0, 0.0]);
+        // body_a.com is the shifted origin (pA − comA), distinct from the
+        // absolute COM A passed in `com_a_in_world`.
+        let a = body([1.0, 1.0, 1.0, 2.0], [2.0, 0.0, 0.0]);
         let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 2.0, 0.0]);
         let mut data = PulleyConstraintData::default();
         data.atoms.translations = SetLocalTranslationsAtom {
@@ -203,26 +196,31 @@ mod tests {
         data.set_rope_length(5.0);
         data.set_leverage_on_body_b(2.0);
 
+        let inp = BuildInput {
+            com_a_in_world: v(1.0, 0.0, 0.0),
+            ..input(&s, &a, &b)
+        };
         let mut stream = SchemaStream::new();
-        data.build_jacobian(&input(&s, &a, &b), &mut stream);
+        data.build_jacobian(&inp, &mut stream);
         assert_eq!(stream.len(), 128);
         let schema = stream.get::<StablePulleySchema>(0);
 
-        // Fixed pivots are world coordinates minus COM A.
+        // Fixed pivots are world coordinates minus absolute COM A (1,0,0),
+        // not minus body_a.com (the (2,0,0) shifted origin).
         assert_xyz_close(&schema.fixed_pivot_a_diff_a_in_world, [7.0, 0.0, 0.0]);
         assert_xyz_close(&schema.fixed_pivot_b_diff_a_in_world, [0.0, 4.0, 3.0]);
         assert_xyz_close(&schema.com_b_diff_a_in_world, [0.0, 2.0, 0.0]);
 
-        // SetLocalTranslations: vArmA sits at translation A + comA; vArmB at
-        // translation B (comB cancels).
-        assert_xyz_close(&schema.local_arm_a, [3.0, 0.0, 0.0]);
+        // SetLocalTranslations: vArmA sits at translation A + body_a shift;
+        // vArmB at translation B (comB cancels).
+        assert_xyz_close(&schema.local_arm_a, [4.0, 0.0, 0.0]);
         assert_xyz_close(&schema.local_arm_b, [0.0, 0.0, 3.0]);
 
-        // error = |[4,0,0]| + |[0,-2,0]| * 2 − 5 = 3.
-        assert!((schema.local_arm_b.w - 3.0).abs() < 1e-5);
+        // error = |[3,0,0]| + |[0,-2,0]| * 2 − 5 = 2.
+        assert!((schema.local_arm_b.w - 2.0).abs() < 1e-5);
         // Scalar lanes: leverage, erp × error, damping, rope, error.
         assert!((schema.com_b_diff_a_in_world.w - 2.0).abs() < 1e-6);
-        assert!((schema.fixed_pivot_a_diff_a_in_world.w - 3.0 * 60.0 * 0.8).abs() < 1e-4);
+        assert!((schema.fixed_pivot_a_diff_a_in_world.w - 2.0 * 60.0 * 0.8).abs() < 1e-4);
         assert!((schema.fixed_pivot_b_diff_a_in_world.w - 0.9).abs() < 1e-6);
         assert!((schema.local_arm_a.w - 5.0).abs() < 1e-6);
     }

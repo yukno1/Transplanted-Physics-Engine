@@ -336,6 +336,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         }
     }
 
@@ -458,6 +460,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         };
         let atom = DeformableLinAtom {
             offset: Vector4 {
@@ -588,6 +592,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         };
         let atom = Atom::EllipticalLimit(EllipticalLimitAtom::default());
         let stream = build_stream(atom, &inp);

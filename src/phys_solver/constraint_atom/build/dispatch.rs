@@ -16,7 +16,7 @@ use crate::phys_solver::constraint_atom::atom::{
     Atom, REAL_MAX, RotationMatrix3, SetLocalRotationsAtom, SetLocalTransformsAtom,
     SetLocalTranslationsAtom, Transform, Vector4,
 };
-use crate::phys_solver::constraint_atom::data::SolverResults;
+use crate::phys_solver::constraint_atom::data::{ConstraintData, SolverResults};
 use crate::phys_solver::constraint_atom::motor::ConstraintMotor;
 use crate::phys_solver::constraint_atom::schema::{SchemaStream, ShiftSolverResultsPointerSchema};
 use crate::phys_solver::constraint_atom::solver::body::AtomSolverBody;
@@ -180,6 +180,13 @@ pub struct BuildInput<'a> {
     pub runtime: Option<InstanceRuntime<'a>>,
     /// Motor objects bound for this build.
     pub motors: BoundMotors<'a>,
+    /// Absolute world-space COM of body A (`in.m_comA` in the SDK). Legacy
+    /// atoms with absolute world coordinates (the pulley pivots) subtract it
+    /// to enter shifted coordinates; all other builders use `body_*.com`.
+    pub com_a_in_world: Vector4,
+    /// Bridge callback target (`hknpBridgeConstraintAtom::m_constraintData`);
+    /// the family owning an `Atom::Bridge` binds its data here.
+    pub bridge: Option<&'a dyn ConstraintData>,
 }
 
 /// `hknpSolverBuildJacobianFromAtomsNotContact` — walk `atoms` and append one
@@ -306,8 +313,17 @@ pub fn build_jacobian_from_atoms(atoms: &[Atom], input: &BuildInput, out: &mut S
             Atom::CogWheel(a) => {
                 build_jacobian_from_cog_wheel_atom(a, &base_a, &base_b, input, out)
             }
+            Atom::Bridge(a) => {
+                let data = input.bridge.unwrap_or_else(|| {
+                    panic!(
+                        "bridge atom has no bound constraint data (num_solver_results {})",
+                        a.num_solver_results
+                    )
+                });
+                data.build_jacobian(input, out);
+            }
             other => unimplemented!(
-                "atom type {:?} has no Jacobian build path yet (P3f)",
+                "atom type {:?} has no Jacobian build path yet (P3g)",
                 other.atom_type()
             ),
         }
@@ -387,12 +403,12 @@ pub(crate) fn base_to_atom(v: &Vec4) -> Vector4 {
     }
 }
 
-fn add(a: &Vector4, b: &Vector4) -> Vector4 {
+pub(crate) fn add(a: &Vector4, b: &Vector4) -> Vector4 {
     from_xyz(xyz(a) + xyz(b), a.w + b.w)
 }
 
 /// `hkMatrix3 · hkMatrix3` on the column-major layout.
-fn matmul(a: &RotationMatrix3, b: &RotationMatrix3) -> RotationMatrix3 {
+pub(crate) fn matmul(a: &RotationMatrix3, b: &RotationMatrix3) -> RotationMatrix3 {
     let mat = Mat3::from_cols(xyz(&a.col0), xyz(&a.col1), xyz(&a.col2));
     let out = mat * Mat3::from_cols(xyz(&b.col0), xyz(&b.col1), xyz(&b.col2));
     RotationMatrix3 {
@@ -403,7 +419,7 @@ fn matmul(a: &RotationMatrix3, b: &RotationMatrix3) -> RotationMatrix3 {
 }
 
 /// `hkVector4Util::rotatePoints(rotation, vector)` — one vector, xyz only.
-fn rotate(rotation: &RotationMatrix3, v: &Vector4) -> Vector4 {
+pub(crate) fn rotate(rotation: &RotationMatrix3, v: &Vector4) -> Vector4 {
     let mat = Mat3::from_cols(
         xyz(&rotation.col0),
         xyz(&rotation.col1),

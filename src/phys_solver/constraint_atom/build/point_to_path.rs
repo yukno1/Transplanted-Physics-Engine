@@ -25,7 +25,7 @@ use crate::phys_solver::constraint_atom::schema::{
     build_linear_and_rhs, build_linear_jacobian,
 };
 
-use super::dispatch::{BuildInput, base_to_atom};
+use super::dispatch::{BuildInput, base_to_atom, matmul, rotate};
 use super::{cross3, dot3, from_xyz, mat3_from_rotation, neg, sub, xyz};
 
 /// `offsetof(Data::Runtime, m_parametricPosition)` — after the 8 solver results.
@@ -34,13 +34,9 @@ const PARAMETRIC_POSITION_OFFSET: usize = core::mem::offset_of!(Runtime, paramet
 /// `hkTransform::setMul` for the dispatch base convention (see the module doc).
 fn compose(base: &Transform, local: &Transform) -> Transform {
     let base_rot = mat3_from_rotation(&base.rotation);
-    let rotation = base_rot * mat3_from_rotation(&local.rotation);
+    let rotation = matmul(&base.rotation, &local.rotation);
     Transform {
-        rotation: RotationMatrix3 {
-            col0: from_xyz(rotation.x_axis, 0.0),
-            col1: from_xyz(rotation.y_axis, 0.0),
-            col2: from_xyz(rotation.z_axis, 0.0),
-        },
+        rotation,
         translation: from_xyz(
             base_rot * xyz(&local.translation) + xyz(&base.translation),
             base.translation.w,
@@ -65,8 +61,15 @@ fn transform_point(transform: &Transform, point: &Vec4) -> Vector4 {
 
 /// `hkVector4::_setRotatedDir`.
 fn rotate_vec(rotation: &RotationMatrix3, v: &Vec4) -> Vector4 {
-    let rot = mat3_from_rotation(rotation);
-    from_xyz(rot * Vec3::new(v.x, v.y, v.z), v.w)
+    rotate(
+        rotation,
+        &Vector4 {
+            x: v.x,
+            y: v.y,
+            z: v.z,
+            w: v.w,
+        },
+    )
 }
 
 /// `vector.setAddMul(base, direction, scale)`.
@@ -266,7 +269,7 @@ mod tests {
         ConstraintData, ConstraintInfo, SolverResults,
     };
     use crate::phys_solver::constraint_atom::schema::{
-        GotoSchema, JacobianSchema, SchemaType, schema_size,
+        GotoSchema, JacobianSchema, LinearLimits1DSchema, SchemaType, schema_size,
     };
     use crate::phys_solver::constraint_atom::solver::body::{AtomSolverBody, AtomSolverBodyType};
     use crate::phys_solver::constraint_atom::solver_info::AtomSolverSettings;
@@ -316,6 +319,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         }
     }
 
@@ -578,6 +583,95 @@ mod tests {
         assert_close(limit.max_rhs, -600.0);
         assert_eq!(limit.tau, 0.8);
         assert_eq!(limit.damping, 0.9);
+    }
+
+    /// R_z(−90°): X → −Y, Y → X, Z → Z.
+    fn rz_minus_90_transform(translation: Vector4) -> Transform {
+        Transform {
+            rotation: RotationMatrix3 {
+                col0: Vector4 {
+                    x: 0.0,
+                    y: -1.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+                col1: Vector4 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+                col2: Vector4 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                    w: 0.0,
+                },
+            },
+            translation,
+        }
+    }
+
+    #[test]
+    fn rotated_frames_compose_and_rotate_through_the_build() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let mut data = data_with_line();
+        data.set_orientation_type(OrientationConstraintType::ConstrainOrientationAllowSpin);
+        // Body A is rotated −90° about Z with pivot local (5,0,0) → world
+        // (0,−5,0); B's constraint frame rotates the path −90° about Z too.
+        data.transform_os_ks[0] = Transform {
+            translation: Vector4 {
+                x: 5.0,
+                ..Vector4::ZERO
+            },
+            ..Transform::IDENTITY
+        };
+        data.transform_os_ks[1] = rz_minus_90_transform(Vector4::ZERO);
+        let base_a = rz_minus_90_transform(Vector4::ZERO);
+        let cells = cells(core::mem::size_of::<Runtime>());
+        let runtime = InstanceRuntime::new(&cells);
+        let inp = BuildInput {
+            base_a_diff_com_a: Transform {
+                rotation: base_a.rotation,
+                translation: Vector4::ZERO,
+            },
+            runtime: Some(runtime),
+            ..input(&s, &a, &b)
+        };
+
+        let stream = build(&data, &inp);
+        assert_eq!(stream.len(), 224);
+        assert_close(runtime.read_f32(PARAMETRIC_POSITION_OFFSET), 0.5);
+
+        // Tangent Rz(−90)·(1,0,0) = (0,−1,0); its perpendicular is (1,0,0),
+        // and cross(tangent, perp) is (0,0,1). The pivot (0,−5,0) sits on the
+        // rotated path at t = 0.5, so both bilateral rhs values are zero.
+        let row0 = stream.get::<Bilateral1DSchema>(0);
+        assert_xyz_close(&row0.jac.linear, [1.0, 0.0, 0.0]);
+        assert_close(row0.jac.rhs(), 0.0);
+        let row1 = stream.get::<Bilateral1DSchema>(48);
+        assert_xyz_close(&row1.jac.linear, [0.0, 0.0, 1.0]);
+        assert_close(row1.jac.rhs(), 0.0);
+
+        // Constrained axes come from the rotated A frame: right = (1,0,0),
+        // −up = (0,0,−1).
+        let ang0 = stream.get::<Angular1DSchema>(96);
+        assert_xyz_close(&ang0.jac.angular[0], [1.0, 0.0, 0.0]);
+        assert_xyz_close(&ang0.jac.angular[1], [-1.0, 0.0, 0.0]);
+        assert_close(ang0.jac.angular[1].w, 0.0);
+        let ang1 = stream.get::<Angular1DSchema>(128);
+        assert_xyz_close(&ang1.jac.angular[0], [0.0, 0.0, -1.0]);
+        assert_xyz_close(&ang1.jac.angular[1], [0.0, 0.0, 1.0]);
+
+        // Limit direction is the rotated tangent; localized − pivot = (0,5,0)
+        // dotted with (0,−1,0) and scaled by invDeltaTime = 60.
+        let limit = stream.get::<LinearLimits1DSchema>(160);
+        assert_xyz_close(&limit.jac.linear, [0.0, -1.0, 0.0]);
+        assert_close(limit.jac.rhs(), -300.0);
+        assert_close(limit.min_rhs, 0.0);
+        assert_close(limit.max_rhs, -600.0);
     }
 
     #[test]

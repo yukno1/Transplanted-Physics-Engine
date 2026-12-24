@@ -123,6 +123,7 @@ mod tests {
         AngAtom, AngFrictionAtom, AngLimitAtom, Atom, BodySpaceIndex, Quaternion, REAL_MAX,
         REAL_PI, RotationMatrix3, Transform, TwistLimitAtom, TwoDAngularAtom, Vector4,
     };
+    use crate::phys_solver::constraint_atom::bridge::BridgeAtom;
     use crate::phys_solver::constraint_atom::data::angular_friction::AngularFrictionConstraintData;
     use crate::phys_solver::constraint_atom::data::ball_and_socket::BallAndSocketConstraintData;
     use crate::phys_solver::constraint_atom::data::deformable_fixed::DeformableFixedConstraintData;
@@ -144,7 +145,7 @@ mod tests {
         Angular1DSchema, AngularFriction1DSchema, AngularLimits1DSchema, AngularMotor1DSchema,
         AngularMotor3DSchema, AngularUserTau1DSchema, BilateralUserTau1DSchema, GotoSchema,
         JacobianSchema, SchemaStream, SchemaType, ShiftSolverResultsPointerSchema,
-        StableAngular3DSchema, StableBallSocketSchema, schema_size,
+        StableAngular3DSchema, StableBallSocketSchema, StableStiffSpringSchema, schema_size,
     };
     use crate::phys_solver::constraint_atom::solver::body::{AtomSolverBody, AtomSolverBodyType};
     use crate::phys_solver::constraint_atom::solver_info::AtomSolverSettings;
@@ -191,6 +192,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         }
     }
 
@@ -271,6 +274,44 @@ mod tests {
         let data = StiffSpringConstraintData::default();
         let input = input(&s, &a, &b);
         assert_stream(&data, &input, &[SchemaType::StableStiffSpring], 128);
+    }
+
+    #[test]
+    fn bridge_atom_delegates_to_the_bound_constraint_data() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let data = StiffSpringConstraintData::default();
+        let direct_input = input(&s, &a, &b);
+        let mut direct = SchemaStream::new();
+        data.build_jacobian(&direct_input, &mut direct);
+
+        let bound = BuildInput {
+            bridge: Some(&data),
+            ..input(&s, &a, &b)
+        };
+        let mut bridged = SchemaStream::new();
+        build_jacobian_from_atoms(&[Atom::Bridge(BridgeAtom::default())], &bound, &mut bridged);
+
+        assert_eq!(direct.len(), 128);
+        assert_eq!(
+            bridged.get::<StableStiffSpringSchema>(0),
+            direct.get::<StableStiffSpringSchema>(0)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "bridge atom has no bound constraint data")]
+    fn unbound_bridge_atom_panics() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let mut out = SchemaStream::new();
+        build_jacobian_from_atoms(
+            &[Atom::Bridge(BridgeAtom::default())],
+            &input(&s, &a, &b),
+            &mut out,
+        );
     }
 
     #[test]
@@ -499,6 +540,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: Some(InstanceRuntime::new(&cells)),
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         };
         assert_stream(
             &data,
@@ -644,6 +687,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         };
         let mut stream = SchemaStream::new();
         FixedConstraintData::default().build_jacobian(&inp, &mut stream);
@@ -677,6 +722,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: Some(InstanceRuntime::new(&cells)),
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         };
         let atom = AngLimitAtom {
             min_angle: -0.5,
@@ -726,6 +773,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         };
         let atom = TwoDAngularAtom {
             free_rotation_axis: 0,
@@ -762,6 +811,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: Some(InstanceRuntime::new(&cells)),
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         };
         let atoms = [
             Atom::AngLimit(AngLimitAtom {
@@ -840,6 +891,8 @@ mod tests {
             },
             runtime: None,
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         };
         let mut stream = SchemaStream::new();
         build_jacobian_from_atoms(

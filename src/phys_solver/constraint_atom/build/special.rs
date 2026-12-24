@@ -13,7 +13,7 @@ use crate::phys_solver::constraint_atom::schema::{
     build_linear_and_rhs_for_screw,
 };
 
-use super::dispatch::{BuildInput, column};
+use super::dispatch::{BuildInput, add, column};
 use super::{cross3, dot3, from_xyz, scale4, sub, xyz};
 
 /// A signed atom offset as a buffer index; the data's finishing constructor
@@ -23,14 +23,12 @@ fn byte_offset(offset: i8, field: &str) -> usize {
     offset as usize
 }
 
-/// `hkVector4::normalize<3>` — zero vector maps to zero (the SDK's
-/// `HK_SQRT_SET_ZERO`), the `w` lane stays 0.
+/// Normalize a direction vector (`w` stays 0). A zero-length input maps to
+/// zero — an intentional safe divergence from the SDK's debug length asserts
+/// and release-time NaN — so degenerate constraint axes yield a zero Jacobian
+/// row instead of poisoning the solve.
 fn normalized(v: &Vector4) -> Vector4 {
     from_xyz(xyz(v).normalize_or_zero(), 0.0)
-}
-
-fn add(a: &Vector4, b: &Vector4) -> Vector4 {
-    from_xyz(xyz(a) + xyz(b), a.w + b.w)
 }
 
 /// `buildJacobianFromRackAndPinionAtom` — schema 6 (or its screw variant).
@@ -332,14 +330,25 @@ mod tests {
     use crate::base_math::{Mat3, Vec4};
     use crate::phys_solver::constraint_atom::atom::{Quaternion, RotationMatrix3};
     use crate::phys_solver::constraint_atom::data::ConstraintData;
-    use crate::phys_solver::constraint_atom::data::cog_wheel::CogWheelConstraintData;
-    use crate::phys_solver::constraint_atom::data::rack_and_pinion::RackAndPinionConstraintData;
+    use crate::phys_solver::constraint_atom::data::cog_wheel::{
+        CogWheelConstraintData, Runtime as CogRuntime,
+    };
+    use crate::phys_solver::constraint_atom::data::rack_and_pinion::{
+        RackAndPinionConstraintData, Runtime as RackRuntime,
+    };
     use crate::phys_solver::constraint_atom::schema::{JacobianSchema, SchemaType};
     use crate::phys_solver::constraint_atom::solver::body::{AtomSolverBody, AtomSolverBodyType};
     use crate::phys_solver::constraint_atom::solver_info::AtomSolverSettings;
     use crate::phys_solver::constraint_atom::{BoundMotors, InstanceRuntime};
     use core::cell::Cell;
-    use core::mem::size_of;
+    use core::mem::{offset_of, size_of};
+
+    const RACK_INIT: usize = offset_of!(RackRuntime, initial_angle_offset);
+    const RACK_PREV: usize = offset_of!(RackRuntime, prev_angle);
+    const RACK_REVO: usize = offset_of!(RackRuntime, revolution_counter);
+    const COG_INIT: usize = offset_of!(CogRuntime, initial_angle_offset);
+    const COG_PREV: usize = offset_of!(CogRuntime, prev_angle);
+    const COG_REVO: usize = offset_of!(CogRuntime, revolution_counter);
 
     fn settings() -> AtomSolverSettings {
         AtomSolverSettings {
@@ -383,6 +392,8 @@ mod tests {
             base_b_diff_com_a: Transform::IDENTITY,
             runtime: None,
             motors: BoundMotors::default(),
+            com_a_in_world: Vector4::ZERO,
+            bridge: None,
         }
     }
 
@@ -542,9 +553,9 @@ mod tests {
         assert_eq!(stream.len(), 64);
         // Identity bases are parallel: computed angle 0, so the offset falls
         // back to the tiny sentinel and the previous angle is 0.
-        assert_eq!(runtime.read_f32(8), 0.1 * f32::EPSILON);
-        assert_eq!(runtime.read_f32(12), 0.0);
-        assert_eq!(runtime.read_i32(16), 0);
+        assert_eq!(runtime.read_f32(RACK_INIT), 0.1 * f32::EPSILON);
+        assert_eq!(runtime.read_f32(RACK_PREV), 0.0);
+        assert_eq!(runtime.read_i32(RACK_REVO), 0);
     }
 
     #[test]
@@ -571,17 +582,17 @@ mod tests {
         // First build: computed angle π, offset π − 2 (rhs / pitch), previous
         // angle π.
         build(&data, &inp);
-        assert_close(runtime.read_f32(8), REAL_PI - 2.0);
-        assert_close(runtime.read_f32(12), REAL_PI);
-        assert_eq!(runtime.read_i32(16), 0);
+        assert_close(runtime.read_f32(RACK_INIT), REAL_PI - 2.0);
+        assert_close(runtime.read_f32(RACK_PREV), REAL_PI);
+        assert_eq!(runtime.read_i32(RACK_REVO), 0);
 
         // Rotate body A slightly: the angle snaps to −π+0.1, so the counter
         // wraps forwards and the full angle stays 2.1 (not −2π+2.1).
         data.atoms.transforms.transform_a.rotation = rx_rotation(0.1);
         let stream = build(&data, &inp);
         let sc = stream.get::<BilateralUserTau1DSchema>(0);
-        assert_eq!(runtime.read_i32(16), 1);
-        assert_close(runtime.read_f32(12), -REAL_PI + 0.1);
+        assert_eq!(runtime.read_i32(RACK_REVO), 1);
+        assert_close(runtime.read_f32(RACK_PREV), -REAL_PI + 0.1);
         // rhs = 2 (rack shift) − 2.1 (full angular rhs · dot).
         assert_close(sc.jac.rhs(), -0.1);
     }
@@ -608,12 +619,15 @@ mod tests {
         assert_eq!(sc.tau, 0.8);
         assert_eq!(sc.damping, 0.9);
         // Coincident pivots and identical axes: both angles are 0.
-        assert_eq!(runtime.read_f32(8), 0.1 * f32::EPSILON);
-        assert_eq!(runtime.read_f32(12), 0.1 * f32::EPSILON);
-        assert_eq!(runtime.read_f32(16), 0.0);
-        assert_eq!(runtime.read_f32(20), 0.0);
-        assert_eq!(runtime.read_i32(24), 0);
-        assert_eq!(runtime.read_i32(28), 0);
+        assert_eq!(runtime.read_f32(COG_INIT), 0.1 * f32::EPSILON);
+        assert_eq!(
+            runtime.read_f32(COG_INIT + size_of::<f32>()),
+            0.1 * f32::EPSILON
+        );
+        assert_eq!(runtime.read_f32(COG_PREV), 0.0);
+        assert_eq!(runtime.read_f32(COG_PREV + size_of::<f32>()), 0.0);
+        assert_eq!(runtime.read_i32(COG_REVO), 0);
+        assert_eq!(runtime.read_i32(COG_REVO + size_of::<i32>()), 0);
     }
 
     #[test]
@@ -678,10 +692,10 @@ mod tests {
 
         // First build: both angles π/2.
         build(&data, &inp);
-        assert_close(runtime.read_f32(8), 0.5 * REAL_PI);
-        assert_close(runtime.read_f32(12), 0.5 * REAL_PI);
-        assert_eq!(runtime.read_i32(24), 0);
-        assert_eq!(runtime.read_i32(28), 0);
+        assert_close(runtime.read_f32(COG_INIT), 0.5 * REAL_PI);
+        assert_close(runtime.read_f32(COG_INIT + size_of::<f32>()), 0.5 * REAL_PI);
+        assert_eq!(runtime.read_i32(COG_REVO), 0);
+        assert_eq!(runtime.read_i32(COG_REVO + size_of::<i32>()), 0);
 
         // Rotate body A by π−0.1: its angle snaps to just below −π/2, so the
         // counter wraps forwards and the full angle stays small.
@@ -691,10 +705,10 @@ mod tests {
         let stream = build(&data, &inp);
         let sc = stream.get::<BilateralUserTau1DSchema>(0);
         // Angle B is unchanged; angle A wraps.
-        assert_close(runtime.read_f32(16), expected);
-        assert_close(runtime.read_f32(20), 0.5 * REAL_PI);
-        assert_eq!(runtime.read_i32(24), 1);
-        assert_eq!(runtime.read_i32(28), 0);
+        assert_close(runtime.read_f32(COG_PREV), expected);
+        assert_close(runtime.read_f32(COG_PREV + size_of::<f32>()), 0.5 * REAL_PI);
+        assert_eq!(runtime.read_i32(COG_REVO), 1);
+        assert_eq!(runtime.read_i32(COG_REVO + size_of::<i32>()), 0);
         let full_angle_a = expected - 0.5 * REAL_PI + 2.0 * REAL_PI;
         assert_close(sc.jac.rhs(), -full_angle_a);
     }
