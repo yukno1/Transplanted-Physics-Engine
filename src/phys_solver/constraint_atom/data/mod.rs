@@ -16,9 +16,8 @@
 //! * The packed atom stream is [`super::atom::Atom`]; [`get_constraint_info_util`]
 //!   reproduces `hknpConstraintData::getConstraintInfoUtil` including the
 //!   chain/ball-socket/pulley `extraSchemaSize` adjustments.
-//! * `buildJacobian` (P3) and the `enableDirectSolver`/applied-impulse
-//!   accessors (P4/P7) are deliberately not present yet; they slot into the
-//!   trait in their phase.
+//! * `buildJacobian` landed in P3; the `enableDirectSolver`/applied-impulse
+//!   accessors (P4/P7) slot into the trait in their phase.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -311,12 +310,13 @@ pub trait ConstraintData: core::fmt::Debug {
 
     /// `buildJacobian()` — append this constraint's Jacobian schemas to `out`.
     ///
-    /// Every family overrides this from P3b onward; the default is a stub so a
-    /// family that has not been ported yet fails loudly instead of silently
-    /// emitting an empty stream. Nothing calls it until the world switch (P5).
+    /// Every family overrides this from P3b onward except wheel-friction,
+    /// which has no SDK build path (plan §4.6). The default fails loudly
+    /// instead of silently emitting an empty stream. Nothing calls it until
+    /// the world switch (P5).
     fn build_jacobian(&self, _input: &BuildInput, _out: &mut SchemaStream) {
         unimplemented!(
-            "{} has no Jacobian build path yet (P3c–P3f)",
+            "{} has no Jacobian build path",
             core::any::type_name::<Self>()
         )
     }

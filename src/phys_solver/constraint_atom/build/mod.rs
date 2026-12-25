@@ -126,17 +126,31 @@ mod tests {
     use crate::phys_solver::constraint_atom::bridge::BridgeAtom;
     use crate::phys_solver::constraint_atom::data::angular_friction::AngularFrictionConstraintData;
     use crate::phys_solver::constraint_atom::data::ball_and_socket::BallAndSocketConstraintData;
+    use crate::phys_solver::constraint_atom::data::clearance::LinearClearanceConstraintData;
+    use crate::phys_solver::constraint_atom::data::cog_wheel::CogWheelConstraintData;
     use crate::phys_solver::constraint_atom::data::deformable_fixed::DeformableFixedConstraintData;
     use crate::phys_solver::constraint_atom::data::fixed::FixedConstraintData;
     use crate::phys_solver::constraint_atom::data::hinge::HingeConstraintData;
     use crate::phys_solver::constraint_atom::data::limited_hinge::LimitedHingeConstraintData;
+    use crate::phys_solver::constraint_atom::data::parametric_curve::LinearParametricCurve;
+    use crate::phys_solver::constraint_atom::data::point_to_path::PointToPathConstraintData;
     use crate::phys_solver::constraint_atom::data::point_to_plane::PointToPlaneConstraintData;
     use crate::phys_solver::constraint_atom::data::prismatic::PrismaticConstraintData;
+    use crate::phys_solver::constraint_atom::data::pulley::PulleyConstraintData;
+    use crate::phys_solver::constraint_atom::data::rack_and_pinion::RackAndPinionConstraintData;
     use crate::phys_solver::constraint_atom::data::ragdoll::RagdollConstraintData;
     use crate::phys_solver::constraint_atom::data::rotational::RotationalConstraintData;
+    use crate::phys_solver::constraint_atom::data::six_dof::{
+        AxisIdentifier, AxisMode, SixDofConstraintData,
+    };
     use crate::phys_solver::constraint_atom::data::stiff_spring::StiffSpringConstraintData;
+    use crate::phys_solver::constraint_atom::data::wheel::WheelConstraintData;
+    use crate::phys_solver::constraint_atom::data::wheel_friction::WheelFrictionConstraintData;
+    use crate::phys_solver::constraint_atom::data::wrapper::{
+        BreakableConstraintData, MalleableConstraintData,
+    };
     use crate::phys_solver::constraint_atom::data::{
-        ConstraintData, ConstraintInfo, SolverResults,
+        ConstraintData, ConstraintInfo, ConstraintType, SolverResults, UpdateAtomsResult,
     };
     use crate::phys_solver::constraint_atom::motor::{
         PositionConstraintMotor, VelocityConstraintMotor,
@@ -149,6 +163,7 @@ mod tests {
     };
     use crate::phys_solver::constraint_atom::solver::body::{AtomSolverBody, AtomSolverBodyType};
     use crate::phys_solver::constraint_atom::solver_info::AtomSolverSettings;
+    use std::sync::Arc;
 
     fn settings() -> AtomSolverSettings {
         AtomSolverSettings {
@@ -244,6 +259,48 @@ mod tests {
             stream.len(),
             "expected types cover the whole stream"
         );
+    }
+
+    /// One row of the P3g 21-family matrix: schema type order, stream bytes,
+    /// the `ConstraintInfo` prediction bound (including signed
+    /// `extra_schema_size`) and the solver-result / temp counts.
+    fn assert_family(
+        covered: &mut Vec<ConstraintType>,
+        data: &dyn ConstraintData,
+        input: &BuildInput,
+        expected_types: &[SchemaType],
+        expected_len: usize,
+        expected_results: i32,
+        expected_temps: i32,
+    ) {
+        let mut info = ConstraintInfo::default();
+        data.get_constraint_info(&mut info);
+
+        let mut stream = SchemaStream::new();
+        data.build_jacobian(input, &mut stream);
+
+        assert_eq!(stream.len(), expected_len, "stream byte length");
+        let mut offset = 0;
+        for ty in expected_types {
+            assert_eq!(stream.get::<GotoSchema>(offset).get_type(), *ty);
+            offset += schema_size(*ty);
+        }
+        assert_eq!(
+            offset,
+            stream.len(),
+            "expected types cover the whole stream"
+        );
+
+        let predicted = info.info.size_of_schemas + info.extra_schema_size;
+        assert!(
+            stream.len() <= predicted as usize,
+            "stream {} exceeds the predicted {}",
+            stream.len(),
+            predicted
+        );
+        assert_eq!(info.info.num_solver_results, expected_results);
+        assert_eq!(info.info.num_solver_elem_temps, expected_temps);
+        covered.push(data.constraint_type());
     }
 
     #[test]
@@ -1102,5 +1159,372 @@ mod tests {
         );
         // The SLERP motor initializes slot 0 right after the 18 results.
         assert_eq!(cells[144].get(), 1);
+    }
+
+    #[test]
+    fn family_matrix_covers_all_21_constraint_types() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let inp = input(&s, &a, &b);
+        let mut covered = Vec::new();
+
+        assert_family(
+            &mut covered,
+            &BallAndSocketConstraintData::default(),
+            &inp,
+            &[SchemaType::StableBallSocket],
+            128,
+            3,
+            3,
+        );
+        assert_family(
+            &mut covered,
+            &HingeConstraintData::default(),
+            &inp,
+            &[
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::StableBallSocket,
+            ],
+            224,
+            5,
+            5,
+        );
+        assert_family(
+            &mut covered,
+            &LimitedHingeConstraintData::default(),
+            &inp,
+            &[
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::AngularLimits1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::StableBallSocket,
+            ],
+            304,
+            10,
+            10,
+        );
+
+        // 6DOF: compiled all-fixed stream; its ConstraintInfo reserves 0x100
+        // extra schema bytes and 4 extra temps (plan §8.3 P3g).
+        let mut six = SixDofConstraintData::default();
+        for axis in [
+            AxisIdentifier::LinearX,
+            AxisIdentifier::LinearY,
+            AxisIdentifier::LinearZ,
+            AxisIdentifier::AngularX,
+            AxisIdentifier::AngularY,
+            AxisIdentifier::AngularZ,
+        ] {
+            six.set_axis_mode(axis, AxisMode::Fixed);
+        }
+        assert_eq!(six.update_dirty_atoms(), UpdateAtomsResult::RuntimeChanged);
+        let mut six_info = ConstraintInfo::default();
+        six.get_constraint_info(&mut six_info);
+        assert_eq!(six_info.info.size_of_schemas, 32 + 96 + 144 + 0x100);
+        assert_eq!(six_info.info.num_solver_elem_temps, 3 + 3 + 4);
+        assert_family(
+            &mut covered,
+            &six,
+            &inp,
+            &[SchemaType::Angular3D, SchemaType::StableBallSocket],
+            224,
+            6,
+            10,
+        );
+
+        assert_family(
+            &mut covered,
+            &RagdollConstraintData::default(),
+            &inp,
+            &[
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::AngularLimits1D,
+                SchemaType::ConeLimit,
+                SchemaType::ConeLimit,
+                SchemaType::StableBallSocket,
+            ],
+            368,
+            18,
+            18,
+        );
+        assert_family(
+            &mut covered,
+            &FixedConstraintData::default(),
+            &inp,
+            &[SchemaType::StableBallSocket, SchemaType::Angular3D],
+            224,
+            6,
+            6,
+        );
+        assert_family(
+            &mut covered,
+            &StiffSpringConstraintData::default(),
+            &inp,
+            &[SchemaType::StableStiffSpring],
+            128,
+            1,
+            1,
+        );
+        assert_family(
+            &mut covered,
+            &PrismaticConstraintData::default(),
+            &inp,
+            &[
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::BilateralUserTau1D,
+                SchemaType::BilateralUserTau1D,
+                SchemaType::LinearLimits1D,
+            ],
+            368,
+            10,
+            10,
+        );
+        assert_family(
+            &mut covered,
+            &PulleyConstraintData::default(),
+            &inp,
+            &[SchemaType::StablePulley],
+            128,
+            1,
+            1,
+        );
+        assert_family(
+            &mut covered,
+            &RackAndPinionConstraintData::default(),
+            &inp,
+            &[SchemaType::BilateralUserTau1D],
+            64,
+            1,
+            1,
+        );
+        assert_family(
+            &mut covered,
+            &RotationalConstraintData::default(),
+            &inp,
+            &[
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+            ],
+            144,
+            3,
+            3,
+        );
+
+        let mut curve = LinearParametricCurve::default();
+        curve.add_point(Vec4::new(0.0, 0.0, 0.0, 0.0));
+        curve.add_point(Vec4::new(10.0, 0.0, 0.0, 0.0));
+        let point_to_path = PointToPathConstraintData {
+            path: Some(Arc::new(curve)),
+            ..PointToPathConstraintData::default()
+        };
+        assert_family(
+            &mut covered,
+            &point_to_path,
+            &inp,
+            &[
+                SchemaType::Bilateral1D,
+                SchemaType::Bilateral1D,
+                SchemaType::LinearLimits1D,
+            ],
+            160,
+            8,
+            8,
+        );
+        assert_family(
+            &mut covered,
+            &PointToPlaneConstraintData::default(),
+            &inp,
+            &[SchemaType::BilateralUserTau1D],
+            64,
+            1,
+            1,
+        );
+        assert_family(
+            &mut covered,
+            &AngularFrictionConstraintData::default(),
+            &inp,
+            &[SchemaType::ShiftSolverResultsPointer],
+            16,
+            6,
+            6,
+        );
+        assert_family(
+            &mut covered,
+            &CogWheelConstraintData::default(),
+            &inp,
+            &[SchemaType::BilateralUserTau1D],
+            64,
+            1,
+            1,
+        );
+        assert_family(
+            &mut covered,
+            &WheelConstraintData::default(),
+            &inp,
+            &[
+                SchemaType::LinearLimits1D,
+                SchemaType::BilateralUserTau1D,
+                SchemaType::BilateralUserTau1D,
+                SchemaType::BilateralUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+            ],
+            352,
+            6,
+            6,
+        );
+        assert_family(
+            &mut covered,
+            &LinearClearanceConstraintData::default(),
+            &inp,
+            &[
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::LinearLimits1D,
+                SchemaType::LinearLimits1D,
+                SchemaType::LinearLimits1D,
+            ],
+            400,
+            14,
+            14,
+        );
+        assert_family(
+            &mut covered,
+            &DeformableFixedConstraintData::default(),
+            &inp,
+            &[SchemaType::DeformableLin3D, SchemaType::DeformableAng3D],
+            368,
+            6,
+            6,
+        );
+
+        let inner: Arc<dyn ConstraintData> = Arc::new(StiffSpringConstraintData::default());
+        assert_family(
+            &mut covered,
+            &BreakableConstraintData::new(Some(Arc::clone(&inner))),
+            &inp,
+            &[SchemaType::StableStiffSpring],
+            128,
+            1,
+            1,
+        );
+        assert_family(
+            &mut covered,
+            &MalleableConstraintData::new(Some(inner), false),
+            &inp,
+            &[SchemaType::StableStiffSpring],
+            128,
+            1,
+            1,
+        );
+
+        // WheelFriction has no build path in the SDK (plan §4.6), so the
+        // matrix marks it Blocked instead of counting it as a built family.
+        let mut types: Vec<u8> = covered.iter().map(|ty| *ty as u8).collect();
+        types.sort_unstable();
+        let expected: Vec<u8> = (0u8..=20)
+            .filter(|&value| value != ConstraintType::WheelFriction as u8)
+            .collect();
+        assert_eq!(types, expected);
+    }
+
+    #[test]
+    fn clearance_motor_enabled_builds_the_linear_motor_row() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let mut data = LinearClearanceConstraintData::default();
+        data.set_motor(Some(Arc::new(PositionConstraintMotor::default())));
+        data.set_motor_enabled(None, true);
+        let cells = runtime_bytes(core::mem::size_of::<
+            crate::phys_solver::constraint_atom::data::clearance::Runtime,
+        >());
+        let inp = BuildInput {
+            runtime: Some(InstanceRuntime::new(&cells)),
+            ..input(&s, &a, &b)
+        };
+        assert_stream(
+            &data,
+            &inp,
+            &[
+                SchemaType::LinearMotor1D,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::AngularUserTau1D,
+                SchemaType::LinearLimits1D,
+                SchemaType::LinearLimits1D,
+                SchemaType::LinearLimits1D,
+            ],
+            464,
+        );
+        // The motor's initialized byte sits at Runtime::initialized (112).
+        assert_eq!(cells[112].get(), 1);
+    }
+
+    #[test]
+    fn six_dof_motors_bind_to_the_compiled_motor_atoms() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let mut six = SixDofConstraintData::default();
+        six.set_axis_motor(
+            AxisIdentifier::LinearX,
+            Some(Arc::new(PositionConstraintMotor::default())),
+        );
+        six.set_axis_motor(
+            AxisIdentifier::AngularX,
+            Some(Arc::new(PositionConstraintMotor::default())),
+        );
+        assert_eq!(six.update_dirty_atoms(), UpdateAtomsResult::RuntimeChanged);
+        let cells = runtime_bytes(core::mem::size_of::<
+            crate::phys_solver::constraint_atom::data::six_dof::Runtime,
+        >());
+        let inp = BuildInput {
+            runtime: Some(InstanceRuntime::new(&cells)),
+            ..input(&s, &a, &b)
+        };
+        assert_stream(
+            &six,
+            &inp,
+            &[
+                SchemaType::LinearMotor1D,
+                SchemaType::AngularMotor1D,
+                SchemaType::ShiftSolverResultsPointer,
+                SchemaType::ShiftSolverResultsPointer,
+            ],
+            176,
+        );
+        // Runtime::ragdoll_motors_initialized[0] = 152,
+        // Runtime::linear_motors_initialized[0] = 155.
+        assert_eq!(cells[152].get(), 1);
+        assert_eq!(cells[155].get(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "has no Jacobian build path")]
+    fn wheel_friction_has_no_build_path() {
+        let s = settings();
+        let a = body([1.0, 1.0, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        let b = body([1.0, 1.0, 1.0, 3.0], [0.0, 0.0, 0.0]);
+        let mut stream = SchemaStream::new();
+        WheelFrictionConstraintData::default().build_jacobian(&input(&s, &a, &b), &mut stream);
     }
 }

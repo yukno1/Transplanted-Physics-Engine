@@ -583,6 +583,43 @@ mod tests {
     }
 
     #[test]
+    fn single_constraint_direct_solver_field_offsets_match_sdk() {
+        use core::mem::offset_of;
+        assert_eq!(
+            offset_of!(SingleConstraintDirectSolverSchema, arm_vec_a),
+            16
+        );
+        assert_eq!(
+            offset_of!(SingleConstraintDirectSolverSchema, com_b_diff_a_in_world),
+            48
+        );
+        assert_eq!(
+            offset_of!(SingleConstraintDirectSolverSchema, core_q_world_a),
+            64
+        );
+        assert_eq!(
+            offset_of!(SingleConstraintDirectSolverSchema, base_a_diff_com_a),
+            96
+        );
+        assert_eq!(
+            offset_of!(SingleConstraintDirectSolverSchema, base_b_diff_com_a),
+            160
+        );
+        assert_eq!(
+            offset_of!(SingleConstraintDirectSolverSchema, lambda_infos),
+            224
+        );
+        assert_eq!(offset_of!(LambdaInfo, tau), 8);
+        assert_eq!(offset_of!(LambdaInfo, lambda_compressed_info), 12);
+        assert_eq!(offset_of!(LambdaInfo, lambda_type), 13);
+        assert_eq!(offset_of!(LambdaInfo, current_rhs), 14);
+
+        let mut schema = SingleConstraintDirectSolverSchema::default();
+        schema.init_single_constraint_solver();
+        assert_eq!(schema.get_type(), SchemaType::SingleConstraintDirectSolver);
+    }
+
+    #[test]
     fn placeholder_inits_set_types() {
         let mut f2 = Friction2DSchema::default();
         f2.init_2d_friction(Double2BilJacobian::default(), 1.0, 0.5, PtrSlot(7));

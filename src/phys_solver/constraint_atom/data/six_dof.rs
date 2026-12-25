@@ -49,7 +49,8 @@ use crate::base_types::HkResult;
 
 use super::{
     CloneMode, ClonedObjectMap, ConstraintData, ConstraintInfo, ConstraintType, RuntimeInfo,
-    SolverResults, UpdateAtomsResult, get_constraint_info_util, make_clone_adjusted, motors_eq,
+    SolverResults, UpdateAtomsResult, build_jacobian_from_atoms, get_constraint_info_util,
+    make_clone_adjusted, motors_eq,
 };
 use crate::phys_solver::constraint_atom::atom::{
     AngAtom, AngFrictionAtom, AngLimitAtom, Atom, AtomStiffness, BallSocketAtom,
@@ -58,6 +59,8 @@ use crate::phys_solver::constraint_atom::atom::{
     SetupStabilizationAtom, StiffSpringAtom, StiffnessKind, Transform, TwistLimitAtom, Vector4,
 };
 use crate::phys_solver::constraint_atom::motor::{ConstraintMotor, make_motor_clone};
+use crate::phys_solver::constraint_atom::schema::SchemaStream;
+use crate::phys_solver::constraint_atom::{BoundMotors, BuildInput};
 
 mod compile;
 
@@ -1091,6 +1094,32 @@ impl ConstraintData for SixDofConstraintData {
         );
         out.info.size_of_schemas += 0x100;
         out.info.num_solver_elem_temps += 4;
+    }
+
+    fn build_jacobian(&self, input: &BuildInput, out: &mut SchemaStream) {
+        debug_assert!(
+            !self.is_dirty,
+            "If you make changes to the hknp6DofConstraintData, you must call updateDirtyAtoms()"
+        );
+        // The compiled stream is what the solver walks; the motor pointer slots
+        // inside it are layout-only, so bind the data's motor handles here.
+        let bound = BuildInput {
+            motors: BoundMotors {
+                lin: [
+                    self.linear_motors[0].as_deref(),
+                    self.linear_motors[1].as_deref(),
+                    self.linear_motors[2].as_deref(),
+                ],
+                ragdoll: [
+                    self.angular_motors[0].as_deref(),
+                    self.angular_motors[1].as_deref(),
+                    self.angular_motors[2].as_deref(),
+                ],
+                ..BoundMotors::default()
+            },
+            ..*input
+        };
+        build_jacobian_from_atoms(&self.compiled_atoms, &bound, out);
     }
 
     fn make_clone(

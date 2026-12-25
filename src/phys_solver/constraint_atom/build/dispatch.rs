@@ -323,7 +323,7 @@ pub fn build_jacobian_from_atoms(atoms: &[Atom], input: &BuildInput, out: &mut S
                 data.build_jacobian(input, out);
             }
             other => unimplemented!(
-                "atom type {:?} has no Jacobian build path yet (P3g)",
+                "atom type {:?} has no Jacobian build path",
                 other.atom_type()
             ),
         }
