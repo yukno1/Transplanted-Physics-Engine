@@ -103,6 +103,57 @@ impl AtomSolverSettings {
     }
 }
 
+/// Iterate/export view of the solver settings.
+///
+/// `hknpSolverInfo` carries a few fields the P3 builders never read but the
+/// solver needs (`m_invIntegrateVelocityFactor`, `m_numSteps`, the RHS-factor
+/// inverse). Deriving them from [`AtomSolverSettings`] keeps the P3 settings
+/// struct unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // consumed by iterate/export in P4b.
+pub(crate) struct SolverStepInfo {
+    pub sub_step_delta_time: f32,
+    pub sub_step_inv_delta_time: f32,
+    /// Frame delta time (`hknpSolverInfo::m_deltaTime`).
+    pub delta_time: f32,
+    pub num_steps: f32,
+    pub inv_num_steps: f32,
+    /// `tau / damping`, broadcast (w = 0).
+    pub integrate_velocity_factor: f32,
+    /// `damping / tau` (w = 0).
+    pub inv_integrate_velocity_factor: f32,
+    /// `hknpSolverInfo::getRhsFactorInv()` = `dampDivTau * subStepDeltaTime`.
+    pub rhs_factor_inv: f32,
+}
+
+#[allow(dead_code)] // consumed by iterate/export in P4b.
+impl SolverStepInfo {
+    pub(crate) fn from_settings(s: &AtomSolverSettings) -> Self {
+        // Zero denominators are guarded (the SDK would produce inf/NaN).
+        let integrate_velocity_factor = if s.damping != 0.0 {
+            s.tau / s.damping
+        } else {
+            0.0
+        };
+        let inv_integrate_velocity_factor = if s.tau != 0.0 { s.damping / s.tau } else { 0.0 };
+        let num_steps = if s.inv_num_steps != 0.0 {
+            1.0 / s.inv_num_steps
+        } else {
+            1.0
+        };
+        Self {
+            sub_step_delta_time: s.sub_step_delta_time,
+            sub_step_inv_delta_time: s.sub_step_inv_delta_time,
+            delta_time: s.frame_delta_time,
+            num_steps,
+            inv_num_steps: s.inv_num_steps,
+            integrate_velocity_factor,
+            inv_integrate_velocity_factor,
+            rhs_factor_inv: inv_integrate_velocity_factor * s.sub_step_delta_time,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +185,58 @@ mod tests {
         // rhs = tauDivDamp * invDeltaTime
         assert_eq!(s.rhs_factor, (0.8 / 0.9) * 60.0);
         assert_eq!(s.friction_rhs_factor, (0.7 / 0.9) * 60.0);
+    }
+
+    #[test]
+    fn step_info_derives_the_solver_factors() {
+        let si = AtomSolverInfo {
+            tau: 0.5,
+            damping: 0.9,
+            delta_time: 1.0 / 120.0,
+            inv_delta_time: 120.0,
+            inv_num_steps: 0.25,
+            inv_num_micro_steps: 0.5,
+            tau_div_damp: 0.5 / 0.9,
+            friction_tau_div_damp: 0.25 / 0.9,
+        };
+        let s = AtomSolverSettings::from_solver_info(&si, 1.0 / 30.0, 30.0);
+        let step = SolverStepInfo::from_settings(&s);
+
+        assert_eq!(step.sub_step_delta_time, s.sub_step_delta_time);
+        assert_eq!(step.sub_step_inv_delta_time, 120.0);
+        // `setupConstraintStepInfo` takes the frame delta from the solver info.
+        assert_eq!(step.delta_time, 1.0 / 30.0);
+        assert_eq!(step.num_steps, 4.0);
+        assert_eq!(step.inv_num_steps, 0.25);
+        // `m_integrateVelocityFactor` = tau/damping, `m_inv...` = damping/tau.
+        assert_eq!(step.integrate_velocity_factor, 0.5 / 0.9);
+        assert_eq!(step.inv_integrate_velocity_factor, 0.9 / 0.5);
+        // `getRhsFactorInv()` = dampDivTau * subStepDeltaTime.
+        assert_eq!(step.rhs_factor_inv, (0.9 / 0.5) * (1.0 / 120.0));
+        // The forward RHS factor (tau/damp * 1/dt) is its exact inverse.
+        assert!((s.rhs_factor * step.rhs_factor_inv - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn step_info_guards_zero_denominators() {
+        let si = AtomSolverInfo {
+            tau: 0.0,
+            damping: 0.0,
+            delta_time: 0.0,
+            inv_delta_time: 0.0,
+            inv_num_steps: 0.0,
+            inv_num_micro_steps: 0.0,
+            tau_div_damp: 0.0,
+            friction_tau_div_damp: 0.0,
+        };
+        let s = AtomSolverSettings::from_solver_info(&si, 0.0, 0.0);
+        let step = SolverStepInfo::from_settings(&s);
+
+        assert_eq!(step.integrate_velocity_factor, 0.0);
+        assert_eq!(step.inv_integrate_velocity_factor, 0.0);
+        assert_eq!(step.num_steps, 1.0);
+        assert_eq!(step.rhs_factor_inv, 0.0);
+        assert!(step.integrate_velocity_factor.is_finite());
     }
 
     #[test]

@@ -113,6 +113,14 @@ impl SchemaStream {
         unsafe { &*(self.words.as_ptr().add(offset / 16) as *const T) }
     }
 
+    /// Reads the schema type byte at `offset`.
+    pub fn schema_type_at(&self, offset: usize) -> SchemaType {
+        assert_eq!(offset % 16, 0, "schema views must be 16-aligned");
+        assert!(offset < self.len(), "schema view is out of bounds");
+        let word = self.words[offset / 16].to_ne_bytes();
+        SchemaType::from_stored(word[0])
+    }
+
     /// A mutable view of the last `T` pushed.
     pub fn last_mut<T: JacobianSchema + Copy>(&mut self) -> &mut T {
         let offset = self
@@ -126,7 +134,9 @@ impl SchemaStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phys_solver::constraint_atom::schema::header::{GotoSchema, HeaderSchema};
+    use crate::phys_solver::constraint_atom::schema::{
+        GotoSchema, HEADER_BLOCK_SIZE, HeaderSchema, JacobianHeaderSchema,
+    };
 
     #[test]
     fn push_is_16_aligned_and_reads_back() {
@@ -163,5 +173,18 @@ mod tests {
         stream.clear();
         assert!(stream.is_empty());
         assert_eq!(stream.len(), 0);
+    }
+
+    #[test]
+    fn jacobian_header_pushes_48_bytes_and_type_reads_back() {
+        let mut stream = SchemaStream::new();
+        let mut header = JacobianHeaderSchema::default();
+        header.init_header(1, 2, 3, 4, 5, 6, Default::default(), 32, 0);
+        let at = stream.push(&header);
+        assert_eq!(at, 0);
+        assert_eq!(stream.len(), HEADER_BLOCK_SIZE);
+        assert_eq!(stream.len(), 48);
+        assert_eq!(stream.schema_type_at(0), SchemaType::Header);
+        assert_eq!(stream.get::<JacobianHeaderSchema>(0).body_a_solver_index, 1);
     }
 }

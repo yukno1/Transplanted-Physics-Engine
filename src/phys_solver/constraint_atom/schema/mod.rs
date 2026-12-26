@@ -267,7 +267,11 @@ pub use element::{
     Double2BilJacobian, OneLinTwoAngJacobian, Triple2Bil1AngJacobian, TwoAngJacobian,
     TwoLinTwoAngJacobian,
 };
-pub use header::{GotoSchema, HeaderSchema};
+pub use header::{
+    GotoSchema, HEADER_BLOCK_SIZE, HEADER_GROUP_BEGINNING, HEADER_GROUP_END,
+    HEADER_GROUP_SOLVED_DIRECTLY, HEADER_IS_LINK_FLIPPED, HEADER_NONE, HeaderSchema,
+    JacobianHeaderSchema,
+};
 pub use linear::{Friction1DSchema, LinearLimits1DSchema, LinearMotor1DSchema, Pulley1DSchema};
 pub use motor_solver_info::{OneDMotorSolverInfo, ThreeDAngularMotorSolverInfo};
 pub use stable::{

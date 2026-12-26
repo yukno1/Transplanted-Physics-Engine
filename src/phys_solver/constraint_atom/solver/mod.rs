@@ -2,5 +2,7 @@
 
 pub mod body;
 
+pub(crate) mod setup;
+
 #[doc(inline)]
-pub use body::{AtomSolverBody, AtomSolverBodyType, VelocityAccumulator};
+pub use body::{AtomSolverBody, AtomSolverBodyType, SolverBodyState, VelocityAccumulator};

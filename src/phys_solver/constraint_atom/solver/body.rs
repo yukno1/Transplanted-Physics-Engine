@@ -82,6 +82,50 @@ impl AtomSolverBody {
     }
 }
 
+/// Per-body state carried by the P4 internal solver: the build/solve body
+/// plus the accumulated (`hknpSolverSumVelocity`) velocities the schemas read
+/// during a multi-substep pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolverBodyState {
+    /// Global body state (absolute world COM in `com`).
+    pub body: AtomSolverBody,
+    /// Sum velocity stream (`hknpSolverSumVelocity` linear part).
+    pub sum_linear_velocity: Vec4,
+    /// Sum velocity stream (`hknpSolverSumVelocity` angular part, core space).
+    pub sum_angular_velocity: Vec4,
+}
+
+impl SolverBodyState {
+    /// Builds a state at rest with zero summed velocity.
+    pub fn new(body: AtomSolverBody) -> Self {
+        Self {
+            body,
+            sum_linear_velocity: Vec4::ZERO,
+            sum_angular_velocity: Vec4::ZERO,
+        }
+    }
+
+    /// Loads this body's velocity/mass/sum data into a solver accumulator
+    /// (`hknpVelocityAccumulator::load`).
+    pub fn load_accumulator(&self, acc: &mut VelocityAccumulator) {
+        acc.load(
+            self.body.linear_velocity,
+            self.body.angular_velocity,
+            self.body.inverse_inertia_mass,
+            self.sum_linear_velocity,
+            self.sum_angular_velocity,
+        );
+    }
+
+    /// Writes the accumulator's current linear/angular velocity back into the
+    /// body state (`hknpVelocityAccumulator::store`).
+    pub fn store_accumulator(&mut self, acc: &VelocityAccumulator) {
+        let (linear, angular) = acc.store();
+        self.body.linear_velocity = linear;
+        self.body.angular_velocity = angular;
+    }
+}
+
 /// The solver-iteration velocity accumulator (`hknpVelocityAccumulator`).
 ///
 /// Five vectors: the current linear/angular velocity, the diagonal inverse

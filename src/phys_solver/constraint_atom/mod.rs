@@ -26,7 +26,9 @@ pub mod bridge;
 pub mod build;
 pub mod data;
 pub mod info;
+pub mod instance;
 pub mod motor;
+pub mod runtime;
 pub mod schema;
 pub mod solver;
 pub mod solver_info;
@@ -47,9 +49,11 @@ pub use data::{
     RuntimeInfo, SolverResults, UpdateAtomsResult,
 };
 pub use info::{ConstraintInfo, HEADER_SIZE, SchemaTotals};
+pub use instance::ConstraintInstance;
 pub use motor::{
     CalcMotorDataCallback, CallbackConstraintMotor, CallbackType, ConstraintMotor,
     LimitedForceMotor, MAX_SIZE_CONSTRAINT_MOTOR, MotorInput, MotorOutput, MotorType,
     PositionConstraintMotor, SpringDamperConstraintMotor, VelocityConstraintMotor, calc_motor_data,
     make_motor_clone,
 };
+pub use runtime::AtomRuntime;

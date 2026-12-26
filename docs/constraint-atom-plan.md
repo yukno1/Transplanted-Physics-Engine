@@ -234,12 +234,34 @@ P3 分 7 片独立交付；每片 = 一个 `build/*` 文件 + 它需要的 `sche
 
 依赖顺序硬约束：17/18 必须早于 P3c（Hinge/Fixed/Ragdoll/LimitedHinge/6DOF 都含 BallSocket 原子）；Ragdoll 整族跨 P3c–P3f，不单独成片；PointToPath 的长度校验用其自定义 info 公式，不走 `get_constraint_info_util`。
 
-### P4 Atom Solver + 实例骨架（约 8–12 天）
+### P4 Atom Solver + 实例骨架（约 12–16 天 + P4e 2–3 天）
 
 > 挑刺修正：instance runtime 骨架提前到 P4，不等 P6。
+> 2026-12-26 细分片修订：原估 8–12 天偏紧，按实际 C++ 体量（iterate/export/setup 约 4.5k 行）重估。
 
 - `solver/setup|iterate|export`、`runtime.rs`、`instance.rs` 骨架、单约束 direct 判定。
 - 验收：每家族固定场景与行求解器容差比较；runtime/结果数/temps 断言；同输入逐位确定；岛内阶段与串行一致。
+- 自检补洞：
+  1. 现有 `schema/header.rs:17` 是 32B deprecated header；solver 实际读写的 `hknpJacobianHeaderSchema` 为 48B（u32 solver 索引、u8 cell 索引、`schemaSizeDiv16`、`numTemps`、`constraintIndex`、header flags、group/union 布局）。P4 新增真实 header；stream 容量按 `ConstraintInfo.size_of_schemas + extra_schema_size + (实际 header - 32)` 分配，不修改 P3 预测表与既有测试。
+  2. `solver_info.rs` 现有字段不足 iterate/export 使用；用派生 `SolverStepInfo` 补 `invIntegrateVelocityFactor`、`numSteps`、`rhsFactorInv`、子步/帧 dt，保持 `AtomSolverSettings` 既有字段不变。
+  3. 运行期 runtime 分配严格按 `get_runtime_info(want_runtime)`：LimitedHinge/6DOF 总是需要，BallSocket 受 exportable 控制。
+  4. header 的 `m_solverResult` 指针在 Rust 仅保留布局占位（`shortcut: 不追踪裸指针，结果通过实例 runtime 解析，P5 world 接入时替换`）；iterate/export 通过实例拥有的结果区读写。
+
+#### P4 切片（2026-12-26 拍板）
+
+| 片 | 内容 | 关键文件 | 局部验收 |
+|---|---|---|---|
+| P4a 求解基座与 setup ✅ | 真实 48B `JacobianHeaderSchema`；`AtomRuntime` 所有权缓冲 + `InstanceRuntime` 视图；`ConstraintInstance` 骨架；`SolverStepInfo` 派生；`setup_constraint(s)` 生成 header+body schema、分配 runtime/temps、写 `schemaSizeDiv16` | `schema/header.rs`、`schema/stream.rs`、`runtime.rs`、`instance.rs`、`solver_info.rs`、`solver/setup.rs` | header 48B 字段偏移；各族 runtime/结果槽/numTemps 断言；setup 流长 ≤ `info + extra + 16`；重复 setup/reset 稳定 |
+| P4b 迭代数学 + 1D/稳定行 | 移植 `hknpSolverInternal.h` 投影速度/RHS/apply impulse 数学；iterate 循环（header/load/store/shift/SetMass/SetCenterOfMass/timer/End）；双边/极限/摩擦、角行、稳定 ball-socket/stiff-spring | `solver/internal.rs`、`solver/iterate.rs`（可拆 `iterate/*`）、`solver/linear.rs`、`solver/angular.rs`、`solver/stable.rs` | 每 schema 一条手算断言：冲量方向、单侧夹紧、摩擦夹紧、accum/结果游标推进 |
+| P4c 剩余族 iterate | motors（1D/3D/ragdoll）、3D angular、deformable、elliptical、cone limit、stable pulley 等剩余已实现 schema；模板/游标全覆盖 | 同上按类别文件 | 每个已实现 schema 至少 1 个 setup→iterate 冒烟；temps/results 消耗不超过 header 预留 |
+| P4d Export + 5 场景验收 | `exportImpl` 结果写入（限位 `lastAngle`、motor `usedImpulseFactor`、shift、无结果区跳过）；内部固定 5 场景与不变量测试 | `solver/export.rs`、`solver/tests.rs` | 见下方验收标准 |
+| P4e Direct 判定 + build | `ConstraintData` 暴露 atoms；按 `isSupportedByDirectSolver` 审计 21 族（初筛通过：BallAndSocket、Hinge、LimitedHinge、Fixed、Prismatic、Ragdoll、Rotational、Clearance、部分 SixDof 配置；Wheel/PointToPlane/StiffSpring/WheelFriction 等不通过）；`build/single.rs` 移植 schema 31 构建；dispatch 按 non-direct 原子数截断并追加 direct tail | `data/mod.rs`、相关 `data/*.rs`、`build/single.rs`、`build/dispatch.rs` | 支持族 enable 成功/不支持族失败；schema 31 类型/流长/temps 6 槽断言；**iterate 遇到 schema 31 显式 `unimplemented!`（不静默跳过）；运行时求解归 P7** |
+
+**P4d 验收标准：**
+- 固定 5 场景（ball-socket、hinge+limit、prismatic、ragdoll、6DOF）：在内部夹具中用同一初始 body/枢轴/轴构造 atom 与行求解器输入；比较求解后速度及同一欧拉积分 `x += v·dt` 后的位置；绝对误差 ≤1e-4、相对误差 ≤1e-3。若模型差异超阈值，记录偏差数据交回拍板，不放宽断言掩盖。
+- 同输入重复运行逐位一致（速度、runtime 字节、结果 impulse）；两个无共享 body 的独立约束逐约束求解与合批串行逐位一致。
+- 6DOF 固定场景闭环 `ConstraintInfo` 预留的 0x100 字节 / 4 temps：实际流长与消耗 temps ≤ 预测；所有场景断言 runtime 结果槽数、temps 用量与 `header.num_temps` 匹配。
+- 本期不做：P5 `WorldCinfo` 开关/世界接入/新族 API、P6 深拷贝/生命周期/breakable 事件、P7 group direct solver 与 header group/microstep 行为、WheelFriction/接触 2D/3D stub 求解、packed `hknpHalf` 速度流（P4 内部用已解码 `Vec4` 累加器，P5 接世界桥）。
 
 ### P5 World opt-in（分批，约 12–18 天）
 
@@ -253,12 +275,13 @@ P3 分 7 片独立交付；每片 = 一个 `build/*` 文件 + 它需要的 `sche
 - DEEP/SHALLOW motor、wrapper/bridge、6DOF 重编译、breakable force-exceeded 事件、#11 等价的 runtime 深拷贝。
 - 验收：#11 转 **Partial**（VDB 未移植，注明）；自建 motor/bridge/wrapper clone 测试。
 
-### P7 组直接求解器（独立里程碑，约 10–14 天）
+### P7 组直接求解器（独立里程碑，约 14–20 天）
 
 - 依赖 group API、microstep multiplier、direct solver 设置；约 5.9k 行（cpp 4,809 + 头文件）。
+- 承接 P4e 的 `SingleConstraintDirectSolver` 运行时求解（`hknpDirectSolver.cpp` 约 1.3k 行，含 active-set/MLCP）：P4e 只做判定与 build；P7 实现 `solveDirectlySingleConstraint` 与 schema 31 的 export（预计 +4–6 天）。
 - 验收：简单组与逐约束容差一致；默认关闭；不影响主线。可与 P5/P6 并行或后置。
 
-**总估**：约 **59–86 个工作日**（P7 另计约 10–14 天并入）。
+**总估**：约 **65–93 个工作日**（按 P4 细分片 + P4e 修正；P7 另计约 14–20 天并入）。
 
 ---
 
@@ -302,7 +325,7 @@ cargo bench --bench simulation -- --quick
 - P0/P1：逐类型 size/align/next 断言；32 schema 表逐项断言（26 实现 + 6 stub）。
 - P2：21 类型表驱动枚举，断言 atoms 顺序与 `ConstraintInfo` 三元组；clone map 去重测试。
 - P3：每片断言原子级类型序列、字节长度、results/temps 计数与流长度累加；P3g 补 21 族矩阵（每族 ≥1 例）。两处例外：WheelFriction 无 build 路径（§4.6），矩阵中标注而非计入；6DOF 断言 `实际流长 ≤ ConstraintInfo 预测`，差额 0x100 字节 / 4 temps 登记为 6DOF 预留（`data/six_dof.rs` 的 `get_constraint_info` 额外项），P4 固定场景再闭环。
-- P4：固定 5 个场景（ball-socket、hinge+limit、prismatic、ragdoll、6DOF），与行求解器比较位置/速度，绝对误差 ≤1e-4、相对误差 ≤1e-3；重复运行逐位一致。
+- P4：固定 5 个场景（ball-socket、hinge+limit、prismatic、ragdoll、6DOF），在内部夹具中与行求解器比较速度及同一欧拉积分后的位置，绝对误差 ≤1e-4、相对误差 ≤1e-3；重复运行逐位一致；两个无共享 body 的约束逐约束与合批串行逐位一致；runtime/结果槽/temps 与 `header.num_temps` 匹配；6DOF 0x100 字节 / 4 temps 预留闭环；P4e 断言 direct 判定与 schema 31 构建，运行时求解显式留 P7。
 - P5：开关关闭 `GOLDEN_TRACE_30` 不变；开启按族建立独立基线；Ragdoll 18 / Clearance 14 / motor 10 results 的 runtime 容量断言。
 - P6：#11 等价 runtime 独立性测试转 Partial；motor/bridge/wrapper clone 测试。
 - P7：组求解与逐约束求解容差一致。
@@ -344,6 +367,14 @@ CI 未配置，全部本地执行；失败先在主干复跑归因。
 8. **6DOF 流长判据**：`实际 ≤ 预测` + 差额登记，不要求等长。
 9. **SingleConstraintDirectSolver**：P3 只定 schema 布局，判定与 build 归 P4。
 
+已拍板（2026-12-26，P4 开工前）：
+
+17. **P4 切 5 片**：P4a 求解基座与 setup → P4b 迭代数学 + 1D/稳定行 → P4c 剩余族 iterate → P4d Export + 5 场景验收 → P4e Direct 判定 + build；P4 不改 `phys_world` 与现有行求解器。
+18. **SingleConstraintDirectSolver 运行时求解归 P7**：P4e 只做判定与 `build/single.rs`（schema 31 构建）；`solveDirectlySingleConstraint` 与 schema 31 export 留 P7；P4 阶段 enable 后 iterate 必须显式失败，不能静默跳过。
+19. **P4 固定 5 场景口径**：P4 不改世界，不依赖世界集成阶段；在 `constraint_atom` 内部夹具中用同一初始 body/枢轴/轴构造 atom 与行求解器输入，比较求解后速度，以及同一欧拉积分 `x += v·dt` 后的位置（目标绝对误差 ≤1e-4、相对误差 ≤1e-3；超阈值记录数据交回，不放宽断言）。
+20. **真实 header 与预算**：P4a 新增 48B `JacobianHeaderSchema`；stream 容量按 `ConstraintInfo.size_of_schemas + extra_schema_size + (实际 header - 32)` 分配；不改 P3 32B 预测表和既有测试。
+21. **P4 工期重估**：原 8–12 天偏紧；P4a–P4d 预计 12–16 天，P4e 2–3 天，单约束 direct 运行时求解并入 P7（+4–6 天）。
+
 已落地（2026-12-17）：
 
 10. **P3a 完成**：`schema/element.rs` 的 diag/non-diag 乘积、`schema/builder.rs` 共享 builder、`schema/stream.rs` 16 对齐流容器，照抄 `hknpJacobianElement.inl` / `hknpJacobianBuilder.h`；`build/` 顶层分派随 P3b 落地（P3a 没有可构建的家族）。`cargo test -j 1 constraint_atom` 299 绿，`cargo test -j 1` 全绿，`GOLDEN_TRACE_30` 与既有轨迹不变。
@@ -353,6 +384,7 @@ CI 未配置，全部本地执行；失败先在主干复跑归因。
 14. **P3e 完成**：`build/motors.rs` 落地 LinMotor / AngMotor / RagdollMotor（正交集 + SLERP 分支）→ schema 9/15/16，含 `hknpCalcMotorData`（4 种 motor + callback 默认 `targetVelocityFactor=tau`）、`hknp1d{Linear,Angular}VelocityMotorBegin/CommitJacobian`（1D/3D 的 `abs` 与 `data` 字段）；`build/lin.rs` 补 7/8（LinearLimits1D / Friction1D）解锁 Prismatic；`schema/motor_solver_info.rs` 补 `ThreeDAngularMotorSolverInfo`（76B/align4，broken 位域）；`BuildInput` 新增 `motors: BoundMotors`（`Arc<dyn ConstraintMotor>` 由家族 `build_jacobian` 绑定，atom `PtrSlot` 仍仅布局）与 `runtime: Option<InstanceRuntime>`（结果 + motor cache 同一字节缓冲，原子偏移按 SDK 读写，Cells 支持 `&BuildInput` 下更新）；LimitedHinge / Prismatic / Ragdoll 覆写 `build_jacobian`。原子级断言：LinearMotor1D 80B、AngularMotor1D 64B、AngularMotor3D 128B，disabled/unbound 走 `ShiftSolverResultsPointer`；家族流：LimitedHinge 304B（带电机 352B）、Prismatic 368B（带电机 432B）、Ragdoll 368B（SLERP 带电机 480B），均满足 `实际 ≤ ConstraintInfo 预测`。`cargo test -j 1 constraint_atom` 365 绿，`cargo test -j 1` 1128 绿，五道门禁全绿。
 15. **P3f 完成**：`build/pulley.rs` 落地 `buildStableSchemaFromPulleyAtom` → schema 32 StablePulley（128B；SDK 无 Pulley1D 的 builder，type 10 仅保留 layout/init）；`build/special.rs` 落地 RackAndPinion（含 screw 分支）与 CogWheel → schema 6 BilateralUserTau1D（各 64B，复用 `build_linear_and_rhs` / `build_linear_and_rhs_for_screw`），`InstanceRuntime` 补 `read_i32`/`write_i32`，运行期角度偏移/prevAngle/revolutionCounter 按 atom 偏移读写（同 `hknpConstraintQueryIn` 的零角度哨兵与 ±π 圈数回绕）；`build/point_to_path.rs` 按 C++ 手写行序列落地 PointToPath（可选 Friction1D → 2×Bilateral1D → 2/3×Angular1D → 开曲线 LinearLimits1D，默认 160B / AllowSpin 224B / ToPath 256B，带摩擦 +64B，均 ≤ 400B 预测；runtime `parametric_position` 偏移 64 回写；`calculate_perpendicular_vector` 提为 `pub(crate)`）；`data/wrapper.rs` 落 Breakable/Malleable 的 `build_jacobian`（Breakable 原样委托；Malleable 按 `strength` 缩放 tau/damping 后委托，对应 `hknpConstraintQueryIn::scaleStrength`）。家族覆写：Pulley / RackAndPinion / CogWheel / PointToPath / Breakable / Malleable。原子/家族断言：Pulley 128B（info 96 + extra 64）、Rack/Cog 64B、PointToPath 各分支流长与 seeded runtime 摩擦 rhs、wrapper 与直接构建等价/按 strength 缩放。`cargo test -j 1 constraint_atom` 387 绿，`cargo test -j 1` 1150 绿（加集成全绿），五道门禁全绿。复审修复：`BuildInput` 新增 `com_a_in_world`（绝对 COM A）供 Pulley 固定支点减（不再误用 shifted `body_a.com`）、`bridge` 绑定并实现 `Atom::Bridge` 委托（未绑定明确 panic）；special 测试改用 `offset_of!`；退化归一化注明安全分叉；补 PointToPath 旋转帧用例；共享 `dispatch` 的 `add`/`matmul`/`rotate` 并改用 `Vec3::length`；`cargo test -j 1 --lib constraint_atom` 390 绿、lib 1153 绿、五道门禁全绿。
 16. **P3g 完成**：补齐剩余三族 `build_jacobian`——Clearance（`atom_stream` + `LinMotor` 绑定）、Wheel（`atom_stream` 直通）、SixDof（walk `compiled_atoms` 并绑定 `linear_motors` / `angular_motors`；带电机用例覆盖 LinearMotor1D/AngularMotor1D 与 runtime 初始化字节）；`build/mod.rs` 加 21 族矩阵（20 族逐族断言 schema 类型序列、字节长度、results/temps 计数与含正 `extra_schema_size` 的预测上界；6DOF 断言 `实际 ≤ 预测` 且 info 预留 0x100 字节 / 4 temps；WheelFriction 按 §4.6 标注 Blocked 不计入并加 `should_panic` 锁定无 build 路径）；`data` 默认 `build_jacobian` 的未实现提示与 trait 文档同步；`schema/stubs.rs` 补 `SingleConstraintDirectSolver(31)` 字段偏移（LambdaInfo tau/压缩位域/type/rhs 与 schema 关键偏移）及 `init_single_constraint_solver` 类型断言；复审修复：6DOF `build_jacobian` 补 dirty 断言、矩阵预测上界改为有符号 `extra_schema_size`、`dispatch` 与 trait 未实现提示统一、P3g 表行标 ✅。`cargo test -j 1 --lib constraint_atom` 395 绿、lib 1158 绿、全量测试 0 败，五道门禁全绿。
+17. **P4a 完成**：`schema/header.rs` 落地真实 48B `JacobianHeaderSchema`（字段偏移对齐 SDK，含 flag/union/翻转访问器）；`schema/stream.rs` 暴露 `HEADER_BLOCK_SIZE` 与类型读取；`runtime.rs` 的 `AtomRuntime` 按 `allocateRuntime`/`resetRuntime` 语义管理字节，`instance.rs` 完成 `ConstraintInstance` 骨架与 21 族 runtime/结果槽/numTemps 矩阵，`solver_info.rs` 派生 `SolverStepInfo`；`solver/setup.rs` 完成 `setup_constraint(s)`（真实 header、shifted body/base transform、容量与 `div16` 校验、`schemaSizeDiv16` 回写、重复 setup 稳定），`solver/body.rs` 补 `SolverBodyState`。`cargo test -j 1 --lib constraint_atom` 417 绿、lib 1180 绿、全量测试 0 败；`cargo fmt --all -- --check` 与 `cargo clippy --all-targets -- -D warnings` 通过。
 
 ---
 
