@@ -254,30 +254,33 @@ fn length_inverse(v: &Vector4) -> f32 {
     }
 }
 
-/// `setNormalizedEnsureUnitLength<3>(v, (1000,1000,1000))` — returns the old
-/// length (0 when degenerate) and the normalized direction.
+/// `setNormalizedEnsureUnitLength<3>(v, (1, 0, 0, 0))` — returns the old
+/// length (0 when degenerate) and the normalized direction (`HK_QUADREAL_1000`).
 fn normalized_ensure_unit_length(v: &Vector4) -> (f32, Vector4) {
-    const BACKUP: f32 = 1000.0;
+    const BACKUP: Vector4 = Vector4 {
+        x: 1.0,
+        y: 0.0,
+        z: 0.0,
+        w: 0.0,
+    };
     let len_sq = v.x * v.x + v.y * v.y + v.z * v.z;
-    if len_sq > EPS * EPS {
+    if len_sq < EPS * EPS {
+        (0.0, BACKUP)
+    } else {
         let inv_len = 1.0 / len_sq.sqrt();
+        let inv = Vector4 {
+            x: inv_len,
+            y: inv_len,
+            z: inv_len,
+            w: inv_len,
+        };
         (
             len_sq * inv_len,
             Vector4 {
-                x: v.x * inv_len,
-                y: v.y * inv_len,
-                z: v.z * inv_len,
-                w: v.w,
-            },
-        )
-    } else {
-        (
-            0.0,
-            Vector4 {
-                x: BACKUP,
-                y: BACKUP,
-                z: BACKUP,
-                w: v.w,
+                x: v.x * inv.x,
+                y: v.y * inv.y,
+                z: v.z * inv.z,
+                w: v.w * inv.w,
             },
         )
     }

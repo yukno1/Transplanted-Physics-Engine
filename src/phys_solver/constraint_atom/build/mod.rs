@@ -433,9 +433,11 @@ mod tests {
             schema.max_linear_impulse,
             crate::phys_solver::constraint_atom::atom::REAL_MAX
         );
-        // Zero arms fall back to the (1000,1000,1000) direction with length 0.
+        // Zero arms fall back to HK_QUADREAL_1000 = (1, 0, 0) with length 0.
         assert_eq!(schema.arm_length_a(), 0.0);
-        assert_eq!(schema.arm_vec_a.x, 1000.0);
+        assert_eq!(schema.arm_vec_a.x, 1.0);
+        assert_eq!(schema.arm_vec_a.y, 0.0);
+        assert_eq!(schema.arm_vec_a.z, 0.0);
     }
 
     #[test]

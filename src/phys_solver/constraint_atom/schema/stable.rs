@@ -15,8 +15,14 @@ use crate::phys_solver::constraint_atom::atom::{Quaternion, Vector4};
 const EPS: f32 = f32::EPSILON;
 /// `HK_QUADREAL_EPS_SQRD` (2⁻⁴⁶).
 const EPS_SQRD: f32 = f32::EPSILON * f32::EPSILON;
-/// `HK_QUADREAL_1000` — the fallback direction for a zero-length arm.
-const BACKUP: f32 = 1000.0;
+/// `HK_QUADREAL_1000` — the identity-column fallback direction `(1, 0, 0)` for
+/// a zero-length arm.
+const BACKUP: Vector4 = Vector4 {
+    x: 1.0,
+    y: 0.0,
+    z: 0.0,
+    w: 0.0,
+};
 
 /// `setArms` shared tail: `v / |v|` with the length in `w`, or `BACKUP` (and a
 /// zero length) when the squared length is not `> eps_sqrd`.
@@ -31,12 +37,7 @@ fn normalized_arm(v: Vector4, eps_sqrd: f32) -> Vector4 {
             w: len_sq * inv_len,
         }
     } else {
-        Vector4 {
-            x: BACKUP,
-            y: BACKUP,
-            z: BACKUP,
-            w: 0.0,
-        }
+        BACKUP
     }
 }
 
@@ -118,7 +119,7 @@ impl StableBallSocketSchema {
 
     /// `setArms(vArmA, vArmB)` — normalizes both arms and keeps their lengths
     /// in the `w` lane. An arm whose squared length is not `> EPS_SQRD` falls
-    /// back to `(1000, 1000, 1000)` with a zero length.
+    /// back to `(1, 0, 0)` with a zero length (`HK_QUADREAL_1000`).
     pub fn set_arms(&mut self, arm_a: Vector4, arm_b: Vector4) {
         self.arm_vec_a = normalized_arm(arm_a, EPS_SQRD);
         self.arm_vec_b = normalized_arm(arm_b, EPS_SQRD);
@@ -726,9 +727,9 @@ mod tests {
         );
         assert_eq!(s.arm_length_a(), 3.0);
         assert_eq!(s.arm_vec_a.y, 1.0);
-        // A zero arm falls back to (1000,1000,1000) with a zero length.
+        // A zero arm falls back to HK_QUADREAL_1000 = (1, 0, 0) with a zero length.
         assert_eq!(s.arm_length_b(), 0.0);
-        assert_eq!(s.arm_vec_b.x, BACKUP);
+        assert_eq!(s.arm_vec_b, BACKUP);
 
         // The error setter keeps the damping in `w`.
         s.set_current_error(Vector4 {

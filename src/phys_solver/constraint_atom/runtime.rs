@@ -2,7 +2,7 @@
 //!
 //! The SDK allocates the runtime bytes once per constraint (`hknpConstraint::
 //! allocateRuntime`) and the builders mutate them through
-//! [`InstanceRuntime`](crate::phys_solver::constraint_atom::InstanceRuntime).
+//! [`InstanceRuntime`].
 //! Here [`AtomRuntime`] owns the same bytes; the P3 builders receive a
 //! [`InstanceRuntime`] view over them and the solver's export phase writes the
 //! solver-results slots back in place.
@@ -16,8 +16,8 @@ use core::cell::Cell;
 use crate::phys_solver::constraint_atom::build::InstanceRuntime;
 use crate::phys_solver::constraint_atom::data::SolverResults;
 
-/// The bytes of one constraint's runtime, owned by its [`ConstraintInstance`]
-/// ([`super::instance::ConstraintInstance`]).
+/// The bytes of one constraint's runtime, owned by its
+/// [`ConstraintInstance`](crate::phys_solver::constraint_atom::ConstraintInstance).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AtomRuntime {
     bytes: Vec<Cell<u8>>,
