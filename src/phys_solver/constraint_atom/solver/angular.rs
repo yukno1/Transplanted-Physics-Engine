@@ -2,7 +2,6 @@
 
 use crate::base_math::Quat;
 
-use crate::phys_solver::constraint_atom::atom::Vector4;
 use crate::phys_solver::constraint_atom::schema::{
     Angular1DSchema, AngularFriction1DSchema, AngularLimits1DSchema, AngularUserTau1DSchema,
     TwoAngJacobian,
@@ -36,18 +35,6 @@ pub(crate) fn solve_1d_angular_user_tau(
     apply_angular_impulse(impulse, &schema.jac, m_a, m_b, &mut temps[0]);
 }
 
-/// `.w` lane of `hkVector4f::_setRotatedDir(quat, dir)`.
-///
-/// `hkQuaternion::getImag()` returns all four lanes (the real part lives in
-/// `.w`), so the SDK's `addMul(getImag(), q . dir.xyz)` also writes the w lane:
-/// `2 * (dir.w * (qw² - 1/2) + qw * (q.xyz . dir.xyz))`.
-fn rotated_dir_w(q: Quat, dir: Vector4) -> f32 {
-    let q2minus1 = q.w * q.w - 0.5;
-    let imag_dot_dir = q.x * dir.x + q.y * dir.y + q.z * dir.z;
-    let w = dir.w * q2minus1 + q.w * imag_dot_dir;
-    w + w
-}
-
 /// `solve1dAngLimits` — rotates the angular Jacobian by the future relative
 /// rotation, then clamps the bilateral limit impulse.
 pub(crate) fn solve_1d_angular_limits(
@@ -79,9 +66,9 @@ pub(crate) fn solve_1d_angular_limits(
     let mut jac = TwoAngJacobian::ZERO;
     jac.angular[0] = from_vec4(rotate_vec(dq_a, to_vec4(schema.jac.angular[0])));
     jac.angular[1] = from_vec4(rotate_vec(dq_b, to_vec4(schema.jac.angular[1])));
-    // Only angular[1].w (the RHS) is read from the rotated copy; the rotated
-    // angular[0].w is never used (effective mass comes from `schema.jac`).
-    jac.angular[1].w = rotated_dir_w(dq_b, schema.jac.angular[1]);
+    // `rotate_vec` rotates all four lanes, so angular[1].w is already the
+    // rotated RHS. The rotated angular[0].w is never read (effective mass
+    // comes from `schema.jac`).
 
     let tau = schema.tau;
     let damping = schema.damping;
@@ -141,6 +128,7 @@ pub(crate) fn solve_1d_angular_friction(
 mod tests {
     use super::*;
     use crate::base_math::Vec4;
+    use crate::phys_solver::constraint_atom::atom::Vector4;
 
     fn info(sub_step_delta_time: f32, inv_integrate_velocity_factor: f32) -> SolverStepInfo {
         SolverStepInfo {
@@ -352,6 +340,61 @@ mod tests {
         close(temps[0], 1.0);
         close(a.angular_vel.x, 1.0);
         close(b.angular_vel.x, -1.0);
+    }
+
+    #[test]
+    fn limits_weight_velocity_by_tau_and_damping() {
+        // dt = 0 keeps the relative-motion quaternion at identity, so the
+        // rotated RHS equals the schema RHS and only tau/damping matter.
+        let schema = AngularLimits1DSchema {
+            jac: jac(1.0, -1.0, 0.5, 1.0),
+            min_rhs: 1.0,
+            max_rhs: 1.0,
+            tau: 0.5,
+            damping: 0.25,
+        };
+        let mut a = accum(1.0);
+        let mut b = accum(1.0);
+        a.angular_vel = Vec4::new(1.0, 0.0, 0.0, 0.0);
+        let mut temps = [0.0f32; 2];
+
+        solve_1d_angular_limits(&schema, &info(0.0, 1.0), &mut a, &mut b, &mut temps);
+
+        // vel4 = (1, 0, 0), svel = 0; dv = 1*0.5 - 1*0.25 = 0.25. The min
+        // impulse (0.25 - 0.5)*0.5 < 0 and ru_real = 0 < minRhs, so the min
+        // branch is skipped; the max branch applies (0.25 - 0.5)*0.5 = -1/8.
+        close(temps[0], -0.125);
+        close(a.angular_vel.x, 0.875);
+        close(b.angular_vel.x, 0.125);
+    }
+
+    #[test]
+    fn limits_applied_impulse_bypasses_the_position_gate() {
+        // At rest with rhs 0, ru_real = 0 < minRhs, so the min branch is
+        // gated off while nothing has been applied yet.
+        let schema = AngularLimits1DSchema {
+            jac: jac(1.0, -1.0, 0.5, 0.0),
+            min_rhs: 0.5,
+            max_rhs: -1.0,
+            tau: 0.5,
+            damping: 0.25,
+        };
+        let step = info(0.0, 1.0);
+        let mut a = accum(1.0);
+        let mut b = accum(1.0);
+        let mut temps = [0.0f32; 2];
+
+        solve_1d_angular_limits(&schema, &step, &mut a, &mut b, &mut temps);
+        close(temps[0], 0.0);
+        close(a.angular_vel.x, 0.0);
+
+        // A nonzero applied impulse bypasses the gate:
+        // min impulse = (dv - minRhs*tau) * effMass = (0 - 0.25) * 0.5.
+        temps[0] = 0.5;
+        solve_1d_angular_limits(&schema, &step, &mut a, &mut b, &mut temps);
+        close(temps[0], 0.375);
+        close(a.angular_vel.x, -0.125);
+        close(b.angular_vel.x, 0.125);
     }
 
     #[test]

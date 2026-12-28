@@ -1,55 +1,18 @@
 //! Stable in-place schema solvers (`hknpSolverFunction.hxx`): ball-socket and stiff spring.
 
-use crate::base_math::{Mat3, Vec4};
+use crate::base_math::{Mat3, Vec4Ext};
 
+use crate::phys_solver::constraint_atom::schema::stable::normalized_ensure_unit_length;
 use crate::phys_solver::constraint_atom::schema::{
     StableBallSocketSchema, StableStiffSpringSchema,
 };
 use crate::phys_solver::constraint_atom::solver::body::VelocityAccumulator;
 use crate::phys_solver::constraint_atom::solver::internal::{
-    EPS, apply_linear_impulse, clamp_scalar_bounds, cross3, dot3, estimate_future_transforms,
-    estimate_future_transforms_and_velocities, from_quat, from_vec4, lane_mul3, rotate_inv_vec,
-    rotate_vec, solve_linear_3d, to_quat, to_vec4,
+    apply_linear_impulse, clamp_scalar_bounds, compute_diag, estimate_future_transforms,
+    estimate_future_transforms_and_velocities, from_quat, from_vec4, rotate_inv_vec, rotate_vec,
+    solve_linear_3d, to_quat, to_vec4,
 };
 use crate::phys_solver::constraint_atom::solver_info::SolverStepInfo;
-
-/// `hknp1Lin2AngJacobian::computeDiag` — the linear direction must be unit
-/// length; `w` is overwritten by the lane-maxed summed inverse mass.
-fn compute_diag(
-    jac_lin: Vec4,
-    jac_ang_a: Vec4,
-    jac_ang_b: Vec4,
-    m_a: &VelocityAccumulator,
-    m_b: &VelocityAccumulator,
-) -> f32 {
-    debug_assert!(
-        (dot3(jac_lin, jac_lin) - 1.0).abs() < 0.01,
-        "the linear part must be unit length"
-    );
-    let ang0 = lane_mul3(lane_mul3(jac_ang_a, jac_ang_a), m_a.inverse_inertia_mass);
-    let ang1 = lane_mul3(lane_mul3(jac_ang_b, jac_ang_b), m_b.inverse_inertia_mass);
-    let sum = ang0 + ang1;
-    // `setW(sm)` keeps only `sm.w`, after `sm` is lane-maxed with `EPS_SQRD`.
-    let w = (m_a.inverse_inertia_mass + m_b.inverse_inertia_mass)
-        .w
-        .max(EPS * EPS);
-    // `horizontalAdd<4>` pairs the lanes: (x + y) + (z + w).
-    (sum.x + sum.y) + (sum.z + w)
-}
-
-/// `hkVector4::setNormalizedEnsureUnitLength<3>`.
-///
-/// A squared length below `EPS_SQRD` yields the default `HK_QUADREAL_1000`
-/// direction `(1, 0, 0, 0)` and a zero length; returns `(length, direction)`.
-fn normalized_ensure_unit_length_3(v: Vec4) -> (f32, Vec4) {
-    let len_sq = dot3(v, v);
-    if len_sq < EPS * EPS {
-        (0.0, Vec4::X)
-    } else {
-        let inv_len = 1.0 / len_sq.sqrt();
-        (len_sq * inv_len, v * inv_len)
-    }
-}
 
 /// `solveStableBallSocket`.
 pub(crate) fn solve_stable_ball_socket(
@@ -68,7 +31,8 @@ pub(crate) fn solve_stable_ball_socket(
         to_quat(schema.core_q_world_b),
     );
 
-    // Arms in world space (`_setRotatedDir` keeps the `w` lane).
+    // Arms in world space (`_setRotatedDir` fills all four lanes; the `w` lane is
+    // overwritten below with the arm length).
     let mut d_a = rotate_vec(rot_a, to_vec4(schema.arm_vec_a));
     let mut d_b = rotate_vec(rot_b, to_vec4(schema.arm_vec_b));
     let arm_len_a = schema.arm_length_a();
@@ -154,7 +118,8 @@ pub(crate) fn solve_stable_stiff_spring(
     }
 
     // Distance error.
-    let (distance_len, distance_dir) = normalized_ensure_unit_length_3(distance_vec);
+    let (distance_len, distance_dir) = normalized_ensure_unit_length(from_vec4(distance_vec));
+    let distance_dir = to_vec4(distance_dir);
     let min_rest_len = schema.data0.y;
     let max_rest_len = schema.data0.z;
     let mut rest_len = distance_len;
@@ -168,8 +133,8 @@ pub(crate) fn solve_stable_stiff_spring(
 
     // Jacobian.
     let jac_lin_a = distance_dir;
-    let jac_ang_a_neg = cross3(future_arm_a, distance_dir);
-    let jac_ang_b = cross3(future_arm_b, distance_dir);
+    let jac_ang_a_neg = future_arm_a.cross3(distance_dir);
+    let jac_ang_b = future_arm_b.cross3(distance_dir);
 
     let future_arm_local_a_neg = rotate_inv_vec(f.rot_a, jac_ang_a_neg);
     let future_arm_local_b = rotate_inv_vec(f.rot_b, jac_ang_b);
@@ -238,6 +203,7 @@ pub(crate) fn solve_stable_stiff_spring(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base_math::Vec4;
     use crate::phys_solver::constraint_atom::atom::Vector4;
 
     const DT: f32 = 1.0 / 60.0;

@@ -79,14 +79,16 @@ pub enum SchemaType {
 
 impl SchemaType {
     /// Reinterprets a raw type byte (little-endian schema-type offset) as an
-    /// enum. Only `0..=32` are valid; callers must have written a valid type.
-    pub fn from_stored(byte: u8) -> Self {
-        debug_assert!(
-            byte < SchemaType::Max as u8,
-            "invalid schema type byte {byte}"
-        );
-        // SAFETY: SchemaType is `#[repr(u8)]` with discriminants 0..=33.
-        unsafe { mem::transmute::<u8, SchemaType>(byte) }
+    /// enum, returning `None` for an out-of-range byte (`>= Max`). Only
+    /// `0..=32` are valid; callers must fail explicitly on `None`.
+    pub fn from_stored(byte: u8) -> Option<Self> {
+        if byte < SchemaType::Max as u8 {
+            // SAFETY: SchemaType is `#[repr(u8)]` with discriminants 0..=33, so
+            // every byte in `0..SchemaType::Max` is a valid discriminant.
+            Some(unsafe { mem::transmute::<u8, SchemaType>(byte) })
+        } else {
+            None
+        }
     }
 }
 
@@ -204,7 +206,7 @@ pub trait JacobianSchema: Sized {
     /// `hknpJacobianSchema::getType` — reads the first byte.
     fn get_type(&self) -> SchemaType {
         let byte = unsafe { *(self as *const Self as *const u8).add(SCHEMA_TYPE_OFFSET) };
-        SchemaType::from_stored(byte)
+        SchemaType::from_stored(byte).unwrap_or_else(|| panic!("invalid schema type byte {byte}"))
     }
 
     /// `hknpJacobianSchema::setType` — epsilon trick + type byte (loses the low
@@ -463,6 +465,55 @@ mod tests {
         assert_eq!(mem::align_of::<StableBallSocketSchema>(), 16);
         assert_eq!(mem::align_of::<SingleConstraintDirectSolverSchema>(), 16);
         assert_eq!(mem::align_of::<OneLinTwoAngJacobian>(), 16);
+    }
+
+    #[test]
+    fn from_stored_maps_valid_bytes_and_rejects_out_of_range() {
+        use SchemaType as T;
+        let all = [
+            T::End,
+            T::Header,
+            T::Goto,
+            T::ShiftSolverResultsPointer,
+            T::Bilateral1D,
+            T::BilateralWithImpulseLimit,
+            T::BilateralUserTau1D,
+            T::LinearLimits1D,
+            T::Friction1D,
+            T::LinearMotor1D,
+            T::Pulley1D,
+            T::Angular1D,
+            T::AngularUserTau1D,
+            T::AngularLimits1D,
+            T::AngularFriction1D,
+            T::AngularMotor1D,
+            T::AngularMotor3D,
+            T::StableBallSocket,
+            T::StableStiffSpring,
+            T::Friction2D,
+            T::Friction3D,
+            T::SetMass,
+            T::SetCenterOfMass,
+            T::Angular3D,
+            T::DeformableLin3D,
+            T::DeformableAng3D,
+            T::EllipticalLimit,
+            T::TimerVolumeBegin,
+            T::TimerVolumeEnd,
+            T::WheelFriction,
+            T::ConeLimit,
+            T::SingleConstraintDirectSolver,
+            T::StablePulley,
+        ];
+        assert_eq!(all.len(), T::Max as usize);
+        for (byte, &ty) in all.iter().enumerate() {
+            assert_eq!(ty as u8, byte as u8);
+            assert_eq!(T::from_stored(byte as u8), Some(ty));
+        }
+        // `Max` and anything above it are not valid stored types.
+        assert_eq!(T::from_stored(T::Max as u8), None);
+        assert_eq!(T::from_stored(34), None);
+        assert_eq!(T::from_stored(255), None);
     }
 
     #[test]

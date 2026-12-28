@@ -11,8 +11,6 @@ use crate::base_math::{Quat, quat_normalize};
 use super::{JacobianSchema, SchemaType};
 use crate::phys_solver::constraint_atom::atom::{Quaternion, Vector4};
 
-/// `HK_QUADREAL_EPS` (2⁻²³).
-const EPS: f32 = f32::EPSILON;
 /// `HK_QUADREAL_EPS_SQRD` (2⁻⁴⁶).
 const EPS_SQRD: f32 = f32::EPSILON * f32::EPSILON;
 /// `HK_QUADREAL_1000` — the identity-column fallback direction `(1, 0, 0)` for
@@ -24,21 +22,30 @@ const BACKUP: Vector4 = Vector4 {
     w: 0.0,
 };
 
-/// `setArms` shared tail: `v / |v|` with the length in `w`, or `BACKUP` (and a
-/// zero length) when the squared length is not `> eps_sqrd`.
-fn normalized_arm(v: Vector4, eps_sqrd: f32) -> Vector4 {
+/// `hkVector4::setNormalizedEnsureUnitLength<3>` — the single source for the
+/// degenerate-length fallback and its threshold.
+///
+/// Returns the original 3-length and `v / length` (all four lanes scaled), or
+/// `(0, BACKUP)` when `len²` is not greater than `EPS_SQRD`. Edge choice: the
+/// former build/solver copies tested `len² < EPS_SQRD` and normalized at exact
+/// equality; this shared helper normalizes only above it, so `len² == EPS_SQRD`
+/// now takes the fallback branch at every call site.
+pub(crate) fn normalized_ensure_unit_length(v: Vector4) -> (f32, Vector4) {
     let len_sq = v.x * v.x + v.y * v.y + v.z * v.z;
-    if len_sq > eps_sqrd {
+    if len_sq > EPS_SQRD {
         let inv_len = 1.0 / len_sq.sqrt();
-        Vector4 {
-            x: v.x * inv_len,
-            y: v.y * inv_len,
-            z: v.z * inv_len,
-            w: len_sq * inv_len,
-        }
+        (len_sq * inv_len, scale4(v, inv_len))
     } else {
-        BACKUP
+        (0.0, BACKUP)
     }
+}
+
+/// `setArms` shared tail: the unit direction with the length in `w`, or
+/// `BACKUP` (and a zero length) when the squared length is not above
+/// `EPS_SQRD`.
+fn normalized_arm(v: Vector4) -> Vector4 {
+    let (length, dir) = normalized_ensure_unit_length(v);
+    with_xyz_w(dir, length)
 }
 
 fn scale4(v: Vector4, scale: f32) -> Vector4 {
@@ -121,8 +128,8 @@ impl StableBallSocketSchema {
     /// in the `w` lane. An arm whose squared length is not `> EPS_SQRD` falls
     /// back to `(1, 0, 0)` with a zero length (`HK_QUADREAL_1000`).
     pub fn set_arms(&mut self, arm_a: Vector4, arm_b: Vector4) {
-        self.arm_vec_a = normalized_arm(arm_a, EPS_SQRD);
-        self.arm_vec_b = normalized_arm(arm_b, EPS_SQRD);
+        self.arm_vec_a = normalized_arm(arm_a);
+        self.arm_vec_b = normalized_arm(arm_b);
     }
 
     /// `getArmLengthA()` — the `w` lane of the normalized arm.
@@ -244,11 +251,11 @@ impl StableStiffSpringSchema {
         self.set_type(SchemaType::StableStiffSpring);
     }
 
-    /// `setArms(vArmA, vArmB)` — as the ball-socket variant, but the length
-    /// (not its square) is the `w` lane and the zero test uses `EPS`.
+    /// `setArms(vArmA, vArmB)` — as the ball-socket variant: the length (not
+    /// its square) is the `w` lane and the zero test uses `EPS_SQRD`.
     pub fn set_arms(&mut self, arm_a: Vector4, arm_b: Vector4) {
-        self.arm_vec_a = normalized_arm(arm_a, EPS * EPS);
-        self.arm_vec_b = normalized_arm(arm_b, EPS * EPS);
+        self.arm_vec_a = normalized_arm(arm_a);
+        self.arm_vec_b = normalized_arm(arm_b);
     }
 
     /// `getArmLengthA()` — the `w` lane of the normalized arm.

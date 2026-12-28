@@ -60,6 +60,32 @@ pub(crate) fn solve_1d_bilateral(
     apply_impulse(impulse, &schema.jac, m_a, m_b, &mut temps[0]);
 }
 
+/// `_mm_max_ps(a, b)`: the second operand `b` is returned when either input
+/// is NaN (and on equality).
+#[inline]
+fn sdk_set_max(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        b
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// `_mm_min_ps(a, b)`: the second operand `b` is returned when either input
+/// is NaN (and on equality).
+#[inline]
+fn sdk_set_min(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        b
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
 /// `solve1dBilateralWithImpulseLimit`.
 pub(crate) fn solve_1d_bilateral_with_limit(
     schema: &Bilateral1DSchema,
@@ -72,10 +98,11 @@ pub(crate) fn solve_1d_bilateral_with_limit(
 
     let max_impulse = schema.jac.user_value();
     // SDK: setMax(minImpulse) then setMin(maxImpulse), both relative to the
-    // impulse already applied in earlier sub-steps.
+    // impulse already applied in earlier sub-steps. Either intrinsic keeps its
+    // second operand when an input is NaN, unlike `f32::max`/`f32::min`.
     let min = -max_impulse - applied;
     let max = max_impulse - applied;
-    let impulse = impulse.max(min).min(max);
+    let impulse = sdk_set_min(sdk_set_max(impulse, min), max);
 
     apply_impulse(impulse, &schema.jac, m_a, m_b, &mut temps[0]);
 }
@@ -246,6 +273,55 @@ mod tests {
     }
 
     #[test]
+    fn bilateral_with_limit_nan_inputs_keep_the_second_operand() {
+        // The SDK clamp is `_mm_max_ps(impulse, min)` then `_mm_min_ps(.., max)`;
+        // either intrinsic returns its second operand when an input is NaN.
+        assert!(sdk_set_max(1.0, f32::NAN).is_nan());
+        assert_eq!(sdk_set_max(f32::NAN, 1.0), 1.0);
+        assert!(sdk_set_min(1.0, f32::NAN).is_nan());
+        assert_eq!(sdk_set_min(f32::NAN, 1.0), 1.0);
+
+        // NaN impulse with finite bounds: setMax keeps the min bound.
+        let mut jac = jac_along_x(1.0);
+        jac.set_user_value(1.0);
+        let schema = Bilateral1DSchema { jac };
+        let mut a = accum(1.0);
+        let mut b = accum(1.0);
+        a.linear_vel = Vec4::new(f32::NAN, 0.0, 0.0, 0.0);
+        let mut temps = [0.0f32; 2];
+        solve_1d_bilateral_with_limit(&schema, &mut a, &mut b, &mut temps);
+        close(temps[0], -1.0);
+
+        // NaN impulse bound: setMax keeps its NaN second operand, and the
+        // subsequent setMin keeps the (already NaN) first operand untouched.
+        let mut jac = jac_along_x(1.0);
+        jac.set_user_value(f32::NAN);
+        let schema = Bilateral1DSchema { jac };
+        let mut a = accum(1.0);
+        let mut b = accum(1.0);
+        a.linear_vel = Vec4::new(-1.0, 0.0, 0.0, 0.0);
+        let mut temps = [0.0f32; 2];
+        solve_1d_bilateral_with_limit(&schema, &mut a, &mut b, &mut temps);
+        assert!(temps[0].is_nan());
+        assert!(a.linear_vel.x.is_nan());
+        assert!(b.linear_vel.x.is_nan());
+
+        // NaN max bound only (`inf - inf`): setMax passes the finite impulse
+        // but setMin keeps its NaN second operand. Rust's `f32::min` would
+        // instead return the finite impulse.
+        let mut jac = jac_along_x(1.0);
+        jac.set_user_value(f32::INFINITY);
+        let schema = Bilateral1DSchema { jac };
+        let mut a = accum(1.0);
+        let mut b = accum(1.0);
+        a.linear_vel = Vec4::new(-1.0, 0.0, 0.0, 0.0);
+        let mut temps = [f32::INFINITY, 0.0];
+        solve_1d_bilateral_with_limit(&schema, &mut a, &mut b, &mut temps);
+        assert!(temps[0].is_nan());
+        assert!(a.linear_vel.x.is_nan());
+    }
+
+    #[test]
     fn bilateral_user_tau_weights_sum_and_current_velocities() {
         let mut jac = jac_along_x(0.5);
         jac.set_rhs(0.0);
@@ -366,6 +442,65 @@ mod tests {
         close(temps[0], -0.7);
         close(a.linear_vel.x, 0.0);
         close(b.linear_vel.x, 0.5);
+    }
+
+    #[test]
+    fn linear_limits_gate_and_impulse_use_schema_tau_and_damping() {
+        let schema = LinearLimits1DSchema {
+            jac: jac_along_x(1.0),
+            min_rhs: -3.5,
+            max_rhs: -10.0,
+            tau: 0.8,
+            damping: 0.5,
+        };
+        let info = step_info(1.0);
+
+        // ruReal = -4 is beyond minRhs = -3.5 with nothing applied yet, so the
+        // gate suppresses the +0.8 impulse: dv = -4 * 0.5 = -2,
+        // impulse = -2 - (-3.5 * 0.8) = 0.8.
+        let mut a = accum(0.5);
+        let mut b = accum(0.5);
+        a.linear_vel = Vec4::new(4.0, 0.0, 0.0, 0.0);
+        let mut temps = [0.0f32; 2];
+        solve_1d_linear_limits(&schema, &info, &mut a, &mut b, &mut temps);
+        close(temps[0], 0.0);
+        close(a.linear_vel.x, 4.0);
+        close(b.linear_vel.x, 0.0);
+
+        // Same state but 0.1 already applied: the gate opens and the impulse
+        // lands (a += 0.5 * 0.8, b -= 0.5 * 0.8).
+        let mut a = accum(0.5);
+        let mut b = accum(0.5);
+        a.linear_vel = Vec4::new(4.0, 0.0, 0.0, 0.0);
+        let mut temps = [0.1f32, 0.0];
+        solve_1d_linear_limits(&schema, &info, &mut a, &mut b, &mut temps);
+        close(temps[0], 0.9);
+        close(a.linear_vel.x, 4.4);
+        close(b.linear_vel.x, -0.4);
+    }
+
+    #[test]
+    fn linear_limits_max_threshold_uses_schema_tau_and_damping() {
+        let schema = LinearLimits1DSchema {
+            jac: jac_along_x(1.0),
+            min_rhs: 0.0,
+            max_rhs: -1.5,
+            tau: 0.5,
+            damping: 0.8,
+        };
+        let info = step_info(1.0);
+        let mut a = accum(0.5);
+        let mut b = accum(0.5);
+        a.linear_vel = Vec4::new(2.0, 0.0, 0.0, 0.0);
+        let mut temps = [0.0f32; 2];
+
+        solve_1d_linear_limits(&schema, &info, &mut a, &mut b, &mut temps);
+
+        // dv = -2 * 0.8 = -1.6, ruReal = -2 <= -1.5, min impulse = -1.6 - 0
+        // (not > 0), max impulse = -1.6 + 1.5 * 0.5 = -0.85.
+        close(temps[0], -0.85);
+        close(a.linear_vel.x, 1.575);
+        close(b.linear_vel.x, 0.425);
     }
 
     #[test]

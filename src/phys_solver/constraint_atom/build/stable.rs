@@ -14,6 +14,7 @@ use crate::phys_solver::constraint_atom::atom::{
     BallSocketAtom, Quaternion, REAL_MAX, SetupStabilizationAtom, StiffSpringAtom, Transform,
     Vector4,
 };
+use crate::phys_solver::constraint_atom::schema::stable::normalized_ensure_unit_length;
 use crate::phys_solver::constraint_atom::schema::{
     SchemaStream, StableBallSocketSchema, StableStiffSpringSchema, rotate_quat,
 };
@@ -185,7 +186,7 @@ pub(crate) fn build_jacobian_from_stiff_spring_atom(
 
     // `setNormalizedEnsureUnitLength<3>` — the old length comes back
     // (0 when degenerate); the normalized vector itself is not stored.
-    let (spring_len, _) = normalized_ensure_unit_length(&spring_vec);
+    let (spring_len, _) = normalized_ensure_unit_length(spring_vec);
 
     let min_len = atom.length;
     let max_len = atom.max_length;
@@ -251,38 +252,6 @@ fn length_inverse(v: &Vector4) -> f32 {
         1.0 / len_sq.sqrt()
     } else {
         0.0
-    }
-}
-
-/// `setNormalizedEnsureUnitLength<3>(v, (1, 0, 0, 0))` — returns the old
-/// length (0 when degenerate) and the normalized direction (`HK_QUADREAL_1000`).
-fn normalized_ensure_unit_length(v: &Vector4) -> (f32, Vector4) {
-    const BACKUP: Vector4 = Vector4 {
-        x: 1.0,
-        y: 0.0,
-        z: 0.0,
-        w: 0.0,
-    };
-    let len_sq = v.x * v.x + v.y * v.y + v.z * v.z;
-    if len_sq < EPS * EPS {
-        (0.0, BACKUP)
-    } else {
-        let inv_len = 1.0 / len_sq.sqrt();
-        let inv = Vector4 {
-            x: inv_len,
-            y: inv_len,
-            z: inv_len,
-            w: inv_len,
-        };
-        (
-            len_sq * inv_len,
-            Vector4 {
-                x: v.x * inv.x,
-                y: v.y * inv.y,
-                z: v.z * inv.z,
-                w: v.w * inv.w,
-            },
-        )
     }
 }
 

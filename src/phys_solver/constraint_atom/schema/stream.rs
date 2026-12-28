@@ -118,7 +118,8 @@ impl SchemaStream {
         assert_eq!(offset % 16, 0, "schema views must be 16-aligned");
         assert!(offset < self.len(), "schema view is out of bounds");
         let word = self.words[offset / 16].to_ne_bytes();
-        SchemaType::from_stored(word[0])
+        let byte = word[0];
+        SchemaType::from_stored(byte).unwrap_or_else(|| panic!("invalid schema type byte {byte}"))
     }
 
     /// A mutable view of the last `T` pushed.
@@ -164,6 +165,19 @@ mod tests {
         assert_eq!(at, 0);
         assert_eq!(stream.len(), 16);
         assert_eq!(stream.get::<GotoSchema>(0).get_type(), SchemaType::End);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid schema type byte 255")]
+    fn corrupt_type_byte_panics_explicitly() {
+        let mut stream = SchemaStream::new();
+        stream.push_end();
+        // Overwrite the first (type) byte with an out-of-range 255. `words` is
+        // the raw buffer; `from_ne_bytes` keeps the corruption at the type byte.
+        let mut word = [0u8; 16];
+        word[0] = 255;
+        stream.words[0] = u128::from_ne_bytes(word);
+        stream.schema_type_at(0);
     }
 
     #[test]

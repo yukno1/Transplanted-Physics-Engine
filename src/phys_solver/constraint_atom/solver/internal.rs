@@ -5,14 +5,13 @@
 //! `hknpSolverFunction.hxx`. Accumulators hold `glam::Vec4` (xyz used; `w` is
 //! ignored unless noted); schema Jacobians use the atom `Vector4`.
 
-use crate::base_math::{Mat3, Mat3Ext, Quat, Vec3, Vec4};
+use crate::base_math::{Mat3, Mat3Ext, Quat, Vec3, Vec4, Vec4Ext};
 
 use crate::phys_solver::constraint_atom::atom::{Quaternion, RotationMatrix3, Vector4};
 use crate::phys_solver::constraint_atom::schema::{OneLinTwoAngJacobian, TwoAngJacobian};
 use crate::phys_solver::constraint_atom::solver::body::VelocityAccumulator;
 use crate::phys_solver::constraint_atom::solver_info::SolverStepInfo;
 
-pub(crate) const EPS: f32 = f32::EPSILON;
 const EPS_SQRD: f32 = f32::EPSILON * f32::EPSILON;
 
 #[inline]
@@ -30,20 +29,6 @@ pub(crate) fn from_vec4(v: Vec4) -> Vector4 {
     }
 }
 
-#[inline]
-pub(crate) fn dot3(a: Vec4, b: Vec4) -> f32 {
-    a.x * b.x + a.y * b.y + a.z * b.z
-}
-
-#[inline]
-pub(crate) fn cross3(a: Vec4, b: Vec4) -> Vec4 {
-    Vec4::new(
-        a.y * b.z - a.z * b.y,
-        a.z * b.x - a.x * b.z,
-        a.x * b.y - a.y * b.x,
-        0.0,
-    )
-}
 
 #[inline]
 pub(crate) fn lane_mul3(a: Vec4, b: Vec4) -> Vec4 {
@@ -57,7 +42,7 @@ fn lane_mul4(a: Vec4, b: Vec4) -> Vec4 {
 
 /// `hkVector4::setClampedToMaxLength` (all four lanes are scaled).
 pub(crate) fn clamp_to_max_length(v: Vec4, max: f32) -> Vec4 {
-    let len_sq = dot3(v, v);
+    let len_sq = v.dot3(v);
     if len_sq > max * max {
         // Mirrors the SDK: no zero/negative-max special case; a negative max
         // flips the vector and a zero max zeroes it.
@@ -302,11 +287,18 @@ pub(crate) fn normalize_quat(q: Quat) -> Quat {
     q * (1.0 / q.length_squared().sqrt())
 }
 
-/// `hkVector4::_setRotatedDir(quat, v)` on xyz (the `w` lane passes through).
+/// `hkVector4::_setRotatedDir(quat, v)` — rotates all four lanes.
+///
+/// xyz is `q·v.xyz·q⁻¹`; the SDK's quaternion expansion also transforms the
+/// `w` lane: `2·(v.w·(q.w² − ½) + q.w·(q.xyz·v.xyz))` (`hkVector4f.inl`). The
+/// scalar operation order is kept for parity.
 #[inline]
 pub(crate) fn rotate_vec(q: Quat, v: Vec4) -> Vec4 {
     let r = q.mul_vec3(Vec3::new(v.x, v.y, v.z));
-    Vec4::new(r.x, r.y, r.z, v.w)
+    let qw2_minus_half = q.w * q.w - 0.5;
+    let imag_dot_dir = q.x * v.x + q.y * v.y + q.z * v.z;
+    let w = v.w * qw2_minus_half + q.w * imag_dot_dir;
+    Vec4::new(r.x, r.y, r.z, w + w)
 }
 
 /// `hkVector4::_setRotatedInverseDir(quat, v)` — the SDK conjugates the
@@ -536,6 +528,11 @@ pub(crate) fn solve_linear_3d(
     temps: &mut [f32],
     impulse_multiplier: f32,
 ) {
+    assert!(
+        temps.len() >= 3,
+        "solve_linear_3d needs 3 temp lanes, got {}",
+        temps.len()
+    );
     // `computeInverseVirtualMass3D`: the linear inverse mass is read before
     // the inverse inertias are scaled by the arm lengths.
     let inv_mass_ab = m_a.inverse_inertia_mass.w + m_b.inverse_inertia_mass.w;
@@ -574,26 +571,44 @@ pub(crate) fn solve_linear_3d(
     apply_linear_impulse(lin_impulse, local_a, local_b, m_a, m_b);
 }
 
-/// `hknp1Lin2AngJacobian::computeDiag` on accumulators.
-#[allow(dead_code)] // stable.rs currently keeps a local copy; kept for the P4c schema rows.
+/// `hknp1Lin2AngJacobian::computeDiag` — the linear direction must be unit
+/// length; the `w` lane is overwritten by the lane-maxed summed inverse mass.
+pub(crate) fn compute_diag(
+    jac_lin: Vec4,
+    jac_ang_a: Vec4,
+    jac_ang_b: Vec4,
+    m_a: &VelocityAccumulator,
+    m_b: &VelocityAccumulator,
+) -> f32 {
+    debug_assert!(
+        (jac_lin.dot3(jac_lin) - 1.0).abs() < 0.01,
+        "the linear part must be unit length"
+    );
+    let ang0 = lane_mul3(lane_mul3(jac_ang_a, jac_ang_a), m_a.inverse_inertia_mass);
+    let ang1 = lane_mul3(lane_mul3(jac_ang_b, jac_ang_b), m_b.inverse_inertia_mass);
+    let sum = ang0 + ang1;
+    // `setW(sm)`: overwrite (not add) the `w` lane with the lane-maxed inverse
+    // mass; `horizontalAdd<4>` then pairs the lanes as `(x + y) + (z + w)`.
+    let w = (m_a.inverse_inertia_mass + m_b.inverse_inertia_mass)
+        .w
+        .max(EPS_SQRD);
+    (sum.x + sum.y) + (sum.z + w)
+}
+
+/// `hknp1Lin2AngJacobian::computeDiag` for a schema Jacobian.
+#[allow(dead_code)] // kept for the P4c schema rows.
 pub(crate) fn one_lin_two_ang_diag(
     jac: &OneLinTwoAngJacobian,
     m_a: &VelocityAccumulator,
     m_b: &VelocityAccumulator,
 ) -> f32 {
-    let ang0 = lane_mul4(
-        lane_mul4(to_vec4(jac.angular[0]), to_vec4(jac.angular[0])),
-        m_a.inverse_inertia_mass,
-    );
-    let ang1 = lane_mul4(
-        lane_mul4(to_vec4(jac.angular[1]), to_vec4(jac.angular[1])),
-        m_b.inverse_inertia_mass,
-    );
-    let mut sum = ang0 + ang1;
-    let sm = m_a.inverse_inertia_mass + m_b.inverse_inertia_mass;
-    // `setW(sm)`: overwrite (not add) the `w` lane with the lane-maxed inverse mass.
-    sum.w = sm.w.max(EPS_SQRD);
-    (sum.x + sum.y) + (sum.z + sum.w)
+    compute_diag(
+        to_vec4(jac.linear),
+        to_vec4(jac.angular[0]),
+        to_vec4(jac.angular[1]),
+        m_a,
+        m_b,
+    )
 }
 
 #[cfg(test)]
@@ -1009,5 +1024,71 @@ mod tests {
         assert_eq!(one_lin_two_ang_diag(&jac, &a, &b), expected);
         // The same-jacobian `.w` inputs (9.0) must not leak into the result.
         assert_eq!(one_lin_two_ang_diag(&jac, &a, &b), 30.0);
+    }
+
+    #[test]
+    fn rotate_vec_fills_all_four_lanes() {
+        // q = (3, 0, 0, 2)/√13, v = (-1, 0, 0, 1): the rotation is about x, so
+        // xyz is unchanged; w = 2*(1*(4/13 - 1/2) + (2/√13)*(-3/√13)) = -17/13.
+        let q = Quat::from_xyzw(3.0, 0.0, 0.0, 2.0) / 13.0f32.sqrt();
+        let v = Vec4::new(-1.0, 0.0, 0.0, 1.0);
+        close_vec(rotate_vec(q, v), Vec4::new(-1.0, 0.0, 0.0, -17.0 / 13.0));
+        // Conjugating flips the `q·v` term: w = 2*(-5/26 + 6/13) = 7/13.
+        close_vec(rotate_inv_vec(q, v), Vec4::new(-1.0, 0.0, 0.0, 7.0 / 13.0));
+    }
+
+    #[test]
+    fn rotate_inv_vec_negates_the_rotation() {
+        // q = (0, 0, 3, 2)/√13 (rotation about z) maps (1, 0, 0) to
+        // (cosθ, sinθ) = (-5/13, 12/13); the inverse flips sinθ.
+        let q = Quat::from_xyzw(0.0, 0.0, 3.0, 2.0) / 13.0f32.sqrt();
+        let v = Vec4::new(1.0, 0.0, 0.0, 1.0);
+        close_vec(
+            rotate_vec(q, v),
+            Vec4::new(-5.0 / 13.0, 12.0 / 13.0, 0.0, -5.0 / 13.0),
+        );
+        close_vec(
+            rotate_inv_vec(q, v),
+            Vec4::new(-5.0 / 13.0, -12.0 / 13.0, 0.0, -5.0 / 13.0),
+        );
+    }
+
+    #[test]
+    fn solve_linear_3d_inverts_a_non_diagonal_k() {
+        // Arm A along (s, s, 0) with s = 1/√2 gives
+        // ua = [(0, 0, -s), (0, 0, s), (s, -s, 0)], so the angular block is
+        // M = [[1/2, -1/2, 0], [-1/2, 1/2, 0], [0, 0, 1]]. With invMassAB = 1,
+        // K = [[3/2, -1/2, 0], [-1/2, 3/2, 0], [0, 0, 2]] and
+        // K⁻¹ (2, 0, 0) = (3/2, 1/2, 0).
+        let s = 1.0 / 2.0f32.sqrt();
+        let mut a = acc(0.5, Vec4::new(1.0, 1.0, 1.0, 0.0));
+        let mut b = acc(0.5, Vec4::new(1.0, 1.0, 1.0, 0.0));
+        let mut temps = [0.0f32; 3];
+
+        solve_linear_3d(
+            &Mat3::IDENTITY,
+            1.0,
+            1.0,
+            Vec4::new(s, s, 0.0, 1.0),
+            Vec4::new(0.0, 0.0, 0.0, 0.0),
+            Vec4::new(2.0, 0.0, 0.0, 0.0),
+            1000.0,
+            1000.0,
+            Quat::IDENTITY,
+            Quat::IDENTITY,
+            &mut a,
+            &mut b,
+            &mut temps,
+            1.0,
+        );
+
+        approx(temps[0], 1.5);
+        approx(temps[1], 0.5);
+        approx(temps[2], 0.0);
+        // UA * lambda = (0, 0, -s); the identity inertia passes it through.
+        close_vec(a.angular_vel, Vec4::new(0.0, 0.0, -s, 0.0));
+        close_vec(a.linear_vel, Vec4::new(0.75, 0.25, 0.0, 0.0));
+        close_vec(b.linear_vel, Vec4::new(-0.75, -0.25, 0.0, 0.0));
+        assert_eq!(b.angular_vel, Vec4::ZERO);
     }
 }

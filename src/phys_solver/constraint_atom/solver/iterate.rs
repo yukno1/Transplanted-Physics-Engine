@@ -10,11 +10,13 @@
 //! # Link flipping
 //!
 //! The SDK picks its accumulator streams with
-//! `solverVel[flipped] + bodyASolverIndex` / `solverVel[1 - flipped] + ...`.
-//! [`iterate_constraint`] receives the two body states as the **unflipped**
-//! pair corresponding to the header's A/B indices; when the header says the
-//! link is flipped the two references are swapped before loading, matching the
-//! SDK's stream selection.
+//! `solverVel[flipped] + bodyASolverIndex` / `solverVel[1 - flipped] + ...`;
+//! the flip selects a velocity-stream **base**, not the physical body identity
+//! (the two `hknpSolverVelocity` arrays are per-cell copies of the same bodies).
+//! With the single-buffer model here both bodies arrive as the header's A/B
+//! indices, so the flag is a no-op and every schema's A side stays on
+//! `body_a`. P5's per-cell streams should apply it as an index offset, never as
+//! a reference swap.
 //!
 //! # Solver results
 //!
@@ -23,8 +25,6 @@
 //! (P4d). P4b only reproduces the cursor arithmetic: every solved schema
 //! advances by its `Results` slot count and
 //! [`ShiftSolverResultsPointerSchema`] advances by its skip count.
-
-#![allow(dead_code)] // wired into the island solver in P4d/P5.
 
 use crate::base_math::Vec4;
 
@@ -54,6 +54,7 @@ use super::stable::{solve_stable_ball_socket, solve_stable_stiff_spring};
 /// `current_step` is consumed by the motor rows (P4c); `is_last_iteration` by
 /// export (P4d). P4b only carries the value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // wired into the island solver in P4d/P5.
 pub(crate) struct SolverStep {
     pub current_step: i32,
     pub is_last_iteration: bool,
@@ -61,6 +62,7 @@ pub(crate) struct SolverStep {
 
 /// What one constraint iteration consumed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // fields are consumed by the island solver in P4d/P5.
 pub(crate) struct IterationStats {
     /// Scalar temps consumed (`hknpSolverElemTemp` slots).
     pub temps_used: usize,
@@ -68,7 +70,53 @@ pub(crate) struct IterationStats {
     pub results_advanced: usize,
 }
 
+/// Solver-result slots each schema advances (`hknpJacobianSchemaInfo::*::Results`).
+/// The control schemas and modifiers report zero; `ShiftSolverResultsPointer`
+/// advances by its own skip count instead (handled in the walker).
+#[allow(dead_code)] // wired into the island solver in P4d/P5.
+const SCHEMA_NUM_SOLVER_RESULTS: [u8; SchemaType::Max as usize] = [
+    0, // End
+    0, // Header
+    0, // Goto
+    0, // ShiftSolverResultsPointer (dynamic skip)
+    1, // Bilateral1D
+    1, // BilateralWithImpulseLimit
+    1, // BilateralUserTau1D
+    1, // LinearLimits1D
+    2, // Friction1D
+    2, // LinearMotor1D
+    1, // Pulley1D
+    1, // Angular1D
+    1, // AngularUserTau1D
+    1, // AngularLimits1D
+    2, // AngularFriction1D
+    2, // AngularMotor1D
+    6, // AngularMotor3D
+    3, // StableBallSocket
+    1, // StableStiffSpring
+    0, // Friction2D
+    0, // Friction3D
+    0, // SetMass
+    0, // SetCenterOfMass
+    3, // Angular3D
+    3, // DeformableLin3D
+    3, // DeformableAng3D
+    2, // EllipticalLimit
+    0, // TimerVolumeBegin
+    0, // TimerVolumeEnd
+    0, // WheelFriction
+    1, // ConeLimit
+    6, // SingleConstraintDirectSolver
+    1, // StablePulley
+];
+
+#[allow(dead_code)] // wired into the island solver in P4d/P5.
+fn schema_num_solver_results(ty: SchemaType) -> usize {
+    SCHEMA_NUM_SOLVER_RESULTS[ty as usize] as usize
+}
+
 /// The five all-zero accumulator lanes.
+#[allow(dead_code)] // wired into the island solver in P4d/P5.
 fn zero_accumulator() -> VelocityAccumulator {
     VelocityAccumulator {
         linear_vel: Vec4::ZERO,
@@ -84,6 +132,7 @@ fn zero_accumulator() -> VelocityAccumulator {
 /// Accumulators are loaded from `body_a`/`body_b` and only the linear/angular
 /// velocities are stored back (`hknpVelocityAccumulator::store`); the summed
 /// velocities are per-iteration arena data, not body state.
+#[allow(dead_code)] // wired into the island solver in P4d/P5.
 pub(crate) fn iterate_constraint(
     instance: &mut ConstraintInstance,
     body_a: &mut SolverBodyState,
@@ -125,14 +174,8 @@ pub(crate) fn iterate_constraint(
         instance.constraint_index
     );
 
-    // The schema's "A" is stream `flipped`; loading the swapped pair mirrors
-    // the SDK's `solverVel[flipped] + bodyASolverIndex` stream selection.
-    let (body_a, body_b) = if header.is_link_flipped() {
-        (body_b, body_a)
-    } else {
-        (body_a, body_b)
-    };
-
+    // `is_link_flipped` selects the SDK velocity-stream base; the single-buffer
+    // model already hands us the header's A/B bodies, so no swap is needed.
     let mut ma = zero_accumulator();
     let mut mb = zero_accumulator();
     body_a.load_accumulator(&mut ma);
@@ -206,13 +249,13 @@ pub(crate) fn iterate_constraint(
             SchemaType::Bilateral1D => {
                 let sc = schema.get::<Bilateral1DSchema>(com);
                 solve_1d_bilateral(sc, &mut ma, &mut mb, &mut temps[temps_cursor..]);
-                results_advanced += 1;
+                results_advanced += schema_num_solver_results(ty);
             }
             SchemaType::BilateralWithImpulseLimit => {
                 // Shares `hknpJacobian1dBilateralSchema`'s layout.
                 let sc = schema.get::<Bilateral1DSchema>(com);
                 solve_1d_bilateral_with_limit(sc, &mut ma, &mut mb, &mut temps[temps_cursor..]);
-                results_advanced += 1;
+                results_advanced += schema_num_solver_results(ty);
             }
             SchemaType::BilateralUserTau1D => {
                 let sc = schema.get::<BilateralUserTau1DSchema>(com);
@@ -223,49 +266,49 @@ pub(crate) fn iterate_constraint(
                     &mut mb,
                     &mut temps[temps_cursor..],
                 );
-                results_advanced += 1;
+                results_advanced += schema_num_solver_results(ty);
             }
             SchemaType::LinearLimits1D => {
                 let sc = schema.get::<LinearLimits1DSchema>(com);
                 solve_1d_linear_limits(sc, &info, &mut ma, &mut mb, &mut temps[temps_cursor..]);
-                results_advanced += 1;
+                results_advanced += schema_num_solver_results(ty);
             }
             SchemaType::Friction1D => {
                 let sc = schema.get::<Friction1DSchema>(com);
                 solve_1d_friction(sc, &mut ma, &mut mb, &mut temps[temps_cursor..]);
-                results_advanced += 2;
+                results_advanced += schema_num_solver_results(ty);
             }
 
             SchemaType::Angular1D => {
                 let sc = schema.get::<Angular1DSchema>(com);
                 solve_1d_angular(sc, &mut ma, &mut mb, &mut temps[temps_cursor..]);
-                results_advanced += 1;
+                results_advanced += schema_num_solver_results(ty);
             }
             SchemaType::AngularUserTau1D => {
                 let sc = schema.get::<AngularUserTau1DSchema>(com);
                 solve_1d_angular_user_tau(sc, &info, &mut ma, &mut mb, &mut temps[temps_cursor..]);
-                results_advanced += 1;
+                results_advanced += schema_num_solver_results(ty);
             }
             SchemaType::AngularLimits1D => {
                 let sc = schema.get::<AngularLimits1DSchema>(com);
                 solve_1d_angular_limits(sc, &info, &mut ma, &mut mb, &mut temps[temps_cursor..]);
-                results_advanced += 1;
+                results_advanced += schema_num_solver_results(ty);
             }
             SchemaType::AngularFriction1D => {
                 let sc = schema.get::<AngularFriction1DSchema>(com);
                 solve_1d_angular_friction(sc, &mut ma, &mut mb, &mut temps[temps_cursor..]);
-                results_advanced += 2;
+                results_advanced += schema_num_solver_results(ty);
             }
 
             SchemaType::StableBallSocket => {
                 let sc = schema.get::<StableBallSocketSchema>(com);
                 solve_stable_ball_socket(sc, &info, &mut ma, &mut mb, &mut temps[temps_cursor..]);
-                results_advanced += 3;
+                results_advanced += schema_num_solver_results(ty);
             }
             SchemaType::StableStiffSpring => {
                 let sc = schema.get::<StableStiffSpringSchema>(com);
                 solve_stable_stiff_spring(sc, &info, &mut ma, &mut mb, &mut temps[temps_cursor..]);
-                results_advanced += 1;
+                results_advanced += schema_num_solver_results(ty);
             }
 
             SchemaType::SingleConstraintDirectSolver => {
@@ -301,6 +344,7 @@ pub(crate) fn iterate_constraint(
 ///
 /// Resolves each instance's body indices into `bodies`; the two indices must be
 /// in bounds and distinct.
+#[allow(dead_code)] // wired into the island solver in P4d/P5.
 pub(crate) fn iterate_constraints(
     instances: &mut [ConstraintInstance],
     bodies: &mut [SolverBodyState],
@@ -314,6 +358,7 @@ pub(crate) fn iterate_constraints(
 }
 
 /// Splits `bodies` into the two distinct mutable states the constraint names.
+#[allow(dead_code)] // wired into the island solver in P4d/P5.
 fn body_pair(
     bodies: &mut [SolverBodyState],
     index_a: usize,
@@ -347,7 +392,9 @@ mod tests {
     };
     use crate::phys_solver::constraint_atom::data::angular_friction::AngularFrictionConstraintData;
     use crate::phys_solver::constraint_atom::data::ball_and_socket::BallAndSocketConstraintData;
+    use crate::phys_solver::constraint_atom::data::hinge::HingeConstraintData;
     use crate::phys_solver::constraint_atom::data::point_to_plane::PointToPlaneConstraintData;
+    use crate::phys_solver::constraint_atom::data::stiff_spring::StiffSpringConstraintData;
     use crate::phys_solver::constraint_atom::data::{ConstraintData, SolverResults};
     use crate::phys_solver::constraint_atom::schema::{
         GotoSchema, OneLinTwoAngJacobian, SchemaStream, SingleConstraintDirectSolverSchema,
@@ -424,6 +471,9 @@ mod tests {
             core::mem::size_of::<SolverResults>() as u8,
             0,
         );
+        if instance.is_link_flipped {
+            header.set_is_link_flipped(true);
+        }
         instance.schema.clear();
         instance.schema.push(&header);
         push(&mut instance.schema);
@@ -598,6 +648,259 @@ mod tests {
         approx(bodies[0].body.linear_velocity.x, 0.8);
         approx(bodies[1].body.linear_velocity.x, 0.8);
         approx(instance.temps[0], -0.8);
+    }
+
+    /// X-axis linear Jacobian with `eff_mass` in `angular[0].w`.
+    fn linear_jac(eff_mass: f32) -> OneLinTwoAngJacobian {
+        let mut jac = OneLinTwoAngJacobian::ZERO;
+        jac.linear = vector(1.0, 0.0, 0.0, 0.0);
+        jac.set_eff_mass(eff_mass);
+        jac
+    }
+
+    /// X-axis angular Jacobian: A along `a`, B along `b`, effective mass in
+    /// `angular[0].w`, RHS in `angular[1].w`.
+    fn angular_jac(a: f32, b: f32, eff_mass: f32, rhs: f32) -> TwoAngJacobian {
+        TwoAngJacobian {
+            angular: [
+                vector(a, 0.0, 0.0, eff_mass),
+                vector(b, 0.0, 0.0, rhs),
+            ],
+        }
+    }
+
+    #[test]
+    fn schema_results_table_matches_sdk() {
+        use SchemaType::*;
+        let expected = [
+            (End, 0),
+            (Header, 0),
+            (Goto, 0),
+            (ShiftSolverResultsPointer, 0),
+            (Bilateral1D, 1),
+            (BilateralWithImpulseLimit, 1),
+            (BilateralUserTau1D, 1),
+            (LinearLimits1D, 1),
+            (Friction1D, 2),
+            (LinearMotor1D, 2),
+            (Pulley1D, 1),
+            (Angular1D, 1),
+            (AngularUserTau1D, 1),
+            (AngularLimits1D, 1),
+            (AngularFriction1D, 2),
+            (AngularMotor1D, 2),
+            (AngularMotor3D, 6),
+            (StableBallSocket, 3),
+            (StableStiffSpring, 1),
+            (Friction2D, 0),
+            (Friction3D, 0),
+            (SetMass, 0),
+            (SetCenterOfMass, 0),
+            (Angular3D, 3),
+            (DeformableLin3D, 3),
+            (DeformableAng3D, 3),
+            (EllipticalLimit, 2),
+            (TimerVolumeBegin, 0),
+            (TimerVolumeEnd, 0),
+            (WheelFriction, 0),
+            (ConeLimit, 1),
+            (SingleConstraintDirectSolver, 6),
+            (StablePulley, 1),
+        ];
+        assert_eq!(expected.len(), SchemaType::Max as usize);
+        for (ty, results) in expected {
+            assert_eq!(schema_num_solver_results(ty), results, "{ty:?}");
+        }
+    }
+
+    #[test]
+    fn flipped_header_keeps_the_a_side_on_body_a() {
+        let mut instance =
+            ConstraintInstance::new(Arc::new(PointToPlaneConstraintData::default()), 0, 1);
+        instance.is_link_flipped = true;
+        let num_temps = instance.num_temps;
+        craft(&mut instance, num_temps, |schema| {
+            let mut set_mass = SetMassSchema::default();
+            // A: inverse mass 0.25, B: 1.0; the bodies themselves say 1.0/1.0.
+            set_mass.init_set_mass(vector(0.0, 0.0, 0.0, 0.25), vector(0.0, 0.0, 0.0, 1.0));
+            schema.push(&set_mass);
+            let mut bilateral = Bilateral1DSchema::default();
+            bilateral.init_1d_bilateral(linear_jac(0.8), REAL_MAX);
+            schema.push(&bilateral);
+        });
+        assert!(instance
+            .schema
+            .get::<JacobianHeaderSchema>(0)
+            .is_link_flipped());
+
+        let mut bodies = [
+            body([0.0; 3], [1.0, 0.0, 0.0], 1.0),
+            body([0.0; 3], [0.0; 3], 1.0),
+        ];
+        let stats = solve_pair(&mut instance, &mut bodies, &settings());
+
+        assert_eq!(stats.results_advanced, 1);
+        assert_eq!(stats.temps_used, 1);
+        // Same as the unflipped fixture: the flip selects an SDK velocity
+        // stream, so body_a keeps `inv_mass0` and the A-side jacobian.
+        approx(bodies[0].body.linear_velocity.x, 0.8);
+        approx(bodies[1].body.linear_velocity.x, 0.8);
+        approx(instance.temps[0], -0.8);
+    }
+
+    #[test]
+    fn linear_limits_clamps_through_a_schema_row() {
+        let mut instance =
+            ConstraintInstance::new(Arc::new(PointToPlaneConstraintData::default()), 0, 1);
+        let num_temps = instance.num_temps;
+        craft(&mut instance, num_temps, |schema| {
+            let mut limits = LinearLimits1DSchema::default();
+            limits.init_1d_linear_limits(linear_jac(1.0), -1.0, -2.0, 0.5, 0.9);
+            schema.push(&limits);
+        });
+        let mut bodies = [
+            body([0.0; 3], [0.5, 0.0, 0.0], 1.0),
+            body([0.0; 3], [0.0; 3], 1.0),
+        ];
+
+        let stats = solve_pair(&mut instance, &mut bodies, &settings());
+
+        assert_eq!(stats.temps_used, 1);
+        assert_eq!(stats.results_advanced, 1);
+        // dv = 0*tau - 0.5*damping = -0.45; ruReal = -0.5 (tau=damping=1);
+        // min impulse = (-0.45 - (-1)*0.5) * effMass = 0.05.
+        approx(instance.temps[0], 0.05);
+        approx(bodies[0].body.linear_velocity.x, 0.55);
+        approx(bodies[1].body.linear_velocity.x, -0.05);
+    }
+
+    #[test]
+    fn bilateral_with_impulse_limit_clamps_through_a_schema_row() {
+        let mut instance =
+            ConstraintInstance::new(Arc::new(PointToPlaneConstraintData::default()), 0, 1);
+        let num_temps = instance.num_temps;
+        craft(&mut instance, num_temps, |schema| {
+            let mut bilateral = Bilateral1DSchema::default();
+            // maxImpulse != REAL_MAX selects BilateralWithImpulseLimit.
+            bilateral.init_1d_bilateral(linear_jac(1.0), 1.0);
+            schema.push(&bilateral);
+        });
+        let mut bodies = [
+            body([0.0; 3], [-2.0, 0.0, 0.0], 1.0),
+            body([0.0; 3], [0.0; 3], 1.0),
+        ];
+
+        let stats = solve_pair(&mut instance, &mut bodies, &settings());
+
+        assert_eq!(stats.temps_used, 1);
+        assert_eq!(stats.results_advanced, 1);
+        // Raw impulse +2 clamps to the +1 budget.
+        approx(instance.temps[0], 1.0);
+        approx(bodies[0].body.linear_velocity.x, -1.0);
+        approx(bodies[1].body.linear_velocity.x, -1.0);
+    }
+
+    #[test]
+    fn friction_then_bilateral_rebases_the_temps_cursor() {
+        let mut instance =
+            ConstraintInstance::new(Arc::new(BallAndSocketConstraintData::default()), 0, 1);
+        // Ball-socket gives 3 temps and 3 result slots, exactly this stream.
+        let num_temps = instance.num_temps;
+        craft(&mut instance, num_temps, |schema| {
+            let mut friction = Friction1DSchema::default();
+            friction.init_1d_friction(linear_jac(0.5), 0.25);
+            schema.push(&friction);
+            let mut bilateral = Bilateral1DSchema::default();
+            bilateral.init_1d_bilateral(linear_jac(0.5), REAL_MAX);
+            schema.push(&bilateral);
+        });
+        let mut bodies = [
+            body([0.0; 3], [1.0, 0.0, 0.0], 1.0),
+            body([0.0; 3], [0.0; 3], 1.0),
+        ];
+
+        let stats = solve_pair(&mut instance, &mut bodies, &settings());
+
+        assert_eq!(stats.temps_used, 3);
+        assert_eq!(stats.results_advanced, 3);
+        // Friction: raw -0.5 clips to -0.25, factor 0.5.
+        approx(instance.temps[0], -0.25);
+        approx(instance.temps[1], 0.5);
+        // Bilateral starts at temps[2]: rel 0.5 -> impulse -0.25.
+        approx(instance.temps[2], -0.25);
+        // 0.75/0.25 after friction, then 0.5/0.5 after the bilateral row.
+        approx(bodies[0].body.linear_velocity.x, 0.5);
+        approx(bodies[1].body.linear_velocity.x, 0.5);
+    }
+
+    #[test]
+    fn angular_schema_stream_advances_both_cursors() {
+        let mut instance =
+            ConstraintInstance::new(Arc::new(HingeConstraintData::default()), 0, 1);
+        // Hinge gives exactly 5 temps and 5 result slots.
+        let num_temps = instance.num_temps;
+        craft(&mut instance, num_temps, |schema| {
+            let mut limits = AngularLimits1DSchema::default();
+            limits.init_1d_angular_limits(angular_jac(1.0, -1.0, 0.5, 1.0), 0.5, -1.0, 1.0, 0.0);
+            schema.push(&limits);
+            let mut bilateral = Angular1DSchema::default();
+            bilateral.init(angular_jac(1.0, -1.0, 0.5, 0.0));
+            schema.push(&bilateral);
+            let mut user_tau = AngularUserTau1DSchema::default();
+            user_tau.init_1d_angular_user_tau(angular_jac(1.0, -1.0, 0.5, 1.0), 0.5, 0.25);
+            schema.push(&user_tau);
+            let mut friction = AngularFriction1DSchema::default();
+            friction.init_1d_angular_friction(angular_jac(1.0, -1.0, 0.25, 0.0), 0.1);
+            schema.push(&friction);
+        });
+        let mut bodies = [
+            body([0.0; 3], [0.0; 3], 1.0),
+            body([0.0; 3], [0.0; 3], 1.0),
+        ];
+
+        let stats = solve_pair(&mut instance, &mut bodies, &settings());
+
+        assert_eq!(stats.temps_used, 5);
+        assert_eq!(stats.results_advanced, 5);
+        // Limits: min impulse (1 - 0.5) * 0.5 = 0.25 (identity rotation).
+        approx(instance.temps[0], 0.25);
+        // Angular1D: rel 0.5 -> impulse -0.25, relative velocity zeroed.
+        approx(instance.temps[1], -0.25);
+        // User tau: rhs*tau = 0.5 -> impulse 0.25.
+        approx(instance.temps[2], 0.25);
+        // Friction: raw -0.125 clips to -0.1, factor 0.8.
+        approx(instance.temps[3], -0.1);
+        approx(instance.temps[4], 0.8);
+        approx(bodies[0].body.angular_velocity.x, 0.15);
+        approx(bodies[1].body.angular_velocity.x, -0.15);
+    }
+
+    #[test]
+    fn stable_stiff_spring_solves_through_the_stream() {
+        let mut instance =
+            ConstraintInstance::new(Arc::new(StiffSpringConstraintData::default()), 0, 1);
+        let num_temps = instance.num_temps;
+        craft(&mut instance, num_temps, |schema| {
+            let mut spring = StableStiffSpringSchema::default();
+            spring.init_stable_stiff_spring();
+            spring.set_rest_lengths(1.0, 1.0);
+            spring.damping = 1.0;
+            spring.com_b_diff_a_in_world = vector(2.0, 0.0, 0.0, 0.0);
+            schema.push(&spring);
+        });
+        let mut bodies = [
+            body([0.0; 3], [0.0; 3], 1.0),
+            body([0.0; 3], [0.0; 3], 1.0),
+        ];
+
+        let stats = solve_pair(&mut instance, &mut bodies, &settings());
+
+        assert_eq!(stats.temps_used, 1);
+        assert_eq!(stats.results_advanced, 1);
+        // distance 2, rest 1 -> bias -1; effMass = 0.5, inv_dt = 120.
+        approx(instance.temps[0], -60.0);
+        approx(bodies[0].body.linear_velocity.x, 60.0);
+        approx(bodies[1].body.linear_velocity.x, -60.0);
     }
 
     #[test]
