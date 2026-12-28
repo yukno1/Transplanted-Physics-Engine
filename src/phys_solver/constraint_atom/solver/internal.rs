@@ -5,14 +5,88 @@
 //! `hknpSolverFunction.hxx`. Accumulators hold `glam::Vec4` (xyz used; `w` is
 //! ignored unless noted); schema Jacobians use the atom `Vector4`.
 
-use crate::base_math::{Mat3, Mat3Ext, Quat, Vec3, Vec4, Vec4Ext};
+use crate::base_math::{Mat3, Mat3Ext, Quat, QuatExt, Vec3, Vec4, Vec4Ext};
 
-use crate::phys_solver::constraint_atom::atom::{Quaternion, RotationMatrix3, Vector4};
+use crate::phys_solver::constraint_atom::atom::{Quaternion, REAL_HIGH, RotationMatrix3, Vector4};
 use crate::phys_solver::constraint_atom::schema::{OneLinTwoAngJacobian, TwoAngJacobian};
 use crate::phys_solver::constraint_atom::solver::body::VelocityAccumulator;
 use crate::phys_solver::constraint_atom::solver_info::SolverStepInfo;
 
 const EPS_SQRD: f32 = f32::EPSILON * f32::EPSILON;
+
+/// `hkSimdReal::setMax(a, b)` (SSE `_mm_max_*`: keeps `b` on NaN/equal).
+#[inline]
+pub(crate) fn sdk_scalar_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// `hkSimdReal::setMin(a, b)` (SSE `_mm_min_*`: keeps `b` on NaN/equal).
+#[inline]
+pub(crate) fn sdk_scalar_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+/// Lane-wise `hkVector4::setMin(a, b)`.
+#[inline]
+pub(crate) fn sdk_vec_min(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4::new(
+        sdk_scalar_min(a.x, b.x),
+        sdk_scalar_min(a.y, b.y),
+        sdk_scalar_min(a.z, b.z),
+        sdk_scalar_min(a.w, b.w),
+    )
+}
+
+/// Lane-wise `hkVector4::setMax(a, b)`.
+#[inline]
+pub(crate) fn sdk_vec_max(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4::new(
+        sdk_scalar_max(a.x, b.x),
+        sdk_scalar_max(a.y, b.y),
+        sdk_scalar_max(a.z, b.z),
+        sdk_scalar_max(a.w, b.w),
+    )
+}
+
+/// Lane-wise `hkVector4::setClamped(v, lo, hi)` (NaN maps to `hi` first).
+#[inline]
+pub(crate) fn clamp_vec_lanes(v: Vec4, lo: Vec4, hi: Vec4) -> Vec4 {
+    let clamped = sdk_vec_min(v, hi);
+    sdk_vec_max(lo, clamped)
+}
+
+/// `hkSimdReal::setDiv<HK_ACC_FULL, HK_DIV_SET_ZERO>`.
+#[inline]
+pub(crate) fn div_set_zero(num: f32, den: f32) -> f32 {
+    if den == 0.0 { 0.0 } else { num / den }
+}
+
+/// `hkSimdReal::setReciprocal<HK_ACC_FULL, HK_DIV_SET_ZERO>`.
+#[inline]
+pub(crate) fn reciprocal_set_zero(x: f32) -> f32 {
+    if x == 0.0 { 0.0 } else { 1.0 / x }
+}
+
+/// `hkMath::quadReciprocalApprox4Bit` — the 4-bit reciprocal estimate used by
+/// `setReciprocal<HK_ACC_5_BIT, HK_DIV_SET_ZERO>` (zero maps to zero).
+#[inline]
+pub(crate) fn reciprocal_approx_4bit(x: f32) -> f32 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    let bits = x.to_bits() as i32;
+    f32::from_bits(0x7EF5_04F3_i32.wrapping_sub(bits) as u32)
+}
+
+#[inline]
+fn mat3_scale(m: Mat3, scale: f32) -> Mat3 {
+    Mat3::from_cols(m.x_axis * scale, m.y_axis * scale, m.z_axis * scale)
+}
+
+#[inline]
+fn mat3_neg(m: Mat3) -> Mat3 {
+    Mat3::from_cols(-m.x_axis, -m.y_axis, -m.z_axis)
+}
 
 #[inline]
 pub(crate) fn to_vec4(v: Vector4) -> Vec4 {
@@ -28,7 +102,6 @@ pub(crate) fn from_vec4(v: Vec4) -> Vector4 {
         w: v.w,
     }
 }
-
 
 #[inline]
 pub(crate) fn lane_mul3(a: Vec4, b: Vec4) -> Vec4 {
@@ -249,7 +322,6 @@ pub(crate) fn apply_linear_impulse(
 }
 
 /// `hknpSolver::applyLocalAngularImpulse` — both angular deltas are added.
-#[allow(dead_code)] // frozen P4 helper; its 3D rows land in P4c.
 pub(crate) fn apply_local_angular_impulse(
     local_ang_a: Vec4,
     local_ang_b: Vec4,
@@ -269,6 +341,12 @@ pub(crate) fn apply_local_angular_impulse(
 #[inline]
 pub(crate) fn to_quat(q: Quaternion) -> Quat {
     Quat::from_xyzw(q.x, q.y, q.z, q.w)
+}
+
+/// `hkQuaternion::setInverse` — conjugate without renormalising.
+#[inline]
+pub(crate) fn quat_conjugate(q: Quat) -> Quat {
+    Quat::from_xyzw(-q.x, -q.y, -q.z, q.w)
 }
 
 #[inline]
@@ -436,7 +514,6 @@ pub(crate) fn estimate_future_transforms(
 }
 
 /// `estimateFutureOrientations` — scales the angular integration interval.
-#[allow(dead_code)] // frozen P4 helper; its 3D angular rows land in P4c.
 pub(crate) fn estimate_future_orientations(
     info: &SolverStepInfo,
     velocity_scaling: f32,
@@ -504,7 +581,7 @@ fn rotate_matrix_inv_columns(q: Quat, m: &Mat3) -> Mat3 {
 /// `_setRotatedDir(matrix, v)` for the internal 3x3 matrices (their `w`
 /// column lanes are zero, so the result's `w` is zero).
 #[inline]
-fn rotate_by_matrix(m: &Mat3, v: Vec4) -> Vec4 {
+pub(crate) fn rotate_by_matrix(m: &Mat3, v: Vec4) -> Vec4 {
     let r = m.mul_vec_sdk(Vec3::new(v.x, v.y, v.z));
     Vec4::new(r.x, r.y, r.z, 0.0)
 }
@@ -569,6 +646,288 @@ pub(crate) fn solve_linear_3d(
     temps[2] += lin_lambda.z;
 
     apply_linear_impulse(lin_impulse, local_a, local_b, m_a, m_b);
+}
+
+// ---------------------------------------------------------------------------
+// 3D angular solve (`generateJacobianMatrices` / `solveQuatAngular3D`)
+// ---------------------------------------------------------------------------
+
+/// `hkQuaternionUtil::_computePreMultiplyOperator` — the first three columns
+/// of the 4x4 left-multiplication operator, restricted to the xyz lanes.
+pub(crate) fn pre_multiply_operator_matrix(q: Quat) -> Mat3 {
+    Mat3::from_cols(
+        Vec3::new(q.w, -q.z, q.y),
+        Vec3::new(q.z, q.w, -q.x),
+        Vec3::new(-q.y, q.x, q.w),
+    )
+}
+
+/// `hkVector4::normalize<3>` with `HK_SQRT_SET_ZERO`.
+fn normalize3_set_zero(v: Vec3) -> Vec3 {
+    let len_sq = v.x * v.x + v.y * v.y + v.z * v.z;
+    if len_sq == 0.0 {
+        Vec3::ZERO
+    } else {
+        v / len_sq.sqrt()
+    }
+}
+
+/// `hkMatrix3Util::_computeTransposeMul(a, b)` — `a^T * b`.
+pub(crate) fn transpose_mul(a: Mat3, b: Mat3) -> Mat3 {
+    a.transpose().mul_mat_sdk(b)
+}
+
+/// `generateJacobianMatrices` from `hknpSolverFunction.hxx`.
+///
+/// Returns `(UAT, UBT, UA, UB)`; `UA`/`UB` are only populated when
+/// `scale_to_one` is true (they are zero otherwise, matching the SDK which
+/// only writes them through the `SCALE_JACOBIANS_TO_ONE` branch).
+pub(crate) fn generate_jacobian_matrices(
+    p_ab: Quat,
+    pivot_a: Quat,
+    pivot_b: Quat,
+    scale_to_one: bool,
+) -> (Mat3, Mat3, Mat3, Mat3) {
+    let mut p = pre_multiply_operator_matrix(p_ab);
+    if scale_to_one {
+        p.x_axis = normalize3_set_zero(p.x_axis);
+        p.y_axis = normalize3_set_zero(p.y_axis);
+        p.z_axis = normalize3_set_zero(p.z_axis);
+    }
+
+    let inv_rot_b = quat_conjugate(pivot_b).to_matrix_sdk();
+    let mut ubt = transpose_mul(inv_rot_b, p);
+    let ub = if scale_to_one {
+        ubt.transpose()
+    } else {
+        ubt = mat3_scale(ubt, 0.5);
+        Mat3::ZERO
+    };
+
+    let p_t = p.transpose();
+    let inv_rot_a = quat_conjugate(pivot_a).to_matrix_sdk();
+    let mut uat = transpose_mul(inv_rot_a, p_t);
+    let ua = if scale_to_one {
+        uat = mat3_neg(uat);
+        uat.transpose()
+    } else {
+        uat = mat3_scale(uat, -0.5);
+        Mat3::ZERO
+    };
+
+    (uat, ubt, ua, ub)
+}
+
+pub(crate) struct QuatAngularResult {
+    pub lambda: Vec4,
+    pub lambda_not_limited: Vec4,
+    pub local_a: Vec4,
+    pub local_b: Vec4,
+}
+
+/// `solveQuatAngular3D<MAX_IMPULSE_PER_VEC_COMPONENT>`.
+pub(crate) fn solve_quat_angular_3d(
+    m_a: &VelocityAccumulator,
+    m_b: &VelocityAccumulator,
+    uat: &Mat3,
+    ubt: &Mat3,
+    v_bias: Vec4,
+    max_impulse: f32,
+    max_per_component: bool,
+) -> QuatAngularResult {
+    let mut k =
+        compute_angular_inverse_mass(m_a.inverse_inertia_mass, m_b.inverse_inertia_mass, uat, ubt);
+    let mut scale = reciprocal_approx_4bit(k.x_axis.x);
+    scale = sdk_scalar_max(scale, 1.0);
+    scale = sdk_scalar_min(scale, REAL_HIGH);
+    k = mat3_scale(k, scale);
+    let (mut inv_k, determinant) = k.inverse_sdk();
+    if determinant.abs() < 0.00001 {
+        // `K.scaleAndAddDiagonal(0.0001)`: multiply the three diagonal entries
+        // (column x/y/z components) by 1.0001.
+        k.x_axis.x *= 1.0001;
+        k.y_axis.y *= 1.0001;
+        k.z_axis.z *= 1.0001;
+        let (inv, _determinant) = k.inverse_sdk();
+        inv_k = inv;
+    }
+    let mut lambda = inv_k.mul_vec4_sdk(v_bias);
+    lambda *= scale;
+    let lambda_not_limited = lambda;
+    if max_per_component {
+        let limit = Vec4::splat(max_impulse);
+        lambda = clamp_vec_lanes(lambda, Vec4::splat(-max_impulse), limit);
+    } else {
+        lambda = clamp_to_max_length(lambda, max_impulse);
+    }
+    let local_a = rotate_by_matrix(uat, lambda);
+    let local_b = rotate_by_matrix(ubt, lambda);
+    QuatAngularResult {
+        lambda,
+        lambda_not_limited,
+        local_a,
+        local_b,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Symmetric matrices (`hkSymmetricMatrix3` / `hkSymmetricMatrix3Util`)
+// ---------------------------------------------------------------------------
+
+/// `hknpSymmetricMatrix3`-shaped tensor: `diag = [m00, m11, m22, *]`,
+/// `off_diag = [m01, m12, m20, *]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SymmetricMatrix3 {
+    pub diag: Vec4,
+    pub off_diag: Vec4,
+}
+
+impl SymmetricMatrix3 {
+    #[inline]
+    pub(crate) fn add(mut self, other: Self) -> Self {
+        self.diag += other.diag;
+        self.off_diag += other.off_diag;
+        self
+    }
+
+    /// `addDiag(Scalar)`: broadcasts into all four `m_diag` lanes, as the SDK
+    /// does.
+    #[inline]
+    pub(crate) fn add_diag_scalar(&mut self, diag: f32) {
+        self.diag += Vec4::splat(diag);
+    }
+}
+
+/// `hkMatrix3Util::_computeCrossProduct(matrixIn, v, out)`.
+fn compute_cross_product(matrix: &Mat3, v: Vec4) -> Mat3 {
+    let sc0 = matrix.x_axis;
+    let sc1 = matrix.y_axis;
+    let sc2 = matrix.z_axis;
+    Mat3::from_cols(
+        sc1 * v.z - sc2 * v.y,
+        sc2 * v.x - sc0 * v.z,
+        sc0 * v.y - sc1 * v.x,
+    )
+}
+
+/// `hkSymmetricMatrix3Util::_computeInverseBasisTransform(R, vD, out)` —
+/// `Transpose(R) * Diag(vD) * R`.
+pub(crate) fn symmetric_from_inverse_basis(r: &Mat3, v_d: Vec4) -> SymmetricMatrix3 {
+    let c0 = Vec4::new(r.x_axis.x, r.x_axis.y, r.x_axis.z, 0.0);
+    let c1 = Vec4::new(r.y_axis.x, r.y_axis.y, r.y_axis.z, 0.0);
+    let c2 = Vec4::new(r.z_axis.x, r.z_axis.y, r.z_axis.z, 0.0);
+    let dc0 = lane_mul4(c0, v_d);
+    let dc1 = lane_mul4(c1, v_d);
+    let dc2 = lane_mul4(c2, v_d);
+    let diag = Vec4::new(dc0.dot3(c0), dc1.dot3(c1), dc2.dot3(c2), 0.0);
+    let off_diag = Vec4::new(dc0.dot3(c1), dc1.dot3(c2), dc2.dot3(c0), 0.0);
+    SymmetricMatrix3 { diag, off_diag }
+}
+
+/// `computeInverseVirtualMass3D_2` — `K` plus the cross-product matrices
+/// `UA`/`UB` for the angular impulse conversion.
+pub(crate) fn compute_inverse_virtual_mass_3d_2(
+    rot_a: Quat,
+    rot_b: Quat,
+    world_arm_a: Vec4,
+    world_arm_b: Vec4,
+    inv_inertia_a: Vec4,
+    inv_inertia_b: Vec4,
+) -> (SymmetricMatrix3, Mat3, Mat3) {
+    let inv_rot_a = quat_conjugate(rot_a).to_matrix_sdk();
+    let inv_rot_b = quat_conjugate(rot_b).to_matrix_sdk();
+    let ua = compute_cross_product(&inv_rot_a, world_arm_a);
+    let ub = compute_cross_product(&inv_rot_b, world_arm_b);
+    let t_a = symmetric_from_inverse_basis(&ua, inv_inertia_a);
+    let t_b = symmetric_from_inverse_basis(&ub, inv_inertia_b);
+    let mut k = t_a.add(t_b);
+    k.add_diag_scalar(inv_inertia_a.w + inv_inertia_b.w);
+    (k, ua, ub)
+}
+
+#[inline]
+fn permute_yzx(v: Vec4) -> Vec4 {
+    Vec4::new(v.y, v.z, v.x, v.w)
+}
+
+#[inline]
+fn permute_zxy(v: Vec4) -> Vec4 {
+    Vec4::new(v.z, v.x, v.y, v.w)
+}
+
+/// `hkSymmetricMatrix3Util::_multiply`.
+pub(crate) fn symmetric_mul(m: &SymmetricMatrix3, v: Vec4) -> Vec4 {
+    let tmp0 = lane_mul4(m.diag, v);
+    let tmp1 = lane_mul4(m.off_diag, v);
+    let tmp2 = permute_yzx(v);
+    let tmp1 = permute_zxy(tmp1);
+    tmp0 + lane_mul4(m.off_diag, tmp2) + tmp1
+}
+
+/// `hkSymmetricMatrix3Util::_computeInverse`.
+fn symmetric_inverse(t: &SymmetricMatrix3) -> SymmetricMatrix3 {
+    let pivot = {
+        let mut m = sdk_scalar_max(t.diag.x.abs(), t.off_diag.x.abs());
+        m = sdk_scalar_max(m, sdk_scalar_max(t.diag.y.abs(), t.off_diag.y.abs()));
+        m = sdk_scalar_max(m, sdk_scalar_max(t.diag.z.abs(), t.off_diag.z.abs()));
+        m
+    };
+    let inv_pivot = reciprocal_set_zero(pivot);
+
+    let d_xyz = t.diag * inv_pivot;
+    let od_xyz = t.off_diag * inv_pivot;
+    let d_yzx = permute_yzx(d_xyz);
+    let d_zxy = permute_zxy(d_xyz);
+    let mut diag = lane_mul4(d_yzx, d_zxy);
+    let mut det = lane_mul4(d_xyz, diag);
+
+    let od_yzx = permute_yzx(od_xyz);
+    let od_zxy = permute_zxy(od_xyz);
+    let od_yzx_sq = lane_mul4(od_yzx, od_yzx);
+    diag -= od_yzx_sq;
+
+    let mut off_diag = lane_mul4(od_yzx, od_zxy);
+    let off_diag_prod = lane_mul4(od_xyz, off_diag);
+    let off_diag_prod2 = off_diag_prod + off_diag_prod;
+    det += off_diag_prod2;
+    off_diag -= lane_mul4(d_zxy, od_xyz);
+
+    let determinant = det.x - d_xyz.dot3(od_yzx_sq);
+    let abs_det = determinant.abs();
+    let mut inv_det = reciprocal_set_zero(determinant);
+    if abs_det.is_nan() || abs_det <= f32::EPSILON {
+        inv_det = 0.0;
+    }
+    inv_det *= inv_pivot;
+
+    SymmetricMatrix3 {
+        diag: diag * inv_det,
+        off_diag: off_diag * inv_det,
+    }
+}
+
+/// `hkSymmetricMatrix3Util::_solve<4>` — inverse solve followed by four Jacobi
+/// iterations clamping each component to `[-v_max, v_max]`.
+pub(crate) fn symmetric_solve_lcp_4(m: &SymmetricMatrix3, b: Vec4, v_max: Vec4) -> Vec4 {
+    let mut x = symmetric_mul(&symmetric_inverse(m), b);
+    let v_min = Vec4::new(-v_max.x, -v_max.y, -v_max.z, v_max.w);
+    let inv_d = Vec4::new(
+        reciprocal_set_zero(m.diag.x),
+        reciprocal_set_zero(m.diag.y),
+        reciprocal_set_zero(m.diag.z),
+        reciprocal_set_zero(m.diag.w),
+    );
+    for _ in 0..4 {
+        let tmp1 = lane_mul4(m.off_diag, x);
+        let tmp2 = permute_yzx(x);
+        let tmp1 = permute_zxy(tmp1);
+        x = tmp1 + lane_mul4(m.off_diag, tmp2);
+        x = b - x;
+        x = lane_mul4(x, inv_d);
+        x = sdk_vec_min(x, v_max);
+        x = sdk_vec_max(x, v_min);
+    }
+    x
 }
 
 /// `hknp1Lin2AngJacobian::computeDiag` — the linear direction must be unit
@@ -1051,6 +1410,132 @@ mod tests {
             rotate_inv_vec(q, v),
             Vec4::new(-5.0 / 13.0, -12.0 / 13.0, 0.0, -5.0 / 13.0),
         );
+    }
+
+    #[test]
+    fn sdk_clamp_helpers_keep_the_second_operand_on_nan() {
+        assert_eq!(sdk_scalar_max(f32::NAN, 3.0), 3.0);
+        assert_eq!(sdk_scalar_max(5.0, 3.0), 5.0);
+        assert_eq!(sdk_scalar_min(f32::NAN, 3.0), 3.0);
+        assert_eq!(sdk_scalar_min(1.0, 3.0), 1.0);
+
+        let clamped = clamp_vec_lanes(
+            Vec4::new(f32::NAN, -5.0, 5.0, 1.0),
+            Vec4::splat(-1.0),
+            Vec4::splat(2.0),
+        );
+        assert_eq!(clamped, Vec4::new(2.0, -1.0, 2.0, 1.0));
+        assert_eq!(div_set_zero(1.0, 0.0), 0.0);
+        assert_eq!(div_set_zero(4.0, 2.0), 2.0);
+        assert_eq!(reciprocal_set_zero(0.0), 0.0);
+        assert_eq!(reciprocal_set_zero(4.0), 0.25);
+        assert_eq!(
+            reciprocal_approx_4bit(1.0).to_bits(),
+            0x7EF5_04F3_u32.wrapping_sub(1.0f32.to_bits())
+        );
+    }
+
+    #[test]
+    fn generate_jacobian_matrices_identity_case() {
+        let (uat, ubt, ua, ub) =
+            generate_jacobian_matrices(Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY, false);
+        assert!(uat.x_axis.abs_diff_eq(Vec3::new(-0.5, 0.0, 0.0), 1e-6));
+        assert!(uat.y_axis.abs_diff_eq(Vec3::new(0.0, -0.5, 0.0), 1e-6));
+        assert!(uat.z_axis.abs_diff_eq(Vec3::new(0.0, 0.0, -0.5), 1e-6));
+        assert!(ubt.x_axis.abs_diff_eq(Vec3::new(0.5, 0.0, 0.0), 1e-6));
+        assert!(ubt.y_axis.abs_diff_eq(Vec3::new(0.0, 0.5, 0.0), 1e-6));
+        assert!(ubt.z_axis.abs_diff_eq(Vec3::new(0.0, 0.0, 0.5), 1e-6));
+        assert_eq!(ua, Mat3::ZERO);
+        assert_eq!(ub, Mat3::ZERO);
+
+        let (uat, ubt, ua, ub) =
+            generate_jacobian_matrices(Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY, true);
+        assert!(uat.x_axis.abs_diff_eq(Vec3::new(-1.0, 0.0, 0.0), 1e-6));
+        assert!(ubt.y_axis.abs_diff_eq(Vec3::new(0.0, 1.0, 0.0), 1e-6));
+        assert!(ua.x_axis.abs_diff_eq(Vec3::new(-1.0, 0.0, 0.0), 1e-6));
+        assert!(ub.y_axis.abs_diff_eq(Vec3::new(0.0, 1.0, 0.0), 1e-6));
+    }
+
+    #[test]
+    fn solve_quat_angular_3d_solves_and_clamps() {
+        let a = acc(1.0, Vec4::new(1.0, 1.0, 1.0, 0.0));
+        let b = acc(1.0, Vec4::new(1.0, 1.0, 1.0, 0.0));
+        let (uat, ubt, _, _) =
+            generate_jacobian_matrices(Quat::IDENTITY, Quat::IDENTITY, Quat::IDENTITY, false);
+        // K = 0.25 I + 0.25 I = 0.5 I -> lambda = 2 * (1, 2, 3).
+        let res = solve_quat_angular_3d(
+            &a,
+            &b,
+            &uat,
+            &ubt,
+            Vec4::new(1.0, 2.0, 3.0, 0.0),
+            100.0,
+            false,
+        );
+        approx(res.lambda.x, 2.0);
+        approx(res.lambda.y, 4.0);
+        approx(res.lambda.z, 6.0);
+        approx(res.local_a.x, -1.0);
+        approx(res.local_a.y, -2.0);
+        approx(res.local_a.z, -3.0);
+        approx(res.local_b.x, 1.0);
+        approx(res.local_b.y, 2.0);
+        approx(res.local_b.z, 3.0);
+
+        let clamped =
+            solve_quat_angular_3d(&a, &b, &uat, &ubt, Vec4::new(1.0, 2.0, 3.0, 0.0), 1.0, true);
+        approx(clamped.lambda.x, 1.0);
+        approx(clamped.lambda.y, 1.0);
+        approx(clamped.lambda.z, 1.0);
+        approx(clamped.lambda_not_limited.y, 4.0);
+    }
+
+    #[test]
+    fn symmetric_helpers_match_diagonal_hand_calculation() {
+        let identity = Mat3::IDENTITY;
+        let t = symmetric_from_inverse_basis(&identity, Vec4::new(2.0, 3.0, 4.0, 5.0));
+        assert_eq!(t.diag, Vec4::new(2.0, 3.0, 4.0, 0.0));
+        assert_eq!(t.off_diag, Vec4::ZERO);
+
+        let m = SymmetricMatrix3 {
+            diag: Vec4::new(2.0, 4.0, 8.0, 0.0),
+            off_diag: Vec4::ZERO,
+        };
+        let x = symmetric_solve_lcp_4(
+            &m,
+            Vec4::new(4.0, 8.0, 16.0, 0.0),
+            Vec4::new(100.0, 100.0, 100.0, 0.0),
+        );
+        close_vec(x, Vec4::new(2.0, 2.0, 2.0, 0.0));
+
+        let clamped = symmetric_solve_lcp_4(
+            &m,
+            Vec4::new(40.0, 80.0, 160.0, 0.0),
+            Vec4::new(1.0, 2.0, 3.0, 0.0),
+        );
+        close_vec(clamped, Vec4::new(1.0, 2.0, 3.0, 0.0));
+    }
+
+    #[test]
+    fn inverse_virtual_mass_3d_2_diagonal_case() {
+        let arm = Vec4::new(0.0, 1.0, 0.0, 1.0);
+        let inv_a = Vec4::new(1.0, 1.0, 1.0, 0.5);
+        let (k, ua, ub) = compute_inverse_virtual_mass_3d_2(
+            Quat::IDENTITY,
+            Quat::IDENTITY,
+            arm,
+            Vec4::ZERO,
+            inv_a,
+            Vec4::ZERO,
+        );
+        // K = diag(1.5, 0.5, 1.5, 0.5) with the arm coupling.
+        close_vec(k.diag, Vec4::new(1.5, 0.5, 1.5, 0.5));
+        assert_eq!(k.off_diag, Vec4::ZERO);
+        close_vec(
+            rotate_by_matrix(&ua, Vec4::new(0.0, 0.0, 1.0, 0.0)),
+            Vec4::new(1.0, 0.0, 0.0, 0.0),
+        );
+        assert_eq!(ub, Mat3::ZERO);
     }
 
     #[test]

@@ -6,10 +6,12 @@
 
 use crate::phys_solver::constraint_atom::schema::{
     Bilateral1DSchema, BilateralUserTau1DSchema, Friction1DSchema, LinearLimits1DSchema,
+    LinearMotor1DSchema,
 };
 use crate::phys_solver::constraint_atom::solver::body::VelocityAccumulator;
 use crate::phys_solver::constraint_atom::solver::internal::{
-    apply_impulse, get_linear_dv0, get_linear_dv0_user_tau, get_linear_dv0_user_tau_with_custom_rhs,
+    apply_impulse, get_linear_dv0, get_linear_dv0_user_tau,
+    get_linear_dv0_user_tau_with_custom_rhs, sdk_scalar_max, sdk_scalar_min,
 };
 use crate::phys_solver::constraint_atom::solver_info::SolverStepInfo;
 
@@ -60,32 +62,6 @@ pub(crate) fn solve_1d_bilateral(
     apply_impulse(impulse, &schema.jac, m_a, m_b, &mut temps[0]);
 }
 
-/// `_mm_max_ps(a, b)`: the second operand `b` is returned when either input
-/// is NaN (and on equality).
-#[inline]
-fn sdk_set_max(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
-        b
-    } else if a > b {
-        a
-    } else {
-        b
-    }
-}
-
-/// `_mm_min_ps(a, b)`: the second operand `b` is returned when either input
-/// is NaN (and on equality).
-#[inline]
-fn sdk_set_min(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
-        b
-    } else if a < b {
-        a
-    } else {
-        b
-    }
-}
-
 /// `solve1dBilateralWithImpulseLimit`.
 pub(crate) fn solve_1d_bilateral_with_limit(
     schema: &Bilateral1DSchema,
@@ -102,7 +78,7 @@ pub(crate) fn solve_1d_bilateral_with_limit(
     // second operand when an input is NaN, unlike `f32::max`/`f32::min`.
     let min = -max_impulse - applied;
     let max = max_impulse - applied;
-    let impulse = sdk_set_min(sdk_set_max(impulse, min), max);
+    let impulse = sdk_scalar_min(sdk_scalar_max(impulse, min), max);
 
     apply_impulse(impulse, &schema.jac, m_a, m_b, &mut temps[0]);
 }
@@ -144,12 +120,57 @@ pub(crate) fn solve_1d_friction(
     apply_impulse(imp0, &schema.jac, m_a, m_b, &mut temps[0]);
 }
 
+/// `solve1dLinearMotor`.
+pub(crate) fn solve_1d_linear_motor(
+    schema: &LinearMotor1DSchema,
+    info: &SolverStepInfo,
+    current_step: i32,
+    m_a: &mut VelocityAccumulator,
+    m_b: &mut VelocityAccumulator,
+    temps: &mut [f32],
+) {
+    let motor = &schema.motor_solver_info;
+    let jac = &schema.jac;
+
+    let dv0 = get_linear_dv0_user_tau_with_custom_rhs(
+        jac,
+        m_a,
+        m_b,
+        info,
+        motor.tau,
+        motor.damping,
+        jac.rhs(),
+    ) + motor.target_velocity_factor * motor.velocity * (current_step + 1) as f32;
+    let mut impulse = dv0 * jac.eff_mass();
+
+    // SDK non-HK_EXPENSIVE_FLOAT_IF branch; temps[1] is the used impulse factor.
+    if impulse > motor.max_impulse_per_substep {
+        temps[1] = motor.max_impulse_per_substep / impulse;
+        impulse = motor.max_impulse_per_substep;
+    } else if impulse < motor.min_impulse_per_substep {
+        temps[1] = motor.min_impulse_per_substep / impulse;
+        impulse = motor.min_impulse_per_substep;
+    } else {
+        temps[1] = 1.0;
+    }
+
+    apply_impulse(impulse, jac, m_a, m_b, &mut temps[0]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::base_math::Vec4;
     use crate::phys_solver::constraint_atom::atom::Vector4;
-    use crate::phys_solver::constraint_atom::schema::OneLinTwoAngJacobian;
+    use crate::phys_solver::constraint_atom::schema::{OneDMotorSolverInfo, OneLinTwoAngJacobian};
+
+    fn motor_schema(jac: OneLinTwoAngJacobian, motor: OneDMotorSolverInfo) -> LinearMotor1DSchema {
+        LinearMotor1DSchema {
+            jac,
+            motor_solver_info: motor,
+            padding: [0.0; 2],
+        }
+    }
 
     fn v(x: f32, y: f32, z: f32) -> Vector4 {
         Vector4 { x, y, z, w: 0.0 }
@@ -276,10 +297,10 @@ mod tests {
     fn bilateral_with_limit_nan_inputs_keep_the_second_operand() {
         // The SDK clamp is `_mm_max_ps(impulse, min)` then `_mm_min_ps(.., max)`;
         // either intrinsic returns its second operand when an input is NaN.
-        assert!(sdk_set_max(1.0, f32::NAN).is_nan());
-        assert_eq!(sdk_set_max(f32::NAN, 1.0), 1.0);
-        assert!(sdk_set_min(1.0, f32::NAN).is_nan());
-        assert_eq!(sdk_set_min(f32::NAN, 1.0), 1.0);
+        assert!(sdk_scalar_max(1.0, f32::NAN).is_nan());
+        assert_eq!(sdk_scalar_max(f32::NAN, 1.0), 1.0);
+        assert!(sdk_scalar_min(1.0, f32::NAN).is_nan());
+        assert_eq!(sdk_scalar_min(f32::NAN, 1.0), 1.0);
 
         // NaN impulse with finite bounds: setMax keeps the min bound.
         let mut jac = jac_along_x(1.0);
@@ -578,5 +599,121 @@ mod tests {
         close(temps[1], 1.0);
         close(a.linear_vel.x, 0.5);
         close(b.linear_vel.x, 0.5);
+    }
+
+    #[test]
+    fn linear_motor_target_velocity_scales_with_current_step() {
+        // Rest bodies with inv masses 1/1 => eff mass 0.5, jac rhs 0, tau =
+        // damping = 1, so the helper returns 0 and
+        // dv0 = target_velocity_factor * velocity * (step + 1)
+        //     = 0.5 * 2 * (step + 1); impulse = dv0 * 0.5.
+        let motor = OneDMotorSolverInfo {
+            max_impulse_per_substep: 100.0,
+            min_impulse_per_substep: -100.0,
+            velocity: 2.0,
+            target_velocity_factor: 0.5,
+            ..Default::default()
+        };
+        let schema = motor_schema(jac_along_x(0.5), motor);
+        let info = step_info(1.0);
+
+        let mut a = accum(1.0);
+        let mut b = accum(1.0);
+        let mut temps = [0.0f32; 2];
+        solve_1d_linear_motor(&schema, &info, 0, &mut a, &mut b, &mut temps);
+        // step 0: dv0 = 1, impulse 0.5 -> A +0.5, B -0.5.
+        close(temps[0], 0.5);
+        close(temps[1], 1.0);
+        close(a.linear_vel.x, 0.5);
+        close(b.linear_vel.x, -0.5);
+
+        let mut a = accum(1.0);
+        let mut b = accum(1.0);
+        let mut temps = [0.0f32; 2];
+        solve_1d_linear_motor(&schema, &info, 1, &mut a, &mut b, &mut temps);
+        // step 1: dv0 = 2, impulse 1.0 -> A +1, B -1.
+        close(temps[0], 1.0);
+        close(temps[1], 1.0);
+        close(a.linear_vel.x, 1.0);
+        close(b.linear_vel.x, -1.0);
+    }
+
+    #[test]
+    fn linear_motor_clamps_to_max_and_min_with_used_factor() {
+        let info = step_info(1.0);
+
+        // Max clamp: dv0 = 10, raw impulse 5 > max 2 => factor 2/5 = 0.4.
+        let motor = OneDMotorSolverInfo {
+            max_impulse_per_substep: 2.0,
+            min_impulse_per_substep: -100.0,
+            velocity: 10.0,
+            ..Default::default()
+        };
+        let schema = motor_schema(jac_along_x(0.5), motor);
+        let mut a = accum(1.0);
+        let mut b = accum(1.0);
+        let mut temps = [0.5f32, 0.0];
+        solve_1d_linear_motor(&schema, &info, 0, &mut a, &mut b, &mut temps);
+        close(temps[1], 0.4);
+        // Pre-seeded 0.5 + clamped impulse 2.0.
+        close(temps[0], 2.5);
+        close(a.linear_vel.x, 2.0);
+        close(b.linear_vel.x, -2.0);
+
+        // Min clamp: dv0 = -10, raw impulse -5 < min -2 => factor -2/-5 = 0.4.
+        let motor = OneDMotorSolverInfo {
+            max_impulse_per_substep: 100.0,
+            min_impulse_per_substep: -2.0,
+            velocity: -10.0,
+            ..Default::default()
+        };
+        let schema = motor_schema(jac_along_x(0.5), motor);
+        let mut a = accum(1.0);
+        let mut b = accum(1.0);
+        let mut temps = [-0.5f32, 0.0];
+        solve_1d_linear_motor(&schema, &info, 0, &mut a, &mut b, &mut temps);
+        close(temps[1], 0.4);
+        close(temps[0], -2.5);
+        close(a.linear_vel.x, -2.0);
+        close(b.linear_vel.x, 2.0);
+    }
+
+    #[test]
+    fn linear_motor_custom_rhs_shifts_the_impulse() {
+        // Rest bodies, tau = damping = 1, motor term = 1 * 1 * 1 = 1 at step 0:
+        // dv0 = rhs + 1, impulse = 0.5 * (rhs + 1).
+        let info = step_info(1.0);
+        let motor = OneDMotorSolverInfo {
+            max_impulse_per_substep: 100.0,
+            min_impulse_per_substep: -100.0,
+            velocity: 1.0,
+            target_velocity_factor: 1.0,
+            ..Default::default()
+        };
+
+        // rhs = -3: dv0 = -2, impulse -1 (positive motor target reversed).
+        let mut jac = jac_along_x(0.5);
+        jac.set_rhs(-3.0);
+        let schema = motor_schema(jac, motor);
+        let mut a = accum(1.0);
+        let mut b = accum(1.0);
+        let mut temps = [0.0f32; 2];
+        solve_1d_linear_motor(&schema, &info, 0, &mut a, &mut b, &mut temps);
+        close(temps[0], -1.0);
+        close(temps[1], 1.0);
+        close(a.linear_vel.x, -1.0);
+        close(b.linear_vel.x, 1.0);
+
+        // rhs = 1: dv0 = 2, impulse +1 (same sign but twice the no-rhs 0.5).
+        let mut jac = jac_along_x(0.5);
+        jac.set_rhs(1.0);
+        let schema = motor_schema(jac, motor);
+        let mut a = accum(1.0);
+        let mut b = accum(1.0);
+        let mut temps = [0.0f32; 2];
+        solve_1d_linear_motor(&schema, &info, 0, &mut a, &mut b, &mut temps);
+        close(temps[0], 1.0);
+        close(a.linear_vel.x, 1.0);
+        close(b.linear_vel.x, -1.0);
     }
 }

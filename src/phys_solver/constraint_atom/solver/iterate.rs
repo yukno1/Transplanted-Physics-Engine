@@ -22,7 +22,7 @@
 //!
 //! The C++ advances a raw `hknpSolverResults*`. In Rust that pointer is a
 //! layout placeholder resolved through the instance runtime during export
-//! (P4d). P4b only reproduces the cursor arithmetic: every solved schema
+//! (P4d). P4b/P4c reproduce the cursor arithmetic: every solved schema
 //! advances by its `Results` slot count and
 //! [`ShiftSolverResultsPointerSchema`] advances by its skip count.
 
@@ -30,29 +30,35 @@ use crate::base_math::Vec4;
 
 use crate::phys_solver::constraint_atom::instance::ConstraintInstance;
 use crate::phys_solver::constraint_atom::schema::{
-    Angular1DSchema, AngularFriction1DSchema, AngularLimits1DSchema, AngularUserTau1DSchema,
-    Bilateral1DSchema, BilateralUserTau1DSchema, Friction1DSchema, HEADER_BLOCK_SIZE,
-    JacobianHeaderSchema, JacobianSchema, LinearLimits1DSchema, SchemaType, SetCenterOfMassSchema,
-    SetMassSchema, ShiftSolverResultsPointerSchema, StableBallSocketSchema,
-    StableStiffSpringSchema, schema_num_solver_elem_temps, schema_size,
+    Angular1DSchema, AngularFriction1DSchema, AngularLimits1DSchema, AngularMotor1DSchema,
+    AngularMotor3DSchema, AngularUserTau1DSchema, Bilateral1DSchema, BilateralUserTau1DSchema,
+    ConeLimitSchema, DeformableAng3DSchema, DeformableLin3DSchema, EllipticalLimitSchema,
+    Friction1DSchema, HEADER_BLOCK_SIZE, JacobianHeaderSchema, JacobianSchema,
+    LinearLimits1DSchema, LinearMotor1DSchema, SchemaType, SetCenterOfMassSchema, SetMassSchema,
+    ShiftSolverResultsPointerSchema, StableAngular3DSchema, StableBallSocketSchema,
+    StablePulleySchema, StableStiffSpringSchema, schema_num_solver_elem_temps, schema_size,
 };
 use crate::phys_solver::constraint_atom::solver::body::{SolverBodyState, VelocityAccumulator};
 use crate::phys_solver::constraint_atom::solver_info::{AtomSolverSettings, SolverStepInfo};
 
 use super::angular::{
-    solve_1d_angular, solve_1d_angular_friction, solve_1d_angular_limits, solve_1d_angular_user_tau,
+    solve_1d_angular, solve_1d_angular_friction, solve_1d_angular_limits, solve_1d_angular_motor,
+    solve_1d_angular_user_tau, solve_3d_angular_motor, solve_stable_angular_3d,
 };
 use super::internal::rotate_matrix;
+use super::limits::{
+    solve_cone_limit, solve_deformable_ang_3d, solve_deformable_lin_3d, solve_elliptical_limit,
+};
 use super::linear::{
     solve_1d_bilateral, solve_1d_bilateral_user_tau, solve_1d_bilateral_with_limit,
-    solve_1d_friction, solve_1d_linear_limits,
+    solve_1d_friction, solve_1d_linear_limits, solve_1d_linear_motor,
 };
-use super::stable::{solve_stable_ball_socket, solve_stable_stiff_spring};
+use super::stable::{solve_stable_ball_socket, solve_stable_pulley, solve_stable_stiff_spring};
 
 /// One solver iteration's position in the sub-step sequence.
 ///
 /// `current_step` is consumed by the motor rows (P4c); `is_last_iteration` by
-/// export (P4d). P4b only carries the value.
+/// export (P4d).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // wired into the island solver in P4d/P5.
 pub(crate) struct SolverStep {
@@ -142,8 +148,7 @@ pub(crate) fn iterate_constraint(
 ) -> IterationStats {
     let info = SolverStepInfo::from_settings(settings);
 
-    // P4c reads `current_step` (motors), P4d reads `is_last_iteration` (export).
-    let _ = step.current_step;
+    // P4d reads `is_last_iteration`; P4c consumes `current_step` in the motors.
     let _ = step.is_last_iteration;
 
     let schema_len = instance.schema.len();
@@ -278,6 +283,18 @@ pub(crate) fn iterate_constraint(
                 solve_1d_friction(sc, &mut ma, &mut mb, &mut temps[temps_cursor..]);
                 results_advanced += schema_num_solver_results(ty);
             }
+            SchemaType::LinearMotor1D => {
+                let sc = schema.get::<LinearMotor1DSchema>(com);
+                solve_1d_linear_motor(
+                    sc,
+                    &info,
+                    step.current_step,
+                    &mut ma,
+                    &mut mb,
+                    &mut temps[temps_cursor..],
+                );
+                results_advanced += schema_num_solver_results(ty);
+            }
 
             SchemaType::Angular1D => {
                 let sc = schema.get::<Angular1DSchema>(com);
@@ -299,6 +316,30 @@ pub(crate) fn iterate_constraint(
                 solve_1d_angular_friction(sc, &mut ma, &mut mb, &mut temps[temps_cursor..]);
                 results_advanced += schema_num_solver_results(ty);
             }
+            SchemaType::AngularMotor1D => {
+                let sc = schema.get::<AngularMotor1DSchema>(com);
+                solve_1d_angular_motor(
+                    sc,
+                    &info,
+                    step.current_step,
+                    &mut ma,
+                    &mut mb,
+                    &mut temps[temps_cursor..],
+                );
+                results_advanced += schema_num_solver_results(ty);
+            }
+            SchemaType::AngularMotor3D => {
+                let sc = schema.get::<AngularMotor3DSchema>(com);
+                solve_3d_angular_motor(
+                    sc,
+                    &info,
+                    step.current_step,
+                    &mut ma,
+                    &mut mb,
+                    &mut temps[temps_cursor..],
+                );
+                results_advanced += schema_num_solver_results(ty);
+            }
 
             SchemaType::StableBallSocket => {
                 let sc = schema.get::<StableBallSocketSchema>(com);
@@ -310,14 +351,49 @@ pub(crate) fn iterate_constraint(
                 solve_stable_stiff_spring(sc, &info, &mut ma, &mut mb, &mut temps[temps_cursor..]);
                 results_advanced += schema_num_solver_results(ty);
             }
-
+            SchemaType::Angular3D => {
+                let sc = schema.get::<StableAngular3DSchema>(com);
+                solve_stable_angular_3d(sc, &info, &mut ma, &mut mb, &mut temps[temps_cursor..]);
+                results_advanced += schema_num_solver_results(ty);
+            }
+            SchemaType::DeformableLin3D => {
+                let sc = schema.get::<DeformableLin3DSchema>(com);
+                solve_deformable_lin_3d(sc, &info, &mut ma, &mut mb, &mut temps[temps_cursor..]);
+                results_advanced += schema_num_solver_results(ty);
+            }
+            SchemaType::DeformableAng3D => {
+                let sc = schema.get::<DeformableAng3DSchema>(com);
+                solve_deformable_ang_3d(sc, &info, &mut ma, &mut mb, &mut temps[temps_cursor..]);
+                results_advanced += schema_num_solver_results(ty);
+            }
+            SchemaType::EllipticalLimit => {
+                let sc = schema.get::<EllipticalLimitSchema>(com);
+                solve_elliptical_limit(sc, &info, &mut ma, &mut mb, &mut temps[temps_cursor..]);
+                results_advanced += schema_num_solver_results(ty);
+            }
+            SchemaType::ConeLimit => {
+                let sc = schema.get::<ConeLimitSchema>(com);
+                solve_cone_limit(sc, &info, &mut ma, &mut mb, &mut temps[temps_cursor..]);
+                results_advanced += schema_num_solver_results(ty);
+            }
             SchemaType::SingleConstraintDirectSolver => {
                 unimplemented!("runtime direct solver solve is P7");
             }
+            SchemaType::StablePulley => {
+                let sc = schema.get::<StablePulleySchema>(com);
+                solve_stable_pulley(sc, &info, &mut ma, &mut mb, &mut temps[temps_cursor..]);
+                results_advanced += schema_num_solver_results(ty);
+            }
 
-            // Everything else is a P4c/P7 schema (motors, 3D/contact, pulleys,
-            // deformable, elliptical, cone, wheel friction). Never skip silently.
-            other => unimplemented!("schema {other:?} iteration is not implemented in P4b"),
+            // Contact friction and 1D pulley have no iterate switch row in the
+            // SDK; Goto is still compiler-only. Never skip silently.
+            SchemaType::Friction2D
+            | SchemaType::Friction3D
+            | SchemaType::WheelFriction
+            | SchemaType::Pulley1D => {
+                unimplemented!("schema {ty:?} has no SDK iterate row");
+            }
+            other => unimplemented!("schema {other:?} has no solver row in P4c"),
         }
 
         temps_cursor += needed;
@@ -392,10 +468,22 @@ mod tests {
     };
     use crate::phys_solver::constraint_atom::data::angular_friction::AngularFrictionConstraintData;
     use crate::phys_solver::constraint_atom::data::ball_and_socket::BallAndSocketConstraintData;
+    use crate::phys_solver::constraint_atom::data::deformable_fixed::DeformableFixedConstraintData;
+    use crate::phys_solver::constraint_atom::data::fixed::FixedConstraintData;
     use crate::phys_solver::constraint_atom::data::hinge::HingeConstraintData;
+    use crate::phys_solver::constraint_atom::data::limited_hinge::LimitedHingeConstraintData;
     use crate::phys_solver::constraint_atom::data::point_to_plane::PointToPlaneConstraintData;
+    use crate::phys_solver::constraint_atom::data::prismatic::PrismaticConstraintData;
+    use crate::phys_solver::constraint_atom::data::pulley::PulleyConstraintData;
+    use crate::phys_solver::constraint_atom::data::ragdoll::RagdollConstraintData;
+    use crate::phys_solver::constraint_atom::data::six_dof::{
+        AxisIdentifier, AxisMode, SixDofConstraintData,
+    };
     use crate::phys_solver::constraint_atom::data::stiff_spring::StiffSpringConstraintData;
     use crate::phys_solver::constraint_atom::data::{ConstraintData, SolverResults};
+    use crate::phys_solver::constraint_atom::motor::{
+        PositionConstraintMotor, VelocityConstraintMotor,
+    };
     use crate::phys_solver::constraint_atom::schema::{
         GotoSchema, OneLinTwoAngJacobian, SchemaStream, SingleConstraintDirectSolverSchema,
         TimerVolumeBeginSchema, TimerVolumeEndSchema, TwoAngJacobian,
@@ -662,10 +750,7 @@ mod tests {
     /// `angular[0].w`, RHS in `angular[1].w`.
     fn angular_jac(a: f32, b: f32, eff_mass: f32, rhs: f32) -> TwoAngJacobian {
         TwoAngJacobian {
-            angular: [
-                vector(a, 0.0, 0.0, eff_mass),
-                vector(b, 0.0, 0.0, rhs),
-            ],
+            angular: [vector(a, 0.0, 0.0, eff_mass), vector(b, 0.0, 0.0, rhs)],
         }
     }
 
@@ -728,10 +813,12 @@ mod tests {
             bilateral.init_1d_bilateral(linear_jac(0.8), REAL_MAX);
             schema.push(&bilateral);
         });
-        assert!(instance
-            .schema
-            .get::<JacobianHeaderSchema>(0)
-            .is_link_flipped());
+        assert!(
+            instance
+                .schema
+                .get::<JacobianHeaderSchema>(0)
+                .is_link_flipped()
+        );
 
         let mut bodies = [
             body([0.0; 3], [1.0, 0.0, 0.0], 1.0),
@@ -835,8 +922,7 @@ mod tests {
 
     #[test]
     fn angular_schema_stream_advances_both_cursors() {
-        let mut instance =
-            ConstraintInstance::new(Arc::new(HingeConstraintData::default()), 0, 1);
+        let mut instance = ConstraintInstance::new(Arc::new(HingeConstraintData::default()), 0, 1);
         // Hinge gives exactly 5 temps and 5 result slots.
         let num_temps = instance.num_temps;
         craft(&mut instance, num_temps, |schema| {
@@ -853,10 +939,7 @@ mod tests {
             friction.init_1d_angular_friction(angular_jac(1.0, -1.0, 0.25, 0.0), 0.1);
             schema.push(&friction);
         });
-        let mut bodies = [
-            body([0.0; 3], [0.0; 3], 1.0),
-            body([0.0; 3], [0.0; 3], 1.0),
-        ];
+        let mut bodies = [body([0.0; 3], [0.0; 3], 1.0), body([0.0; 3], [0.0; 3], 1.0)];
 
         let stats = solve_pair(&mut instance, &mut bodies, &settings());
 
@@ -888,10 +971,7 @@ mod tests {
             spring.com_b_diff_a_in_world = vector(2.0, 0.0, 0.0, 0.0);
             schema.push(&spring);
         });
-        let mut bodies = [
-            body([0.0; 3], [0.0; 3], 1.0),
-            body([0.0; 3], [0.0; 3], 1.0),
-        ];
+        let mut bodies = [body([0.0; 3], [0.0; 3], 1.0), body([0.0; 3], [0.0; 3], 1.0)];
 
         let stats = solve_pair(&mut instance, &mut bodies, &settings());
 
@@ -1046,7 +1126,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "schema Goto iteration is not implemented in P4b")]
+    #[should_panic(expected = "schema Goto has no solver row in P4c")]
     fn goto_is_not_silently_skipped() {
         let mut instance =
             ConstraintInstance::new(Arc::new(AngularFrictionConstraintData::default()), 0, 1);
@@ -1120,5 +1200,134 @@ mod tests {
         }
 
         assert_eq!(batched_bodies, serial_bodies);
+    }
+
+    fn schema_types(instance: &ConstraintInstance) -> Vec<SchemaType> {
+        let header = *instance.schema.get::<JacobianHeaderSchema>(0);
+        let end = header.schema_size_div16 as usize * 16;
+        let mut types = Vec::new();
+        let mut com = HEADER_BLOCK_SIZE;
+        while com < end {
+            let ty = instance.schema.schema_type_at(com);
+            types.push(ty);
+            com += schema_size(ty);
+        }
+        assert_eq!(com, end);
+        types
+    }
+
+    /// Setup then iterate a real family and check the header/runtime reservations.
+    fn assert_setup_iterate_smoke(
+        data: Arc<dyn ConstraintData>,
+        bodies: &mut [SolverBodyState; 2],
+        required: &[SchemaType],
+    ) {
+        let mut instance = ConstraintInstance::new(data, 0, 1);
+        setup_constraint(&mut instance, bodies, &settings());
+
+        let types = schema_types(&instance);
+        for ty in required {
+            assert!(types.contains(ty), "{ty:?} missing from {types:?}");
+        }
+        let header = *instance.schema.get::<JacobianHeaderSchema>(0);
+        let reserved_results = instance.info.info.num_solver_results.max(0) as usize;
+
+        let stats = solve_pair(&mut instance, bodies, &settings());
+
+        assert!(stats.temps_used > 0, "{required:?}: no temps consumed");
+        assert!(
+            stats.temps_used <= header.num_temps as usize,
+            "{required:?}: used {} temps, header reserves {}",
+            stats.temps_used,
+            header.num_temps
+        );
+        assert!(
+            stats.results_advanced > 0,
+            "{required:?}: no results advanced"
+        );
+        assert!(
+            stats.results_advanced <= reserved_results,
+            "{required:?}: advanced {} results, runtime reserves {reserved_results}",
+            stats.results_advanced
+        );
+    }
+
+    fn smoke_bodies() -> [SolverBodyState; 2] {
+        [
+            body([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.0),
+            body([0.0, 2.0, 0.0], [0.0, 0.0, 0.0], 1.0),
+        ]
+    }
+
+    #[test]
+    fn p4c_linear_motor_1d_setup_iterate_smoke() {
+        let mut data = PrismaticConstraintData::default();
+        data.set_motor(Some(Arc::new(VelocityConstraintMotor::default())));
+        data.set_motor_enabled(None, true);
+        let mut bodies = smoke_bodies();
+        assert_setup_iterate_smoke(Arc::new(data), &mut bodies, &[SchemaType::LinearMotor1D]);
+    }
+
+    #[test]
+    fn p4c_angular_motor_1d_setup_iterate_smoke() {
+        let mut data = LimitedHingeConstraintData::default();
+        data.set_motor(Some(Arc::new(PositionConstraintMotor::default())));
+        data.set_motor_enabled(None, true);
+        let mut bodies = smoke_bodies();
+        assert_setup_iterate_smoke(Arc::new(data), &mut bodies, &[SchemaType::AngularMotor1D]);
+    }
+
+    #[test]
+    fn p4c_angular_motor_3d_and_cone_limit_setup_iterate_smoke() {
+        let mut data = RagdollConstraintData::default();
+        data.set_angular_slerp_motor(Some(Arc::new(PositionConstraintMotor::default())));
+        data.set_angular_motors_slerp_mode(true);
+        data.set_motors_enabled(None, true);
+        let mut bodies = smoke_bodies();
+        assert_setup_iterate_smoke(
+            Arc::new(data),
+            &mut bodies,
+            &[SchemaType::AngularMotor3D, SchemaType::ConeLimit],
+        );
+    }
+
+    #[test]
+    fn p4c_angular_3d_setup_iterate_smoke() {
+        let mut bodies = smoke_bodies();
+        assert_setup_iterate_smoke(
+            Arc::new(FixedConstraintData::default()),
+            &mut bodies,
+            &[SchemaType::Angular3D],
+        );
+    }
+
+    #[test]
+    fn p4c_deformable_3d_setup_iterate_smoke() {
+        let mut bodies = smoke_bodies();
+        assert_setup_iterate_smoke(
+            Arc::new(DeformableFixedConstraintData::default()),
+            &mut bodies,
+            &[SchemaType::DeformableLin3D, SchemaType::DeformableAng3D],
+        );
+    }
+
+    #[test]
+    fn p4c_stable_pulley_setup_iterate_smoke() {
+        let mut data = PulleyConstraintData::default();
+        data.set_rope_length(1.0);
+        let mut bodies = smoke_bodies();
+        assert_setup_iterate_smoke(Arc::new(data), &mut bodies, &[SchemaType::StablePulley]);
+    }
+
+    #[test]
+    fn p4c_elliptical_limit_setup_iterate_smoke() {
+        let mut data = SixDofConstraintData::default();
+        data.set_axis_mode(AxisIdentifier::AngularY, AxisMode::Limited);
+        data.set_axis_mode(AxisIdentifier::AngularZ, AxisMode::Limited);
+        data.set_axis_limits(AxisIdentifier::AngularY, -1.0, 1.0);
+        data.set_axis_limits(AxisIdentifier::AngularZ, -0.5, 0.5);
+        data.update_dirty_atoms();
+        let mut bodies = smoke_bodies();
+        assert_setup_iterate_smoke(Arc::new(data), &mut bodies, &[SchemaType::EllipticalLimit]);
     }
 }
