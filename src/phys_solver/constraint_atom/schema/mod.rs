@@ -282,9 +282,9 @@ pub use stable::{
 };
 pub use stream::SchemaStream;
 pub use stubs::{
-    ConeLimitSchema, Friction2DSchema, Friction3DSchema, SetCenterOfMassSchema, SetMassSchema,
-    ShiftSolverResultsPointerSchema, SingleConstraintDirectSolverSchema, TimerVolumeBeginSchema,
-    TimerVolumeEndSchema, WheelFrictionSchema,
+    ConeLimitSchema, Friction2DSchema, Friction3DSchema, LambdaType, SetCenterOfMassSchema,
+    SetMassSchema, ShiftSolverResultsPointerSchema, SingleConstraintDirectSolverSchema,
+    TimerVolumeBeginSchema, TimerVolumeEndSchema, WheelFrictionSchema,
 };
 
 #[cfg(test)]

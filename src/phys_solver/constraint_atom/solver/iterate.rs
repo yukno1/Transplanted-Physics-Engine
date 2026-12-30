@@ -22,7 +22,7 @@
 //!
 //! The C++ advances a raw `hknpSolverResults*`. In Rust that pointer is a
 //! layout placeholder resolved through the instance runtime during export
-//! (P4d). P4b/P4c reproduce the cursor arithmetic: every solved schema
+//! (P4d). P4b/P4c/P4d reproduce the cursor arithmetic: every solved schema
 //! advances by its `Results` slot count and
 //! [`ShiftSolverResultsPointerSchema`] advances by its skip count.
 
@@ -57,10 +57,10 @@ use super::stable::{solve_stable_ball_socket, solve_stable_pulley, solve_stable_
 
 /// One solver iteration's position in the sub-step sequence.
 ///
-/// `current_step` is consumed by the motor rows (P4c); `is_last_iteration` by
-/// export (P4d).
+/// `current_step` is consumed by the motor rows (P4c); `is_last_iteration` is
+/// reserved for the world integration step (P5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // wired into the island solver in P4d/P5.
+#[allow(dead_code)] // wired into the island solver in P5.
 pub(crate) struct SolverStep {
     pub current_step: i32,
     pub is_last_iteration: bool,
@@ -68,7 +68,7 @@ pub(crate) struct SolverStep {
 
 /// What one constraint iteration consumed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // fields are consumed by the island solver in P4d/P5.
+#[allow(dead_code)] // fields are consumed by the island solver in P5.
 pub(crate) struct IterationStats {
     /// Scalar temps consumed (`hknpSolverElemTemp` slots).
     pub temps_used: usize,
@@ -79,8 +79,7 @@ pub(crate) struct IterationStats {
 /// Solver-result slots each schema advances (`hknpJacobianSchemaInfo::*::Results`).
 /// The control schemas and modifiers report zero; `ShiftSolverResultsPointer`
 /// advances by its own skip count instead (handled in the walker).
-#[allow(dead_code)] // wired into the island solver in P4d/P5.
-const SCHEMA_NUM_SOLVER_RESULTS: [u8; SchemaType::Max as usize] = [
+pub(crate) const SCHEMA_NUM_SOLVER_RESULTS: [u8; SchemaType::Max as usize] = [
     0, // End
     0, // Header
     0, // Goto
@@ -116,13 +115,12 @@ const SCHEMA_NUM_SOLVER_RESULTS: [u8; SchemaType::Max as usize] = [
     1, // StablePulley
 ];
 
-#[allow(dead_code)] // wired into the island solver in P4d/P5.
-fn schema_num_solver_results(ty: SchemaType) -> usize {
+pub(crate) fn schema_num_solver_results(ty: SchemaType) -> usize {
     SCHEMA_NUM_SOLVER_RESULTS[ty as usize] as usize
 }
 
 /// The five all-zero accumulator lanes.
-#[allow(dead_code)] // wired into the island solver in P4d/P5.
+#[allow(dead_code)] // wired into the island solver in P5.
 fn zero_accumulator() -> VelocityAccumulator {
     VelocityAccumulator {
         linear_vel: Vec4::ZERO,
@@ -138,7 +136,7 @@ fn zero_accumulator() -> VelocityAccumulator {
 /// Accumulators are loaded from `body_a`/`body_b` and only the linear/angular
 /// velocities are stored back (`hknpVelocityAccumulator::store`); the summed
 /// velocities are per-iteration arena data, not body state.
-#[allow(dead_code)] // wired into the island solver in P4d/P5.
+#[allow(dead_code)] // wired into the island solver in P5.
 pub(crate) fn iterate_constraint(
     instance: &mut ConstraintInstance,
     body_a: &mut SolverBodyState,
@@ -148,7 +146,7 @@ pub(crate) fn iterate_constraint(
 ) -> IterationStats {
     let info = SolverStepInfo::from_settings(settings);
 
-    // P4d reads `is_last_iteration`; P4c consumes `current_step` in the motors.
+    // P5's integration step consumes `is_last_iteration`; P4c consumes `current_step`.
     let _ = step.is_last_iteration;
 
     let schema_len = instance.schema.len();
@@ -420,7 +418,7 @@ pub(crate) fn iterate_constraint(
 ///
 /// Resolves each instance's body indices into `bodies`; the two indices must be
 /// in bounds and distinct.
-#[allow(dead_code)] // wired into the island solver in P4d/P5.
+#[allow(dead_code)] // wired into the island solver in P5.
 pub(crate) fn iterate_constraints(
     instances: &mut [ConstraintInstance],
     bodies: &mut [SolverBodyState],
@@ -434,7 +432,7 @@ pub(crate) fn iterate_constraints(
 }
 
 /// Splits `bodies` into the two distinct mutable states the constraint names.
-#[allow(dead_code)] // wired into the island solver in P4d/P5.
+#[allow(dead_code)] // wired into the island solver in P5.
 fn body_pair(
     bodies: &mut [SolverBodyState],
     index_a: usize,
