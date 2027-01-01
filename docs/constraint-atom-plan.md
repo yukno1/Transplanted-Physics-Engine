@@ -69,7 +69,7 @@
 | 阶段 | 用户可见变化 |
 |---|---|
 | P0–P4 | 无。纯新增模块与内部测试；现有 API 与轨迹不变。 |
-| P5 | 新增 `WorldCinfo::enable_constraint_atoms`（默认 `false`）与 `with_constraint_atoms(bool)`；新增约束族创建 API：`try_create_pulley_constraint` 等，返回 `Result<ConstraintId, ConstraintError>`。**仅开关开启时可用**；关闭时返回 `ConstraintError::Unsupported`（稳定枚举，非文本匹配）。 |
+| P5 | 新增 `WorldCinfo::enable_constraint_atoms`（默认 `false`）与 `with_constraint_atoms(bool)`；新增 `WorldCinfo::solver_microsteps`（默认 1，供 atom 子步）；新增约束族创建 API：`try_create_pulley_constraint` 等，返回 `Result<ConstraintId, ConstraintError>`。**仅开关开启时可用**；关闭时返回 `ConstraintError::Unsupported`（稳定枚举，非文本匹配）。 |
 | P5 | 关节按家族**分批切换**（P5a 基础族 → P5b ragdoll/6dof/prismatic/wheel → P5c 新族），不一次性切全部。 |
 | P6 | `ConstraintInstance` 深拷贝可用；World 无 `Clone`，`snapshot()` 仍不含约束。 |
 | P7 | 组直接求解为独立 opt-in 里程碑，默认关闭。 |
@@ -140,10 +140,10 @@ src/phys_solver/constraint_atom/
 
 ### 4.3 世界接缝（修正 v1 的遗漏）
 
-- **`AtomRuntime` 独立存储**：每个约束实例一份 `{ results: Vec<f32>, temps: Vec<f32>, external: Vec<u8> }`，由 `World` 的侧表（`Vec<Option<AtomRuntime>>` 或 slot 外挂）持有，**不塞进 `JointSlot`/`JointImpulse`**。`enable_warm_starting == false` 时每步清空/忽略 atom runtime，与现有接触/关节语义一致。
-- **岛内显式阶段**：扩展 `IslandSolveBuffers` 与 `IslandSolveResult`，携带 `transform/orientation/COM/COM 差` 与双速度流；atom solver 作为 contacts→joints 之后的独立阶段，pooled/串行路径合并序保持不变。
+- **`AtomRuntime` 独立存储**：每个约束实例一份 `{ results: Vec<f32>, temps: Vec<f32>, external: Vec<u8> }`，由 `World` 的侧表（`Vec<Option<AtomRuntime>>` 或 slot 外挂）持有，**不塞进 `JointSlot`/`JointImpulse`**。`enable_warm_starting == false` 时每步清空/忽略 atom runtime，与现有接触/关节语义一致。P5 拍板用与 `joints` 同槽索引的 `atom_constraints` 侧表（`JointSlot` 保持 `Copy`）。
+- **岛内显式阶段（P5 修订）**：原设计扩展 `IslandSolveBuffers` 与 `IslandSolveResult`，携带 `transform/orientation/COM/COM 差` 与双速度流；因 `ConstraintData` 非 `Send + Sync`、`AtomRuntime` 使用 `Cell<u8>`（`!Sync`），P5 改为在 contacts→row joints 结果合并后、速度写回前插入**串行 world 级 atom 阶段**，不扩展岛缓冲（详见 §6 P5 切片与 §9 #25）；1/2/4 线程与调度后端仍逐位一致。
 - **shifted coordinates**：遵循原版“相对 body A COM 的平移坐标”；大世界路径使用 f64 COM（`PreciseTransform` 已有实现）。
-- **solver info**：新增 `AtomSolverSettings`，包含 `sub_step_delta_time`、`inv_num_steps`、`inv_num_micro_steps`、`tau`、`damping`、`tau_div_damp`、`friction_tau_div_damp`、`rhs_factor`、`friction_rhs_factor`。**不拿现有 `baumgarte` 近似**。`WorldCinfo.solver_tau/solver_damp` 此前未传入求解器，本次在 atom 开关开启时显式传入。
+- **solver info**：新增 `AtomSolverSettings`，包含 `sub_step_delta_time`、`inv_num_steps`、`inv_num_micro_steps`、`tau`、`damping`、`tau_div_damp`、`friction_tau_div_damp`、`rhs_factor`、`friction_rhs_factor`。**不拿现有 `baumgarte` 近似**。`WorldCinfo.solver_tau/solver_damp` 此前未传入求解器，本次在 atom 开关开启时显式传入。P5 按 C++ `setStepInfo` 把 `solver_iterations` 视为 `num_steps`、新增 `solver_microsteps`，循环 `num_steps × micro_steps`，沿用步末一次 `motion.integrate(delta_time)` 与步首一次重力施加（不做子步间 `subIntegrate`，见 §9 #26）。
 
 ### 4.4 布局与 ABI
 
@@ -263,12 +263,32 @@ P3 分 7 片独立交付；每片 = 一个 `build/*` 文件 + 它需要的 `sche
 - 6DOF 固定场景闭环 `ConstraintInfo` 预留的 0x100 字节 / 4 temps：实际流长与消耗 temps ≤ 预测；所有场景断言 runtime 结果槽数、temps 用量与 `header.num_temps` 匹配。
 - 本期不做：P5 `WorldCinfo` 开关/世界接入/新族 API、P6 深拷贝/生命周期/breakable 事件、P7 group direct solver 与 header group/microstep 行为、WheelFriction/接触 2D/3D stub 求解、packed `hknpHalf` 速度流（P4 内部用已解码 `Vec4` 累加器，P5 接世界桥）。
 
-### P5 World opt-in（分批，约 12–18 天）
+### P5 World opt-in（分批，约 18–26 天；2027-01-02 切片拍板）
 
-- 5a：ball-socket/hinge/fixed/spring/point-to-plane + 开关/错误枚举/`ConstraintError::Unsupported`。
-- 5b：ragdoll/6dof/prismatic/wheel。
-- 5c：新增族 Cinfo/API + 构建（含 point-to-path 曲线）。
-- 每批验收：开关关闭时全部既有测试与 `GOLDEN_TRACE_30` 逐位不变；开启时该族独立基线；`enable_warm_starting=false` 清空 atom runtime。
+> 原估 12–18 天偏紧；按 11 个新族世界侧 Cinfo/API + 侧表 + 跨族测试重估。外部行为见 §3；开关关闭时 `phys_world` 既有路径逐位不变。
+
+#### P5 切片（2027-01-02 拍板）
+
+| 片 | 批次 | 内容 | 关键文件 | 局部验收 |
+|---|---|---|---|---|
+| P5a 接缝基座 | 5a | `WorldCinfo.enable_constraint_atoms`（默认 false）+ `with_constraint_atoms`；新增 `solver_microsteps`（默认 1）；`ConstraintError`（至少 `Unsupported/InvalidBody/InvalidData`）并导出；与 `joints` 同槽索引的 `atom_constraints` 侧表及 `push_joint/destroy_constraint/remove_joints_of/set_constraint_enabled` 生命周期镜像；`SolverBody/Motion ↔ AtomSolverBody/SolverBodyState` 转换；`AtomSolverInfo/AtomSolverSettings` 从 `WorldCinfo + dt` 组装（照 SDK `setTauAndDamping/setStepInfo` 算术序） | `src/phys_world/cinfo.rs`、`constraint.rs`、`phys_world/mod.rs`、`world/mod.rs`、`world/constraints.rs`、新增 `world/constraint_atoms.rs` | 默认/构建器测试；错误枚举导出；旋转体+非零角速度/静态/质心转换单测；settings 与 SDK 公式逐项一致；开关关闭全部既有测试与 `GOLDEN_TRACE_30` 逐位不变 |
+| P5b 世界 atom 阶段 + 平移/稳定基础族 | 5a | contacts→row joints 合并后、速度写回前插入世界级串行 atom 阶段（setup → `num_steps × micro_steps` iterate → export → 速度回写）；接入 BallAndSocket / StiffSpring / PointToPlane 的 Cinfo→Data 映射；关闭族从 `build_solver_joints` 排除但纳入岛连通/唤醒；`enable_warm_starting=false` 每步 `reset_state()` | `world/constraint_atoms.rs`、`world/step.rs`、`world/constraints.rs`、`constraint_atom/solver/{setup,iterate,export}.rs`（去 `dead_code`，不改算术）、新增 `tests/constraint_atoms_world.rs` | 三族固定场景 N 步独立 `hvk-trace` 基线；重复运行逐位一致；1/2/4 线程与调度后端逐位一致；warm-off 清空 runtime；disable/destroy 清理；关闭开关 golden 不变 |
+| P5c 旋转/限位基础族 | 5a | Hinge / LimitedHinge / Fixed：`HingeCinfo` 无 limits/motor→`HingeData`，有则→`LimitedHingeData`（含 `reference_axis` 正交化）；motor Cinfo→`ConstraintMotor` 转换（供后续 Prismatic/Ragdoll 复用）；补齐该族 `data/*.rs` 中 P5 标注的 `set_in_world_space/set_in_body_space` | 同上 + `constraint_atom/data/{hinge,limited_hinge,fixed}.rs`、`motor` 映射 | 三族独立基线；limits/motor 生效与 setter 同步测试；固定帧/非退化旋转轴用例；默认路径不变 |
+| P5d 多状态族 Ragdoll + Prismatic | 5b | Ragdoll（cone/twist/plane limits、damp/tau、friction、motor 默认关闭）；Prismatic（slider 轴、limits/friction、三型 motor Cinfo 映射）；runtime 结果槽容量断言（Ragdoll 18 / motor 10） | 同上 + 对应 `data/*.rs`、`world` setter 同步 | 两族独立基线；runtime 结果槽/字节容量断言；motor 三型映射测试；setter（limits/motor）修改后基线确定；默认路径不变 |
+| P5e 动态/复合族 SixDof + Wheel | 5b | SixDof：`SixDofCinfo`→`SixDofConstraintData`、`update_dirty_atoms()`、0x100 字节/4 temps 预留闭环、多配置（Fixed/Elliptical 等）；Wheel：悬挂/驱动/转向映射与 `set_steering_angle/set_wheel_suspension/set_wheel_drive` 变更同步 | 同上 + `data/{six_dof,wheel}.rs` 及 world setter | 两族独立基线；6DOF 多配置基线、0x100/4 temps 断言；wheel setter 修改后轨迹变化且确定；direct 默认关闭（schema 31 保持 P7 显式 panic 不被吞）；默认路径不变 |
+| P5f 新族通用批一 | 5c | Pulley / Rotational / AngularFriction / DeformableFixed：世界侧 Cinfo（默认值/`isValid`）、`try_create_* -> Result<ConstraintId, ConstraintError>`；开关关闭返回 `Unsupported` 且不建任何状态；runtime 可选/强制规则（AngularFriction 强制） | 新增公开 `constraint_atoms.rs`（Cinfo+错误）、`phys_world/mod.rs`、`world/constraint_atoms.rs`、对应 `data/*.rs` | 关闭时全部 `try_create_* == Err(Unsupported)` 且无状态；开启逐族创建/独立基线；runtime 槽/字节断言；默认路径不变 |
+| P5g 新族通用批二 | 5c | RackAndPinion / CogWheel / LinearSlack（Clearance）：强制 runtime、`initialized/prevAngle/revolutionCounter` 跨步持久、LinearSlack motor 偏移与 3×LinLimit/3×LinFriction 组合 | 同上 | 三族独立基线；强制 runtime 与跨步状态断言；关闭 `Unsupported`；默认路径不变 |
+| P5h Bridge/wrapper 族 | 5c | PointToPath（曲线公开类型、自定义 info/build、`parametricPosition` 热启动、闭合/开放曲线）；Breakable/Malleable（world 侧 wrapper Cinfo + `ConstraintCinfo` 组合枚举，Malleable 仅 StiffSpring、strength 缩放；Breakable 事件留 P6） | 同上 + `data/point_to_path.rs`、`data/wrapper.rs`、`ConstraintCinfo`、曲线 re-export | 曲线各分支与最近点/切线测试；wrapper 与直接构建等价/按 strength 缩放；非 StiffSpring Malleable 返回明确错误；Breakable 不发事件（P6）；独立基线 |
+| P5i WheelFriction 特例 + 收尾 | 5c | `WheelFrictionCinfo` + `try_create_wheel_friction_constraint`：开关关→`Unsupported`，开→可创建 Data/API 但显式不进通用 solver 阶段、不 panic、不改速度；21 族世界矩阵；清理全部 “P5/`dead_code`” 注释；同步文档与基准 | 同上 + `README.md`、`docs/constraint-atom-plan.md`、`docs/phase9-test-matrix.md`、`docs/performance-baseline.md`、`constraint_atom/mod.rs` | WheelFriction 创建成功且步进无效果、矩阵标 Blocked；全量门禁 + `determinism`/`glam_parity` 全绿；文档同步 |
+
+依赖顺序：P5a → P5b → P5c → P5d/P5e（可 P5c 后按文件边界并行）→ P5f/P5g → P5h → P5i。P5b 为关键架构验证点，建议独立 review 后再铺开。
+
+关键口径（拍板见 §9 #24–#28）：
+- **阶段位置与并行（#25）**：atom 阶段放在 island 求解合并之后、速度写回之前，串行 world 级执行；不改 `IslandSolveBuffers`、不把 `ConstraintInstance` 送入 pooled 闭包（避免 `Send + Sync` 重构）；1/2/4 线程与调度后端结果仍逐位一致。
+- **子步与积分（#26）**：`solver_iterations` 作 `num_steps`、新增 `solver_microsteps`；循环 `num_steps × micro_steps`，最后一次 iterate 后 export 一次；沿用步末一次 `motion.integrate(delta_time)` 与步首一次重力，不做子步间 `subIntegrate`/atom 侧重力注入（记录为与 C++ 的已知偏差、新基线）。
+- **存储与 API（#27）**：保留 `joints: Vec<Option<JointSlot>>`（10 个旧族，`Copy` 不变）；新增同索引 `atom_constraints` 侧表（旧族开开关挂实例，新族槽位 `joints[slot]=None`）；旧 `create_*` 签名不变，新族 `try_create_* -> Result<_, ConstraintError>`；wrapper 用 `ConstraintCinfo` 组合枚举。
+- **runtime / warm-start（#28）**：新族默认 `exportable = true`；`enable_warm_starting=false` 每步 setup 前 `reset_state()` 清整段 runtime；disable/destroy 清空侧表；Cinfo setter 变更走脏标记，setup 前重建 Data 并断言 runtime 大小不变（6DOF 调 `update_dirty_atoms()`）。
+- **门禁（#28）**：新族基线进 `tests/constraint_atoms_world.rs`；不接 `enable_direct_solver` 运行时路径（schema 31 保持 P7 显式 `unimplemented!`）；每片合并前执行 §8.4 五道门禁与 §8.3 P5 验收。
 
 ### P6 克隆/生命周期/事件（约 5–8 天）
 
@@ -326,7 +346,7 @@ cargo bench --bench simulation -- --quick
 - P2：21 类型表驱动枚举，断言 atoms 顺序与 `ConstraintInfo` 三元组；clone map 去重测试。
 - P3：每片断言原子级类型序列、字节长度、results/temps 计数与流长度累加；P3g 补 21 族矩阵（每族 ≥1 例）。两处例外：WheelFriction 无 build 路径（§4.6），矩阵中标注而非计入；6DOF 断言 `实际流长 ≤ ConstraintInfo 预测`，差额 0x100 字节 / 4 temps 登记为 6DOF 预留（`data/six_dof.rs` 的 `get_constraint_info` 额外项），P4 固定场景再闭环。
 - P4：固定 5 个场景（ball-socket、hinge+limit、prismatic、ragdoll、6DOF），在内部夹具中与行求解器比较速度及同一欧拉积分后的位置，绝对误差 ≤1e-4、相对误差 ≤1e-3；重复运行逐位一致；两个无共享 body 的约束逐约束与合批串行逐位一致；runtime/结果槽/temps 与 `header.num_temps` 匹配；6DOF 0x100 字节 / 4 temps 预留闭环；P4e 断言 direct 判定与 schema 31 构建，运行时求解显式留 P7。
-- P5：开关关闭 `GOLDEN_TRACE_30` 不变；开启按族建立独立基线；Ragdoll 18 / Clearance 14 / motor 10 results 的 runtime 容量断言。
+- P5：开关关闭 `GOLDEN_TRACE_30` 不变；开启按族在 `tests/constraint_atoms_world.rs` 建立独立 `hvk-trace` 基线；重复运行逐位一致；1/2/4 线程与调度后端逐位一致；`enable_warm_starting=false` 清空 atom runtime；Ragdoll 18 / Clearance 14 / motor 10 results 的 runtime 容量断言；WheelFriction 创建成功且步进无效果（矩阵标 Blocked）；不接 `enable_direct_solver` 运行时路径（schema 31 保持 P7 显式 `unimplemented!`）。
 - P6：#11 等价 runtime 独立性测试转 Partial；motor/bridge/wrapper clone 测试。
 - P7：组求解与逐约束求解容差一致。
 
@@ -389,6 +409,14 @@ CI 未配置，全部本地执行；失败先在主干复跑归因。
 19. **P4c 完成**：`solver/linear.rs` 补 `solve_1d_linear_motor`；`solver/angular.rs` 补 `solve_1d_angular_motor` / `solve_stable_angular_3d` / `solve_3d_angular_motor`；`solver/stable.rs` 补 `solve_stable_pulley`；新增 `solver/limits.rs` 落地 deformable lin/ang、elliptical limit、cone limit；`solver/internal.rs` 补 3D angular 公共数学（`generate_jacobian_matrices`、`solve_quat_angular_3d`、`SymmetricMatrix3` LCP、`compute_inverse_virtual_mass_3d_2`）与 SDK clamp/NaN/`DIV_SET_ZERO`/4-bit reciprocal helpers；`solver/iterate.rs` 接通 9 个 schema 分派（9/15/16/23/24/25/26/30/32），schema 31 保持 P7 显式 `unimplemented!`，无 SDK iterate 行的 10/19/20/29 与 Goto 仍显式 panic；7 个家族 setup→iterate 冒烟覆盖全部 9 个 schema，断言 temps/results 消耗不超过 header/runtime 预留。`cargo test -j 1 --lib constraint_atom` 534 绿、lib 1297 绿、全量测试 0 败（含 1 条既有 ignored）；五道门禁全绿。
 22. **P4d 完成**：`solver/export.rs` 移植 `hknpConstraintAtomSolver::exportImpl` 与 `hknpSolverExport::{integrateRhs,integrateAngularRhs}`、`ExportAccumulators::use(simpleLastIntegrate)`：export1/2/3、限位 `lastAngle`、motor/摩擦 `usedImpulseFactor`、3D angular motor 3 槽+6 槽跨步、schema 31 已初始化 lambda（含 `hkHalf16` 解码与 AngLimit 角度积分）、`ShiftSolverResultsPointer`、无结果区跳过；无 export 实现的 schema 显式 panic。`solver/tests.rs` 内部夹具用同一初始 body/枢轴/轴构造 atom 与行求解器输入，固定 5 场景（ball-socket、hinge+limit、prismatic、ragdoll、6DOF）在 tau=damping=1 的纯速度投影口径下比较速度与 `x += v·dt` 位置，abs ≤1e-4 + rel ≤1e-3（atom 侧单帧 1 个子步 `dt = DT/8`、`inv_num_steps = 0.125`、32 次迭代的纯速度投影口径收敛到阈值内；6DOF 全轴 Fixed 配置对应行求解器 `FixedJoint`）；并验证重复运行逐位一致、无共享 body 的逐约束与合批串行逐位一致、6DOF `ConstraintInfo` 0x100 字节 / 4 temps 预留闭环、runtime 结果槽/temps 与 `header.num_temps` 匹配。`cargo test -j 1 --lib constraint_atom` 554 绿，五道门禁全绿（一次默认并行 libtest 挂起，重启后复跑全绿，未复现，根因待查）。
 23. **P4e 完成**（拍板：R2 tail 结果槽容量冲突推迟 P7、授权修正 P4d `export.rs` half 编码、atoms 暴露用 `atom_vec() -> Vec<Atom>`）：`data/direct.rs` 移植 `isSupportedByDirectSolver`（`hknpConstraintDataUtils.cpp:743-830`：11 种跳过 atom 前缀规则、DOF 表、`dofs∈(1,7) && skip>0` 终判、不看 `is_enabled`），trait 新增 `atom_vec`/`set_num_non_directly_solved_atoms`/`enable_direct_solver`（镜像 `enableDirectSolverImpl`，wrapper 转发+复制计数，`Arc::get_mut` 唯一所有权下共享/null 返回 Err）；21 族各加 `pub num_non_directly_solved_atoms: u8`（pub 为禁改文件 FRU 字面量所迫，doc 警示写入走 setter）。21 族审计矩阵：8 支持族精确 `(skip,dofs)`（BallAndSocket(2,3)/Hinge(2,5)/LimitedHinge(4,6)/Fixed(2,6)/Prismatic(3,6)/Ragdoll(4,6)/Rotational(1,3)/Clearance(5,6)）、10 失败族 Err 且计数保 0、SixDof 4 配置（全 Fixed 通过/Elliptical/中段 Transform/DOF=7 失败）。`schema/stubs.rs` 补 bfloat16 位级工具（`hkBaseTypes.h:256-290` 截断/舍入/解码）与 schema 31 全套 setter（`initialize_lambdas` 6λ tau=damping=0xBF80、`set_arms`、`set_pivot_orientations` .w 打包、`set_angular_lambda` 位域保留 hasSecondRHS、per-lambda tau/damp/rhs 截断编码）；`solver/export.rs` 的 `half_to_f32` 由 IEEE binary16 修正为 bfloat16（P4d 既有缺陷，授权修正，4 处测试常量 0x3c00→0x3f80）。新建 `build/single.rs` 移植 `hknpSingleConstraintDirectSolverSchemaSetup`（`hknpBuildSingleConstraintJacobian.cpp:22-541`）全部 9 case（BALL_SOCKET 误差 `armB−armA+comB`、LIN bodySpaceIndex、LIN_LIMIT 双限 second RHS、2D_ANG 首行取反、ANG 1/2/3 轴、3D_ANG pivot .w、ANG_LIMIT `runtime[cursor+λ]` 解缠+rhs+clamp±2π、TWIST/CONE_LIMIT）+ `setTauAndDamping` 两分支 + 收尾（assert λ≤6、+320B、最后写 type、游标 +6 槽不写内存；R2 越界/None 走 C++ null-runtime 分支不解缠不 panic）。截断限制挂 `InstanceRuntime`（新字段默认 255 sentinel，`data/wrapper.rs` 等禁改文件的 `BuildInput` 完整字面量零破坏）；`build/dispatch.rs` 循环按限制截断+tail 追加；`instance.rs` 新增 `direct_solver_atoms_to_skip` 镜像 `_initCommon` 含 **skip<8 硬断言**（C++ bits5..7 打包限制，release 下拒绝 C++ 会静默溢出的配置）；`solver/setup.rs` 接线。9 支持族端到端断言（类型序列末尾 31、流长 prefix+320、`schema_size_div16`、≤容量、temps+6；Prismatic LinLimit ±REAL_MAX 跳过只生 5λ）、逐 λ 字段断言、R8 seeded 游标验证、小 runtime 族 build 不 panic、direct 开启 setup→iterate 端到端 `should_panic`（锁定拍板 #18）、SixDof skip=9 实例断言。独立 reviewer PASS（0 阻塞/1 重要/3 建议）：重要项为 `data/mod.rs` re-enable「Known divergence」注释失实（C++ `getConstraintInfoUtil` 无条件暴露全流 atoms，二次 enable 同样幂等），已修正为一致行为记载；建议项（instance 硬断言理由注释、`f32::clamp` NaN 语义复核、`debug_assert` release 测试口径）留 P7。direct 关闭路径逐位不变（skip=0→sentinel 255→全量循环）。`cargo test -j 1 --lib constraint_atom` 620 绿、lib 1383 绿、全量测试 0 败，五道门禁 + determinism(6)/glam_parity(6) 全绿。审查报告：`docs/p4e-code-review.md`。
+
+已拍板（2027-01-02，P5 开工前）：
+
+24. **P5 切 9 片**：P5a 接缝基座 → P5b 世界 atom 阶段 + 平移/稳定基础族（BallAndSocket/StiffSpring/PointToPlane）→ P5c Hinge/LimitedHinge/Fixed → P5d Ragdoll+Prismatic → P5e SixDof+Wheel → P5f 新族一（Pulley/Rotational/AngularFriction/DeformableFixed）→ P5g 新族二（RackAndPinion/CogWheel/LinearSlack）→ P5h PointToPath/Breakable/Malleable → P5i WheelFriction 特例 + 收尾；批次映射 5a=P5b–P5c、5b=P5d–P5e、5c=P5f–P5i；工期重估 18–26 天。
+25. **阶段位置与并行口径**：atom 阶段放在 contacts→row joints 结果合并后、速度写回前，串行 world 级执行；不改 `IslandSolveBuffers`、不把 `ConstraintInstance` 送入 pooled 闭包（避免 `ConstraintData`/`AtomRuntime` 的 `Send+Sync` 重构）；1/2/4 线程与调度后端仍逐位一致；与 §4.3 原“岛内阶段”的差异已在该节标注修订。
+26. **子步/积分口径**：新增 `WorldCinfo.solver_microsteps`（默认 1）；atom 路径按 C++ `setStepInfo` 把 `solver_iterations` 视为 `num_steps`、`sub_step_delta_time = delta_time / num_steps`；循环 `num_steps × micro_steps`，最后一次 iterate 后 export 一次；沿用步末一次 `motion.integrate(delta_time)` 与步首一次重力施加，不做子步间 `subIntegrate`、atom 侧不再注入重力；作为与 C++ 的已知偏差记入新基线。
+27. **存储与 API 形态**：保留 `joints: Vec<Option<JointSlot>>`（10 个旧族，`Copy` 不变）；新增同槽索引 `atom_constraints` 侧表（旧族开开关时挂 `ConstraintInstance`，新族槽位 `joints[slot]=None`）；旧 `create_*` 签名不变，新族用 `try_create_* -> Result<_, ConstraintError>`；`ConstraintError` 至少 `{ Unsupported, InvalidBody, InvalidData }`（`Unsupported` 为稳定变体）；wrapper 通过新增 `ConstraintCinfo` 组合枚举（含旧族与新族 Cinfo）支持。
+28. **runtime/warm-start 与门禁**：新族默认 `exportable = true`；开关开启且 `enable_warm_starting=false` 时每步 setup 前 `reset_state()` 清整段 runtime；disable/destroy 清空侧表；Cinfo setter 变更经脏标记在 setup 前重建 Data 并断言 runtime 大小不变（6DOF 调 `update_dirty_atoms()`）；新族基线进 `tests/constraint_atoms_world.rs`；不接 `enable_direct_solver` 运行时路径（schema 31 保持 P7 显式 `unimplemented!`）；每片完成执行 §8.4 五道门禁与 §8.3 P5 验收。
 
 ---
 
