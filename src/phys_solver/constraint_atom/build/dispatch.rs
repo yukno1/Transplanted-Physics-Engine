@@ -40,6 +40,7 @@ use super::motors::{
     build_jacobian_from_ragdoll_motor_atom,
 };
 use super::pulley::build_jacobian_from_pulley_atom;
+use super::single::build_single_constraint_direct_solver_schema;
 use super::special::{
     build_jacobian_from_cog_wheel_atom, build_jacobian_from_rack_and_pinion_atom,
 };
@@ -57,14 +58,47 @@ use super::{from_xyz, xyz};
 ///
 /// The bytes live in [`Cell`]s so the builders can read and update the cache
 /// through the shared `&BuildInput`, mirroring the SDK's `hknpConstraintQueryOut`.
+///
+/// The view also carries the constraint's direct-solver atom-count limit
+/// (`num_non_direct_atoms`, mirroring `hknpConstraint::getNumNonDirectSolverAtoms`).
+/// This rides on the runtime view rather than [`BuildInput`] because [`BuildInput`]
+/// is constructed with full struct literals in `data/*` (a do-not-touch boundary);
+/// [`InstanceRuntime`] is only ever built through [`InstanceRuntime::new`], so a
+/// new field here defaults safely for every existing call site. `new` seeds the
+/// SDK's "no direct solving" sentinel ([`ATOM_COUNT_NO_DIRECT`]); the real setup
+/// path overrides it through [`InstanceRuntime::with_num_non_direct_atoms`].
 #[derive(Clone, Copy)]
 pub struct InstanceRuntime<'a> {
     bytes: &'a [Cell<u8>],
+    num_non_direct_atoms: usize,
 }
+
+/// The C++ `getNumNonDirectSolverAtoms()` sentinel for "the direct solver is
+/// off": `255` means every atom is solved by its own schema (no atom stream is
+/// ever 255 atoms long here), so the dispatch walk never truncates.
+pub const ATOM_COUNT_NO_DIRECT: usize = 255;
 
 impl<'a> InstanceRuntime<'a> {
     pub fn new(bytes: &'a [Cell<u8>]) -> Self {
-        Self { bytes }
+        Self {
+            bytes,
+            num_non_direct_atoms: ATOM_COUNT_NO_DIRECT,
+        }
+    }
+
+    /// Sets the direct-solver atom-count limit (the number of leading atoms the
+    /// per-atom builders handle before the single-constraint direct-solver tail
+    /// takes the rest). Builder-style so the real setup path can chain it onto
+    /// [`AtomRuntime::view`](crate::phys_solver::constraint_atom::AtomRuntime::view).
+    pub fn with_num_non_direct_atoms(mut self, n: usize) -> Self {
+        self.num_non_direct_atoms = n;
+        self
+    }
+
+    /// The direct-solver atom-count limit
+    /// (`hknpConstraint::getNumNonDirectSolverAtoms`).
+    pub fn num_non_direct_atoms(&self) -> usize {
+        self.num_non_direct_atoms
     }
 
     pub fn len(&self) -> usize {
@@ -189,11 +223,17 @@ pub struct BuildInput<'a> {
     pub bridge: Option<&'a dyn ConstraintData>,
 }
 
-/// `hknpSolverBuildJacobianFromAtomsNotContact` — walk `atoms` and append one
-/// schema per atom to `out`.
+/// `hknpSolverBuildJacobianFromAtomsNotContact` — walk `atoms` and append the
+/// schemas they need to `out`.
 ///
-/// `shortcut: the whole slice is built, so the direct-solver tail is not split
-/// off yet — add the atom-count limit when P4 wires the direct solver.`
+/// The walk stops after the constraint's direct-solver atom-count limit
+/// (`input.runtime.num_non_direct_atoms`, mirroring C++
+/// `atomCountLimit = constraint ? constraint->getNumNonDirectSolverAtoms() : 255`);
+/// the atoms the limit leaves over are packed into ONE schema-31 direct-solver
+/// tail by `build_single_constraint_direct_solver_schema` (C++
+/// `hknpBuildJacobiansFromAtoms.cpp:74` + the `currentAtom < atomsEnd` branch).
+/// When the direct solver is off the limit is [`ATOM_COUNT_NO_DIRECT`] (255),
+/// which exceeds every atom stream here, so the whole slice is built as before.
 pub fn build_jacobian_from_atoms(atoms: &[Atom], input: &BuildInput, out: &mut SchemaStream) {
     let mut base_a = input.base_a_diff_com_a;
     base_a.translation = base_to_atom(&input.body_a.com);
@@ -206,7 +246,15 @@ pub fn build_jacobian_from_atoms(atoms: &[Atom], input: &BuildInput, out: &mut S
     let mut arms = Stabilization::default();
     let mut runtime_cursor = 0usize;
 
-    for atom in atoms {
+    // `atomCountLimit` — the leading atoms each keep their own schema; the rest
+    // is the direct-solver tail. No runtime (a fresh test build) means no
+    // direct solving, so every atom is walked.
+    let atom_count_limit = input
+        .runtime
+        .map_or(ATOM_COUNT_NO_DIRECT, |r| r.num_non_direct_atoms())
+        .min(atoms.len());
+
+    for atom in &atoms[..atom_count_limit] {
         match atom {
             Atom::SetLocalTransforms(a) => {
                 set_local_transforms_from_atom(a, input, &mut base_a, &mut base_b)
@@ -328,6 +376,24 @@ pub fn build_jacobian_from_atoms(atoms: &[Atom], input: &BuildInput, out: &mut S
             ),
         }
         runtime_cursor += atom.num_solver_results() as usize;
+    }
+
+    // `if (currentAtom < atomsEnd)` — the direct solver handles the atoms the
+    // count limit left over, packing them into one schema-31 tail. The tail
+    // advances the runtime cursor by its six reserved result slots (cursor
+    // only; no tail result memory is written during build — R2 / plan #18).
+    if atom_count_limit < atoms.len() {
+        build_single_constraint_direct_solver_schema(
+            &atoms[atom_count_limit..],
+            &base_a,
+            &base_b,
+            input,
+            &arms,
+            max_linear_impulse,
+            max_angular_impulse,
+            runtime_cursor,
+            out,
+        );
     }
 }
 

@@ -16,8 +16,10 @@
 //! * The packed atom stream is [`super::atom::Atom`]; [`get_constraint_info_util`]
 //!   reproduces `hknpConstraintData::getConstraintInfoUtil` including the
 //!   chain/ball-socket/pulley `extraSchemaSize` adjustments.
-//! * `buildJacobian` landed in P3; the `enableDirectSolver`/applied-impulse
-//!   accessors (P4/P7) slot into the trait in their phase.
+//! * `buildJacobian` landed in P3 and the `enableDirectSolver` support check
+//!   landed in P4e (the private `direct` module + the trait's
+//!   `enable_direct_solver`); the applied-impulse accessors (P7) slot into the
+//!   trait in their phase.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -239,8 +241,8 @@ impl SolverResults {
 ///
 /// Defaults reproduce the C++ `hknpConstraintData` base / `NullFunctions`
 /// semantics; families override the methods that have real behaviour. The
-/// C++-registerable functions that do not exist yet below (`buildJacobian`,
-/// `enableDirectSolver`, applied-impulse accessors) are added in P3/P4/P7.
+/// C++-registerable functions that do not exist yet below (the applied-impulse
+/// accessors) are added in P7.
 pub trait ConstraintData: core::fmt::Debug {
     /// `getType()`.
     fn constraint_type(&self) -> ConstraintType;
@@ -304,8 +306,68 @@ pub trait ConstraintData: core::fmt::Debug {
     }
 
     /// `getNumNonDirectlySolvedAtoms()` — 0 unless the direct solver is enabled.
+    ///
+    /// Families back this with their `m_numNonDirectlySolvedAtoms` field (the
+    /// C++ base-class `hkUint8`); see [`Self::set_num_non_directly_solved_atoms`].
     fn num_non_directly_solved_atoms(&self) -> i32 {
         0
+    }
+
+    /// `getAtoms()` as an owned stream — the atom walk the direct-solver
+    /// support check ([`Self::enable_direct_solver`]) runs on.
+    ///
+    /// Families return their packed atom stream; the default is empty, which
+    /// the check rejects (the C++ early-exits on a null/empty `m_atoms`).
+    fn atom_vec(&self) -> Vec<Atom> {
+        Vec::new()
+    }
+
+    /// `setNumNonDirectlySolvedAtomsAndEnableDirectSolving(n)` — stores the
+    /// number of leading atoms the direct solver skips; `n` must be in
+    /// `(0, 256)` (the C++ `HK_ASSERT`s, mirrored by
+    /// [`pack_num_non_directly_solved_atoms`]).
+    ///
+    /// The default is a no-op for data types without the base field; every
+    /// built-in family overrides it.
+    fn set_num_non_directly_solved_atoms(&mut self, _n: i32) {}
+
+    /// The disable branch of `enableDirectSolverImpl`: the raw
+    /// `m_numNonDirectlySolvedAtoms = 0` write (bypasses the setter's
+    /// `n > 0` assertion, exactly as the C++ does).
+    fn clear_num_non_directly_solved_atoms(&mut self) {}
+
+    /// `enableDirectSolver(newValue)` — the base `enableDirectSolverImpl`
+    /// every family registers through `NullFunctions`.
+    ///
+    /// Enabling runs the `direct::is_supported_by_direct_solver` check over
+    /// [`Self::atom_vec`] and stores the skip count on success; an
+    /// unsupported stream fails with `HK_FAILURE` and leaves the count
+    /// untouched. Disabling zeroes the count unconditionally.
+    ///
+    /// Re-enable is idempotent in both C++ and this port: the C++
+    /// `getConstraintInfoUtil` exposes the full atom stream through
+    /// `m_atoms`/`m_sizeOfAllAtoms` unconditionally (the skip count only
+    /// truncates the schema-accumulation loop), so the support check
+    /// re-judges the full stream there as well.
+    ///
+    /// The direct-solver tail schema reserves 6 solver results regardless of
+    /// the family runtime's slot count; reconciling that capacity conflict is
+    /// deferred to P7 (plan decisions #18/#22) — this phase only lands the
+    /// structural support check.
+    fn enable_direct_solver(&mut self, enable: bool) -> Result<(), HkResult> {
+        if enable {
+            let atoms = self.atom_vec();
+            match direct::is_supported_by_direct_solver(&atoms) {
+                Some((num_atoms_to_skip, _num_dofs)) => {
+                    self.set_num_non_directly_solved_atoms(num_atoms_to_skip as i32);
+                    Ok(())
+                }
+                None => Err(HkResult::FAILURE),
+            }
+        } else {
+            self.clear_num_non_directly_solved_atoms();
+            Ok(())
+        }
     }
 
     /// `buildJacobian()` — append this constraint's Jacobian schemas to `out`.
@@ -472,6 +534,23 @@ pub fn motors_eq(
         _ => false,
     }
 }
+
+/// The `HK_ASSERT`s of `setNumNonDirectlySolvedAtomsAndEnableDirectSolving`
+/// (`0 < n < 256`) plus the `hkUint8` narrowing, shared by every family's
+/// [`ConstraintData::set_num_non_directly_solved_atoms`] override.
+pub fn pack_num_non_directly_solved_atoms(n: i32) -> u8 {
+    debug_assert!(
+        n > 0,
+        "In hknpConstraintData::setNumNonDirectlySolvedAtoms the input number must be greater than 0"
+    );
+    debug_assert!(
+        n < 256,
+        "In hknpConstraintData::setNumNonDirectlySolvedAtoms the input number must be less than 256"
+    );
+    n as u8
+}
+
+mod direct;
 
 pub mod angular_friction;
 pub mod ball_and_socket;

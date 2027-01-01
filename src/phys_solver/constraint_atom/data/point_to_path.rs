@@ -21,10 +21,12 @@ use std::sync::Arc;
 use super::parametric_curve::ParametricCurve;
 use super::{
     CloneMode, ClonedObjectMap, ConstraintData, ConstraintInfo, ConstraintType, RuntimeInfo,
-    SolverResults, make_clone_adjusted,
+    SolverResults, make_clone_adjusted, pack_num_non_directly_solved_atoms,
 };
-use crate::phys_solver::constraint_atom::atom::{RotationMatrix3, Transform, Vector4};
-use crate::phys_solver::constraint_atom::bridge::BridgeAtomBase;
+use crate::phys_solver::constraint_atom::atom::{Atom, RotationMatrix3, Transform, Vector4};
+use crate::phys_solver::constraint_atom::bridge::{
+    BRIDGE_SENTINEL_RESULTS, BridgeAtom, BridgeAtomBase,
+};
 use crate::phys_solver::constraint_atom::build::BuildInput;
 use crate::phys_solver::constraint_atom::info::schema as s;
 use crate::phys_solver::constraint_atom::schema::SchemaStream;
@@ -95,6 +97,12 @@ pub struct PointToPathConstraintData {
     pub angular_constrained_dof: OrientationConstraintType,
     /// `m_transform_OS_KS[2]` — constraint space to object space, per body.
     pub transform_os_ks: [Transform; 2],
+    /// `hknpConstraintData::m_numNonDirectlySolvedAtoms` — the number of
+    /// leading atoms skipped by the direct solver; 0 while it is off. Public
+    /// like the sibling fields (the C++ keeps it protected); writes should go
+    /// through [`ConstraintData::set_num_non_directly_solved_atoms`] so the
+    /// `0 < n < 256` assertion is honored.
+    pub num_non_directly_solved_atoms: u8,
 }
 
 impl PartialEq for PointToPathConstraintData {
@@ -112,6 +120,7 @@ impl PartialEq for PointToPathConstraintData {
             && self.max_friction_force == other.max_friction_force
             && self.angular_constrained_dof == other.angular_constrained_dof
             && self.transform_os_ks == other.transform_os_ks
+            && self.num_non_directly_solved_atoms == other.num_non_directly_solved_atoms
     }
 }
 
@@ -125,6 +134,7 @@ impl Default for PointToPathConstraintData {
             max_friction_force: 0.0,
             angular_constrained_dof: OrientationConstraintType::default(),
             transform_os_ks: [Transform::IDENTITY; 2],
+            num_non_directly_solved_atoms: 0,
         }
     }
 }
@@ -224,6 +234,32 @@ impl ConstraintData for PointToPathConstraintData {
         // 1 for the limit, 1 for the friction.
         out.info.add_one::<s::LinearLimits1D>();
         out.info.add_one::<s::Friction1D>();
+    }
+
+    fn atom_vec(&self) -> Vec<Atom> {
+        // The stream is the single bridge atom. `BridgeAtomBase` has no result
+        // count of its own, so it reports the base's 100000 sentinel (the
+        // direct-solver walk only inspects the discriminant, which rejects the
+        // bridge).
+        vec![Atom::Bridge(BridgeAtom {
+            atom_type: self.atoms.bridge.atom_type,
+            _base_pad: self.atoms.bridge._base_pad,
+            build_jacobian_func: self.atoms.bridge.build_jacobian_func,
+            constraint_data: self.atoms.bridge.constraint_data,
+            num_solver_results: BRIDGE_SENTINEL_RESULTS,
+        })]
+    }
+
+    fn num_non_directly_solved_atoms(&self) -> i32 {
+        self.num_non_directly_solved_atoms.into()
+    }
+
+    fn set_num_non_directly_solved_atoms(&mut self, n: i32) {
+        self.num_non_directly_solved_atoms = pack_num_non_directly_solved_atoms(n);
+    }
+
+    fn clear_num_non_directly_solved_atoms(&mut self) {
+        self.num_non_directly_solved_atoms = 0;
     }
 
     fn build_jacobian(&self, input: &BuildInput, out: &mut SchemaStream) {

@@ -12,7 +12,7 @@ use crate::base_types::HkResult;
 use super::{
     CloneMode, ClonedObjectMap, ConstraintData, ConstraintInfo, ConstraintType, RuntimeInfo,
     SolverResults, build_jacobian_from_atoms, get_constraint_info_util, make_clone_adjusted,
-    motors_eq,
+    motors_eq, pack_num_non_directly_solved_atoms,
 };
 use crate::phys_solver::constraint_atom::atom::{
     AngFrictionAtom, AngLimitAtom, AngMotorAtom, Atom, AtomStiffness, BallSocketAtom, PtrSlot,
@@ -86,11 +86,19 @@ pub struct LimitedHingeConstraintData {
     /// The bound motor (`m_atoms.m_angMotor.m_motor`). The atom keeps only a
     /// layout-only pointer slot, so ownership lives here.
     pub motor: Option<Arc<dyn ConstraintMotor>>,
+    /// `hknpConstraintData::m_numNonDirectlySolvedAtoms` — the number of
+    /// leading atoms skipped by the direct solver; 0 while it is off. Public
+    /// like the sibling fields (the C++ keeps it protected); writes should go
+    /// through [`ConstraintData::set_num_non_directly_solved_atoms`] so the
+    /// `0 < n < 256` assertion is honored.
+    pub num_non_directly_solved_atoms: u8,
 }
 
 impl PartialEq for LimitedHingeConstraintData {
     fn eq(&self, other: &Self) -> bool {
-        self.atoms == other.atoms && motors_eq(&self.motor, &other.motor)
+        self.atoms == other.atoms
+            && motors_eq(&self.motor, &other.motor)
+            && self.num_non_directly_solved_atoms == other.num_non_directly_solved_atoms
     }
 }
 
@@ -141,6 +149,7 @@ impl Default for LimitedHingeConstraintData {
                 ..Atoms::default()
             },
             motor: None,
+            num_non_directly_solved_atoms: 0,
         }
     }
 }
@@ -279,6 +288,22 @@ impl ConstraintData for LimitedHingeConstraintData {
     fn get_constraint_info(&self, out: &mut ConstraintInfo) {
         let atoms = self.atom_stream();
         get_constraint_info_util(&atoms, self.num_non_directly_solved_atoms(), out);
+    }
+
+    fn atom_vec(&self) -> Vec<Atom> {
+        self.atom_stream().to_vec()
+    }
+
+    fn num_non_directly_solved_atoms(&self) -> i32 {
+        self.num_non_directly_solved_atoms.into()
+    }
+
+    fn set_num_non_directly_solved_atoms(&mut self, n: i32) {
+        self.num_non_directly_solved_atoms = pack_num_non_directly_solved_atoms(n);
+    }
+
+    fn clear_num_non_directly_solved_atoms(&mut self) {
+        self.num_non_directly_solved_atoms = 0;
     }
 
     fn build_jacobian(&self, input: &BuildInput, out: &mut SchemaStream) {

@@ -281,6 +281,7 @@ pub use stable::{
     StableBallSocketSchema, StablePulleySchema, StableStiffSpringSchema,
 };
 pub use stream::SchemaStream;
+pub(crate) use stubs::bf16_to_f32;
 pub use stubs::{
     ConeLimitSchema, Friction2DSchema, Friction3DSchema, LambdaType, SetCenterOfMassSchema,
     SetMassSchema, ShiftSolverResultsPointerSchema, SingleConstraintDirectSolverSchema,

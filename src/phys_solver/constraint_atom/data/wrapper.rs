@@ -13,12 +13,12 @@
 //! * `make_clone` deep-copies the wrapped constraint data through the same
 //!   [`ClonedObjectMap`], so two wrappers around one shared data share a
 //!   single wrapped clone and the wrapped data is never cloned twice.
-//! * The C++ mutating forwarders `enableDirectSolver` and the applied-impulse
-//!   getters are not in the trait yet (P4/P7). `updateDirtyAtoms` is forwarded
-//!   through [`Arc::get_mut`], so it is a documented no-op once the wrapped
-//!   data is shared. The P2g 6DOF contract is therefore: compile a 6DOF data
-//!   before wrapping it, or keep the wrapped handle uniquely owned; a shared
-//!   handle returns `RuntimeUnchanged` and its owner must clone/compile
+//! * The C++ mutating forwarder `enableDirectSolver` landed in P4e: like
+//!   `updateDirtyAtoms` it is forwarded through [`Arc::get_mut`], so it fails
+//!   while the wrapped data is shared. The applied-impulse getters are not in
+//!   the trait yet (P7). The P2g 6DOF contract is therefore: compile a 6DOF
+//!   data before wrapping it, or keep the wrapped handle uniquely owned; a
+//!   shared handle returns `RuntimeUnchanged` and its owner must clone/compile
 //!   explicitly.
 //! * Breakable's force-exceeded event lands in P6, and Malleable's
 //!   `buildJacobian` strength scaling lands with the atom builder in P3.
@@ -27,9 +27,11 @@ use std::sync::Arc;
 
 use super::{
     CloneMode, ClonedObjectMap, ConstraintData, ConstraintInfo, ConstraintType, RuntimeInfo,
-    UpdateAtomsResult, make_clone_adjusted,
+    UpdateAtomsResult, make_clone_adjusted, pack_num_non_directly_solved_atoms,
 };
+use crate::base_types::HkResult;
 use crate::phys_solver::constraint_atom::BuildInput;
+use crate::phys_solver::constraint_atom::atom::Atom;
 use crate::phys_solver::constraint_atom::bridge::BridgeAtom;
 use crate::phys_solver::constraint_atom::schema::SchemaStream;
 
@@ -83,6 +85,41 @@ fn wrapped_update_dirty_atoms(wrapped: &mut Option<Arc<dyn ConstraintData>>) -> 
     }
 }
 
+/// The atom-stream forwarder for the direct-solver support check: the wrapped
+/// data's atoms, empty for a null wrapper.
+fn wrapped_atom_vec(wrapped: Option<&Arc<dyn ConstraintData>>) -> Vec<Atom> {
+    match wrapped {
+        Some(inner) => inner.atom_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// `hknpWrappedConstraintData::enableDirectSolver` — forward to the wrapped
+/// data's `enableDirectSolverImpl` (the trait's default `enable_direct_solver`)
+/// and copy the wrapped data's skip count into the wrapper's own base field on
+/// success.
+///
+/// The C++ mutates the wrapped data through a raw pointer even when it is
+/// shared (and dereferences it even when null); the port mirrors the settled
+/// `wrapped_update_dirty_atoms` unique-ownership contract instead and fails
+/// with `HK_FAILURE` while the wrapped `Arc` is shared or null.
+fn wrapped_enable_direct_solver(
+    wrapped: &mut Option<Arc<dyn ConstraintData>>,
+    num_non_directly_solved_atoms: &mut u8,
+    enable: bool,
+) -> Result<(), HkResult> {
+    match wrapped.as_mut().and_then(Arc::get_mut) {
+        Some(inner) => {
+            let result = inner.enable_direct_solver(enable);
+            if result.is_ok() {
+                *num_non_directly_solved_atoms = inner.num_non_directly_solved_atoms() as u8;
+            }
+            result
+        }
+        None => Err(HkResult::FAILURE),
+    }
+}
+
 /// Pointer identity for the wrapped constraint data — the C++ defines no
 /// `operator==` for constraint data, so the comparison exists for tests.
 fn wrapped_data_eq(
@@ -105,6 +142,12 @@ pub struct BreakableConstraintData {
     pub constraint_data: Option<Arc<dyn ConstraintData>>,
     /// `m_threshold`.
     pub threshold: f32,
+    /// `hknpConstraintData::m_numNonDirectlySolvedAtoms` — copied from the
+    /// wrapped data when `enableDirectSolver` succeeds; 0 while it is off.
+    /// Public like the sibling fields (the C++ keeps it protected); writes
+    /// should go through [`ConstraintData::set_num_non_directly_solved_atoms`]
+    /// so the `0 < n < 256` assertion is honored.
+    pub num_non_directly_solved_atoms: u8,
 }
 
 impl BreakableConstraintData {
@@ -113,6 +156,7 @@ impl BreakableConstraintData {
         Self {
             constraint_data,
             threshold: 10.0,
+            num_non_directly_solved_atoms: 0,
         }
     }
 
@@ -136,6 +180,7 @@ impl PartialEq for BreakableConstraintData {
     fn eq(&self, other: &Self) -> bool {
         wrapped_data_eq(&self.constraint_data, &other.constraint_data)
             && self.threshold == other.threshold
+            && self.num_non_directly_solved_atoms == other.num_non_directly_solved_atoms
     }
 }
 
@@ -146,6 +191,30 @@ impl ConstraintData for BreakableConstraintData {
 
     fn get_constraint_info(&self, out: &mut ConstraintInfo) {
         wrapped_constraint_info(self.constraint_data.as_ref(), out);
+    }
+
+    fn atom_vec(&self) -> Vec<Atom> {
+        wrapped_atom_vec(self.constraint_data.as_ref())
+    }
+
+    fn num_non_directly_solved_atoms(&self) -> i32 {
+        self.num_non_directly_solved_atoms.into()
+    }
+
+    fn set_num_non_directly_solved_atoms(&mut self, n: i32) {
+        self.num_non_directly_solved_atoms = pack_num_non_directly_solved_atoms(n);
+    }
+
+    fn clear_num_non_directly_solved_atoms(&mut self) {
+        self.num_non_directly_solved_atoms = 0;
+    }
+
+    fn enable_direct_solver(&mut self, enable: bool) -> Result<(), HkResult> {
+        wrapped_enable_direct_solver(
+            &mut self.constraint_data,
+            &mut self.num_non_directly_solved_atoms,
+            enable,
+        )
     }
 
     fn is_valid(&self) -> bool {
@@ -207,6 +276,12 @@ pub struct MalleableConstraintData {
     pub wants_runtime: bool,
     /// `m_strength` — 0 (disabled) to 1 (full strength); starts at 0.01.
     pub strength: f32,
+    /// `hknpConstraintData::m_numNonDirectlySolvedAtoms` — copied from the
+    /// wrapped data when `enableDirectSolver` succeeds; 0 while it is off.
+    /// Public like the sibling fields (the C++ keeps it protected); writes
+    /// should go through [`ConstraintData::set_num_non_directly_solved_atoms`]
+    /// so the `0 < n < 256` assertion is honored.
+    pub num_non_directly_solved_atoms: u8,
 }
 
 impl MalleableConstraintData {
@@ -217,6 +292,7 @@ impl MalleableConstraintData {
             atom: BridgeAtom::default(),
             wants_runtime,
             strength: 0.01,
+            num_non_directly_solved_atoms: 0,
         };
         data.init_atom();
         data
@@ -265,6 +341,7 @@ impl PartialEq for MalleableConstraintData {
             && self.atom == other.atom
             && self.wants_runtime == other.wants_runtime
             && self.strength == other.strength
+            && self.num_non_directly_solved_atoms == other.num_non_directly_solved_atoms
     }
 }
 
@@ -281,6 +358,30 @@ impl ConstraintData for MalleableConstraintData {
         // holds no atom pointer, so the bridge atom lives on `self.atom`.
         wrapped_constraint_info(self.constraint_data.as_ref(), out);
         out.size_of_all_atoms = core::mem::size_of::<BridgeAtom>() as u32;
+    }
+
+    fn atom_vec(&self) -> Vec<Atom> {
+        wrapped_atom_vec(self.constraint_data.as_ref())
+    }
+
+    fn num_non_directly_solved_atoms(&self) -> i32 {
+        self.num_non_directly_solved_atoms.into()
+    }
+
+    fn set_num_non_directly_solved_atoms(&mut self, n: i32) {
+        self.num_non_directly_solved_atoms = pack_num_non_directly_solved_atoms(n);
+    }
+
+    fn clear_num_non_directly_solved_atoms(&mut self) {
+        self.num_non_directly_solved_atoms = 0;
+    }
+
+    fn enable_direct_solver(&mut self, enable: bool) -> Result<(), HkResult> {
+        wrapped_enable_direct_solver(
+            &mut self.constraint_data,
+            &mut self.num_non_directly_solved_atoms,
+            enable,
+        )
     }
 
     fn is_valid(&self) -> bool {

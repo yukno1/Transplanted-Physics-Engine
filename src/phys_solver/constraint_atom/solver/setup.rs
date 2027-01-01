@@ -53,7 +53,14 @@ pub(crate) fn setup_constraint(
 
     let data = Arc::clone(&instance.data);
     {
-        let runtime = instance.runtime.view();
+        // The direct-solver atom-count limit rides on the runtime view (see
+        // `InstanceRuntime`); 255 (no direct solving) unless the instance was
+        // built from direct-enabled data.
+        let atom_limit = instance.num_non_direct_solver_atoms();
+        let runtime = instance
+            .runtime
+            .view()
+            .with_num_non_direct_atoms(atom_limit);
         let input = BuildInput {
             settings,
             body_a: &shifted_a,

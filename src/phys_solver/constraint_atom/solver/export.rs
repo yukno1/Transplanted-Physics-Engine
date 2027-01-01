@@ -23,7 +23,8 @@ use crate::phys_solver::constraint_atom::schema::{
     AngularFriction1DSchema, AngularLimits1DSchema, AngularMotor1DSchema, AngularMotor3DSchema,
     Friction1DSchema, HEADER_BLOCK_SIZE, JacobianHeaderSchema, JacobianSchema, LambdaType,
     LinearMotor1DSchema, SchemaType, ShiftSolverResultsPointerSchema,
-    SingleConstraintDirectSolverSchema, TwoAngJacobian, schema_num_solver_elem_temps, schema_size,
+    SingleConstraintDirectSolverSchema, TwoAngJacobian, bf16_to_f32, schema_num_solver_elem_temps,
+    schema_size,
 };
 use crate::phys_solver::constraint_atom::solver::body::{SolverBodyState, VelocityAccumulator};
 use crate::phys_solver::constraint_atom::solver_info::{AtomSolverSettings, SolverStepInfo};
@@ -384,7 +385,7 @@ pub(crate) fn export_constraint(
                                 to_atom_vec(rotate_inv_vec(to_quat(sc.core_q_world_b), -axis)),
                             ],
                         };
-                        let old_angle = -half_to_f32(lambda.current_rhs);
+                        let old_angle = -bf16_to_f32(lambda.current_rhs);
                         let acc = accums.use_accums(body_a, body_b, &info, last_integ_factor);
                         let last_angle = integrate_angular_rhs(
                             &acc[0],
@@ -507,32 +508,6 @@ fn to_atom_vec(v: Vec4) -> Vector4 {
     }
 }
 
-/// IEEE-754 binary16 (`hkHalf16`) → `f32` conversion, used by
-/// `hknpSingleConstraintSolverSchema::getCurrentRHS`.
-fn half_to_f32(bits: u16) -> f32 {
-    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let mant = (bits & 0x3ff) as u32;
-    match exp {
-        0 => {
-            if mant == 0 {
-                sign * 0.0
-            } else {
-                // Subnormal half: 2^-14 * (mant / 1024).
-                sign * (mant as f32) * (2.0f32.powi(-24))
-            }
-        }
-        31 => {
-            if mant == 0 {
-                sign * f32::INFINITY
-            } else {
-                f32::NAN
-            }
-        }
-        _ => sign * (1.0 + (mant as f32) / 1024.0) * (2.0f32.powi(exp as i32 - 15)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::arc_with_non_send_sync)]
@@ -639,15 +614,16 @@ mod tests {
     }
 
     #[test]
-    fn half_decode_matches_ieee_binary16() {
-        close(half_to_f32(0x0000), 0.0);
-        close(half_to_f32(0x3c00), 1.0);
-        close(half_to_f32(0xbc00), -1.0);
-        close(half_to_f32(0x4000), 2.0);
-        close(half_to_f32(0x3e00), 1.5);
-        close(half_to_f32(0x0001), 2.0f32.powi(-24));
-        assert!(half_to_f32(0x7c00).is_infinite());
-        assert!(half_to_f32(0x7e00).is_nan());
+    fn half_decode_matches_bfloat16() {
+        // `hkHalf16` is bfloat16 (the top half of an f32), so decoding is a
+        // pure `bits << 16` widening — not IEEE binary16.
+        close(bf16_to_f32(0x0000), 0.0);
+        close(bf16_to_f32(0x3f80), 1.0);
+        close(bf16_to_f32(0xbf80), -1.0);
+        close(bf16_to_f32(0x4000), 2.0);
+        close(bf16_to_f32(0x3fc0), 1.5);
+        assert!(bf16_to_f32(0x7f80).is_infinite());
+        assert!(bf16_to_f32(0x7fc0).is_nan());
     }
 
     #[test]
@@ -1086,7 +1062,7 @@ mod tests {
                 row.init_single_constraint_solver();
                 row.lambda_infos[0].lambda_type = LambdaType::BallAndSocket;
                 row.lambda_infos[1].lambda_type = LambdaType::AngLimit;
-                row.lambda_infos[1].current_rhs = 0x3c00; // half(1.0)
+                row.lambda_infos[1].current_rhs = 0x3f80; // bfloat16(1.0)
                 row.lambda_infos[1].lambda_compressed_info = 0x04; // axis Y (bits2..3)
                 schema.push(&row);
             },
@@ -1148,7 +1124,7 @@ mod tests {
                     let mut row = SingleConstraintDirectSolverSchema::default();
                     row.init_single_constraint_solver();
                     row.lambda_infos[0].lambda_type = LambdaType::AngLimit;
-                    row.lambda_infos[0].current_rhs = 0x3c00; // half(1.0) -> oldAngle = -1.0
+                    row.lambda_infos[0].current_rhs = 0x3f80; // bfloat16(1.0) -> oldAngle = -1.0
                     row.lambda_infos[0].lambda_compressed_info = bits;
                     schema.push(&row);
                 },
@@ -1194,7 +1170,7 @@ mod tests {
                 row.init_single_constraint_solver();
                 row.lambda_infos[0].lambda_type = LambdaType::BallAndSocket;
                 row.lambda_infos[3].lambda_type = LambdaType::AngLimit;
-                row.lambda_infos[3].current_rhs = 0x3c00; // half(1.0) -> oldAngle = -1.0
+                row.lambda_infos[3].current_rhs = 0x3f80; // bfloat16(1.0) -> oldAngle = -1.0
                 row.lambda_infos[3].lambda_compressed_info = 0x04; // axis Y
                 schema.push(&row);
             },

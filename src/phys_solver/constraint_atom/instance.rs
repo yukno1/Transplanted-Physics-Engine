@@ -51,6 +51,12 @@ pub struct ConstraintInstance {
     pub temps: Vec<f32>,
     /// Header `m_numTemps` (bits 0..5 of the constraint's packed field).
     pub num_temps: u8,
+    /// The number of leading atoms the direct solver skips — bits 5..7 of the
+    /// C++ packed `m_numSolverElemTempsAndDirectSolverInformation` byte
+    /// (`hknpConstraint::setNumNonDirectSolverAtoms`). `0` means the direct
+    /// solver is off; [`Self::num_non_direct_solver_atoms`] maps that to the
+    /// C++ `255` "no direct solving" sentinel the dispatch walk consumes.
+    pub direct_solver_atoms_to_skip: u8,
     /// Header `m_constraintIndex`; immediate constraints use `u32::MAX`.
     pub constraint_index: u32,
     /// Cell index of body A/B copied into the header (space-splitter data; 0 in P4).
@@ -86,6 +92,23 @@ impl ConstraintInstance {
         );
         let runtime_size = runtime_info.size_of_external_runtime.max(0) as usize;
 
+        // `hknpConstraint::_initCommon` (hknpConstraint.cpp:21-36) copies the
+        // data's direct-solver state into the instance; `setNumNonDirectSolver-
+        // Atoms` (hknpConstraint.cpp:116-120) packs it into bits 5..7, so the
+        // skip count must stay below 8. The data layer only asserts `0 < n <
+        // 256` (`pack_num_non_directly_solved_atoms`), so a data set that
+        // enables the direct solver with >= 8 skip atoms reaches this assert.
+        let direct_solver_atoms_to_skip = if data.is_direct_solver_enabled() {
+            let skip = data.num_non_directly_solved_atoms();
+            assert!(
+                skip < 8,
+                "number of atoms to skip cannot be greater than 7 (got {skip})"
+            );
+            skip as u8
+        } else {
+            0
+        };
+
         Self {
             data,
             body_a,
@@ -98,10 +121,23 @@ impl ConstraintInstance {
             runtime: AtomRuntime::zeroed(runtime_size),
             temps: vec![0.0; num_temps as usize],
             num_temps: num_temps as u8,
+            direct_solver_atoms_to_skip,
             constraint_index: 0,
             cell_index_a: 0,
             cell_index_b: 0,
             is_link_flipped: false,
+        }
+    }
+
+    /// `hknpConstraint::getNumNonDirectSolverAtoms` — the atom-count limit the
+    /// dispatch walk consumes: the skip count when the direct solver is active,
+    /// otherwise the C++ `255` sentinel meaning "no direct solving" (every atom
+    /// keeps its own schema).
+    pub fn num_non_direct_solver_atoms(&self) -> usize {
+        if self.direct_solver_atoms_to_skip > 0 {
+            self.direct_solver_atoms_to_skip as usize
+        } else {
+            crate::phys_solver::constraint_atom::build::ATOM_COUNT_NO_DIRECT
         }
     }
 
@@ -229,6 +265,59 @@ mod tests {
         );
         assert!(!instance.runtime.is_empty());
         assert_eq!(instance.temps.len(), 10);
+    }
+
+    #[test]
+    fn direct_solver_count_mirrors_into_the_instance() {
+        // `hknpConstraint::_initCommon` copies the data's skip count into the
+        // instance; ball-and-socket skips its two pivot/stabilization atoms.
+        let mut data = BallAndSocketConstraintData::default();
+        data.enable_direct_solver(true).unwrap();
+        assert_eq!(data.num_non_directly_solved_atoms(), 2);
+        let instance = ConstraintInstance::new(Arc::new(data), 0, 1);
+        assert_eq!(instance.direct_solver_atoms_to_skip, 2);
+        assert_eq!(instance.num_non_direct_solver_atoms(), 2);
+    }
+
+    #[test]
+    fn disabled_direct_solver_reports_the_255_sentinel() {
+        let data = BallAndSocketConstraintData::default();
+        let instance = ConstraintInstance::new(Arc::new(data), 0, 1);
+        assert_eq!(instance.direct_solver_atoms_to_skip, 0);
+        // C++ `getNumNonDirectSolverAtoms` maps the 0 skip count to 255 ("no
+        // direct solving"), which the dispatch walk reads as "build every atom".
+        assert_eq!(instance.num_non_direct_solver_atoms(), 255);
+    }
+
+    #[test]
+    #[should_panic(expected = "number of atoms to skip cannot be greater than 7")]
+    fn six_dof_multi_motor_skip_of_eight_fails_the_instance_assert() {
+        // A SixDof with two fixed linear axes (friction on all three), a stiff
+        // spring, and three angular frictions compiles a nine-atom skip prefix
+        // (transforms + stabilization + 3 lin-friction + spring + 3
+        // ang-friction) with two solved DOFs (the two fixed linear axes). The
+        // data support check accepts it (`0 < n < 256`), but the instance packs
+        // the count into bits 5..7 (`setNumNonDirectSolverAtoms`), so >= 8 is
+        // rejected — the data/instance gate divergence the task calls out.
+        let mut data = SixDofConstraintData::default();
+        data.set_axis_mode(AxisIdentifier::LinearX, AxisMode::Fixed);
+        data.set_axis_mode(AxisIdentifier::LinearY, AxisMode::Fixed);
+        for friction in data.blueprints.linear_frictions.iter_mut() {
+            friction.max_friction_force = 1.0;
+        }
+        data.blueprints.stiff_spring.is_enabled = 1;
+        data.blueprints.stiff_spring.max_length = 1.0;
+        data.update_dirty_atoms();
+
+        data.enable_direct_solver(true)
+            .expect("configuration must be direct-solvable");
+        assert!(
+            data.num_non_directly_solved_atoms() >= 8,
+            "test setup requires skip >= 8, got {}",
+            data.num_non_directly_solved_atoms()
+        );
+
+        let _instance = ConstraintInstance::new(Arc::new(data), 0, 1);
     }
 
     #[test]

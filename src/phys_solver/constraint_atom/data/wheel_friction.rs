@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{
     CloneMode, ClonedObjectMap, ConstraintData, ConstraintInfo, ConstraintType, RuntimeInfo,
-    get_constraint_info_util, make_value_clone,
+    get_constraint_info_util, make_value_clone, pack_num_non_directly_solved_atoms,
 };
 use crate::phys_solver::constraint_atom::atom::{
     Atom, REAL_MAX, SetLocalTransformsAtom, WheelFrictionAtom,
@@ -108,6 +108,12 @@ pub struct WheelFrictionConstraintData {
     /// The shared axle (`m_atoms.m_friction.m_axle`, a `hkRelPtr` in C++);
     /// the atom keeps only a layout-only pointer slot.
     pub axle: Option<Arc<Mutex<WheelFrictionAxle>>>,
+    /// `hknpConstraintData::m_numNonDirectlySolvedAtoms` — the number of
+    /// leading atoms skipped by the direct solver; 0 while it is off. Public
+    /// like the sibling fields (the C++ keeps it protected); writes should go
+    /// through [`ConstraintData::set_num_non_directly_solved_atoms`] so the
+    /// `0 < n < 256` assertion is honored.
+    pub num_non_directly_solved_atoms: u8,
 }
 
 impl PartialEq for WheelFrictionConstraintData {
@@ -118,6 +124,7 @@ impl PartialEq for WheelFrictionConstraintData {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             }
+            && self.num_non_directly_solved_atoms == other.num_non_directly_solved_atoms
     }
 }
 
@@ -128,6 +135,7 @@ impl Default for WheelFrictionConstraintData {
         Self {
             atoms: Atoms::default(),
             axle: None,
+            num_non_directly_solved_atoms: 0,
         }
     }
 }
@@ -230,6 +238,22 @@ impl ConstraintData for WheelFrictionConstraintData {
     fn get_constraint_info(&self, out: &mut ConstraintInfo) {
         let atoms = self.atom_stream();
         get_constraint_info_util(&atoms, self.num_non_directly_solved_atoms(), out);
+    }
+
+    fn atom_vec(&self) -> Vec<Atom> {
+        self.atom_stream().to_vec()
+    }
+
+    fn num_non_directly_solved_atoms(&self) -> i32 {
+        self.num_non_directly_solved_atoms.into()
+    }
+
+    fn set_num_non_directly_solved_atoms(&mut self, n: i32) {
+        self.num_non_directly_solved_atoms = pack_num_non_directly_solved_atoms(n);
+    }
+
+    fn clear_num_non_directly_solved_atoms(&mut self) {
+        self.num_non_directly_solved_atoms = 0;
     }
 
     fn make_clone(

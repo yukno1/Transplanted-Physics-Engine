@@ -28,10 +28,13 @@ pub(crate) mod lin;
 pub(crate) mod motors;
 pub(crate) mod point_to_path;
 pub(crate) mod pulley;
+pub(crate) mod single;
 pub(crate) mod special;
 pub(crate) mod stable;
 
-pub use dispatch::{BoundMotors, BuildInput, InstanceRuntime, build_jacobian_from_atoms};
+pub use dispatch::{
+    ATOM_COUNT_NO_DIRECT, BoundMotors, BuildInput, InstanceRuntime, build_jacobian_from_atoms,
+};
 
 /// Atom `Vector4` xyz as a `base_math` vector.
 pub(crate) fn xyz(v: &Vector4) -> Vec3 {
